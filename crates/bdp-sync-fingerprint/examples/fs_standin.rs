@@ -8,7 +8,9 @@
 //! `EnclaveRegistry`) — answers every claim `FIRST` with a fingerprint derived
 //! from the item id, keeps the won fingerprints per cursor, and on `SealBatch`
 //! checks the declared `count` and `f_fold` against its own pool and certifies
-//! the batch with a stand-in BLS committee (one key, its own tag). A seal request proposes an attempt: the identical
+//! the batch with a stand-in BLS committee (one key, its own tag), naming the
+//! requested pool's epoch as the one that certified it (handle v4, RFC-0019).
+//! It refuses no epoch: every item is claimed. A seal request proposes an attempt: the identical
 //! request gets the same certificate back, a new `seal_id` over the pool as
 //! it stands is a sibling attempt (a sync re-run from the same cursor), and
 //! the same `seal_id` with other contents is refused. `GetSealedBatch`
@@ -79,32 +81,32 @@ impl StandIn {
         id: &[u8; 32],
         count: u64,
         f_fold: &[u8; 32],
+        pool_epoch: u32,
     ) -> SealBatchResponse {
-        let epoch = self.committee.epoch;
-        let day = self.committee.worldwide_day;
+        // Each pool is certified under its own epoch's key (RFC-0019): the
+        // stand-in holds one key and signs the pool's epoch into the handle.
         let handle_sig = self.committee.sign(&handle_message(
-            attester, ctx, id, count, f_fold, epoch, day,
+            attester, ctx, id, count, f_fold, pool_epoch,
         ));
         SealBatchResponse {
             sealed: true,
             applied_height: 1,
-            fs_epoch: epoch,
-            worldwide_day: day,
             group_key: Bytes::from(self.committee.group_key()),
             dst: FastStr::from(
                 String::from_utf8(self.committee.dst.clone()).expect("an ASCII tag"),
             ),
             handle_sig: Bytes::from(handle_sig),
-            epoch_entry: Some(self.epoch_entry()),
+            epoch_entry: Some(self.epoch_entry(pool_epoch)),
             _unknown_fields: Default::default(),
         }
     }
 
-    /// The stand-in's directory entry in its wire form: consistent and
-    /// naming the stand-in key and tag, so the enclave accepts it; its
-    /// `sig_prev` is not a previous committee's signature, so L2 would not.
-    fn epoch_entry(&self) -> WireEpochEntry {
-        (&self.committee.epoch_entry()).into()
+    /// The stand-in's directory entry for `epoch` in its wire form:
+    /// consistent and naming the stand-in key and tag, so the enclave accepts
+    /// it; its `sig_prev` is not a previous committee's signature, so L2
+    /// would not.
+    fn epoch_entry(&self, epoch: u32) -> WireEpochEntry {
+        (&self.committee.epoch_entry_for(epoch)).into()
     }
 
     fn fold_of(&self, ctx: &[u8; 32]) -> (u64, [u8; 32]) {
@@ -266,6 +268,7 @@ impl FingerprintService for StandIn {
                     winning_context: Default::default(),
                     // One pool: the stand-in holds no calendar.
                     fs_epoch: self.committee.epoch,
+                    refusal: Default::default(),
                 }
             })
             .collect();
@@ -349,7 +352,7 @@ impl FingerprintService for StandIn {
             ));
         }
 
-        let response = self.certificate(&ctx, &attester, &id, req.count, &f_fold);
+        let response = self.certificate(&ctx, &attester, &id, req.count, &f_fold, req.fs_epoch);
         self.sealed
             .lock()
             .expect("lock poisoned")
@@ -395,8 +398,6 @@ impl FingerprintService for StandIn {
             count,
             applied_height: record.applied_height,
             f_fold: Bytes::from(fold.to_vec()),
-            fs_epoch: record.fs_epoch,
-            worldwide_day: record.worldwide_day,
             group_key: record.group_key,
             dst: record.dst,
             handle_sig: record.handle_sig,
@@ -421,7 +422,7 @@ impl FingerprintService for StandIn {
             ));
         }
         Ok(Response::new(GetEpochResponse {
-            entry: Some(self.epoch_entry()),
+            entry: Some(self.epoch_entry(epoch)),
             _unknown_fields: Default::default(),
         }))
     }
@@ -470,9 +471,6 @@ async fn main() {
         .ok()
         .map(|e| e.parse().expect("FS_STANDIN_EPOCH is a u32"))
         .unwrap_or(1);
-    // The day is today's `YYYYMMDD` date (the stand-in's own default): the
-    // enclave refuses a seal dated to a day that cannot belong to the batch,
-    // and a genesis-relative index is not a date at all.
     let committee = StandInCommittee::random(epoch);
     if !authenticate {
         warn!("FS_STANDIN_AUTHENTICATE=false: every request is accepted unauthenticated");
@@ -484,7 +482,6 @@ async fn main() {
         authenticate,
         enclaves = enclaves.len(),
         fs_epoch = committee.epoch,
-        worldwide_day = committee.worldwide_day,
         group_key = hex::encode(committee.group_key()),
         "fs-standin ready — serving FingerprintService v2 (claims FIRST, seals certified by one stand-in key)"
     );

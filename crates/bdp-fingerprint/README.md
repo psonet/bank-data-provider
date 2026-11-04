@@ -58,11 +58,12 @@ cannot check the enclave because its view of L2 is unavailable answers
 `seal_batch` sends a proposal the caller already signed with the enclave
 key — the attester, the cursor, the seal id, the count, the fold of the
 fingerprints the batch won and the pool — and returns the committee's
-certificate: the epoch and day it established, the group key, tag and
-signature a handle is verified under, and the signing epoch's directory
-entry (`EpochEntry`, from `bdp-seal-codec`): the canonical statement that
-the group key is the committee's attestation key for that epoch, signed by
-the epoch before it. Nothing is verified here; the caller is the enclave,
+certificate: the epoch whose key signed it (always the pool's own epoch,
+RFC-0019), the group key, tag and signature a handle is verified under, and
+that epoch's directory entry (`EpochEntry`, from `bdp-seal-codec`): the
+canonical statement that the group key is the committee's attestation key
+for that epoch, signed by the epoch before it. The certificate carries no
+day. Nothing is verified here; the caller is the enclave,
 and it verifies the handle under exactly what it was handed and checks the
 entry names that key.
 
@@ -83,17 +84,23 @@ whether this deployment's enclave is not one the service accepts
 service holds (`DedupRejectedError`). The status codes alone do not say,
 and the two have entirely different fixes.
 
-## Eligibility is not an optimisation
+## Eligibility
 
-The service rejects a claim batch **whole** when any record in it names an
-epoch outside the served window, so one stale record costs the entire page its
-fingerprints. Records are therefore filtered before the call rather than
-discovered from its failure.
+Two rules decide what is sent, and neither reads a clock (RFC-0019): a
+record must have settled, since the settlement instant selects the key
+epoch, and nothing settled after the request's `end_timestamp` is claimed,
+since it belongs to a later day's sync (`FUTURE_DATED`).
 
-`MAX_SETTLEMENT_AGE_DAYS` (21) is the largest settlement age the service
-accepts under *every* epoch phase. Lowering it is safe; raising it is a
-correctness bug, not a tuning decision -- a record settled on an epoch's final
-day is already expired at 22 days, and sending it fails the whole page.
+How old a record may be is the service's rule, applied per record by its
+consensus clock. The service evaluates a page one key epoch at a time, and an
+epoch it does not serve refuses its own items only: each comes back with
+`ItemFingerprint.refusal` (`CLAIM_REFUSAL_EPOCH_EXPIRED`, past retention;
+`CLAIM_REFUSAL_EPOCH_AHEAD`, not served yet) and no fingerprint, and the rest
+of the page is claimed. The client reads both as `DedupVerdict::Refused`. The
+pipeline stage reports an expired epoch as `SETTLED_TOO_LONG_AGO`, and fails
+the sync retryably on an epoch ahead: a record settled inside the window can
+be ahead of the service's epochs only while the service's applied time lags,
+so the retry claims it once the service catches up.
 
 ## Configuration
 
@@ -105,8 +112,7 @@ fingerprint {
 
     # optional — canonical values, rarely set
     timeout_secs = 10
-    max_settlement_age_days = 21
-    future_skew_secs = 300
+    seal_attempts = 3
 }
 ```
 

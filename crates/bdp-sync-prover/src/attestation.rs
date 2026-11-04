@@ -158,30 +158,27 @@ pub struct BatchSeal {
     /// compare with what the committee certified.
     pub f_fold: [u8; 32],
     /// The claim pool the batch was accumulated in: the key epoch every
-    /// record it certifies was claimed under, and the epoch whose calendar
-    /// week the records settled in.
+    /// record it certifies was claimed under, the epoch whose calendar
+    /// week the records settled in, and the epoch whose committee key
+    /// certified the batch (RFC-0019: each pool is certified under its own
+    /// epoch's attestation key).
     pub pool_epoch: u32,
-    /// The committee signing epoch that certified the batch: the epoch of
-    /// the key the handle verified under, not of the claim pool the batch
-    /// was accumulated in.
-    pub fs_epoch: u32,
     /// The committee key the enclave verified the handle under, as the
     /// fingerprint service delivered it with the seal (BLS12-381 G2,
-    /// compressed). Whether it is the committee's real key is L2's check
-    /// against the committee's epoch directory.
+    /// compressed): `PK_att(pool_epoch)`. Whether it is the committee's
+    /// real key is L2's check against the committee's epoch directory.
     pub fs_group_key: Vec<u8>,
     /// The RFC 9380 hash-to-curve tag that key was used with, likewise as
     /// delivered. It says how the handle signature was checked, which the
     /// enclave states and a reader takes as such.
     pub handle_dst: String,
-    /// The signing epoch's directory entry — the canonical statement that
-    /// `fs_group_key` is the committee's key for `fs_epoch`, and the
+    /// The pool epoch's directory entry — the canonical statement that
+    /// `fs_group_key` is the committee's key for `pool_epoch`, and the
     /// previous committee's signature over it — checked in the enclave to
-    /// name exactly `fs_group_key`, and carried for L2 to verify against
-    /// its epoch chain. `None` when the committee delivered none.
+    /// name exactly `fs_group_key` and the handle's tag for `pool_epoch`,
+    /// and carried for L2 to verify against its epoch chain. `None` when
+    /// the committee delivered none.
     pub epoch_entry: Option<SignedEpochEntry>,
-    /// The settlement day the committee dated the pool's batch to.
-    pub worldwide_day: u64,
 }
 
 /// A sync's settlement (RFC-0015): the enclave's one signature over the
@@ -201,7 +198,8 @@ pub struct BatchSettlement {
     pub units: u64,
     /// Atto units of the batch total.
     pub atto: u64,
-    /// The latest day any seal is dated to.
+    /// The worldwide day (`YYYYMMDD`) the request named (RFC-0019): the
+    /// day the enclave checked the sync's window and cursor against.
     pub worldwide_day: u64,
     /// The sum of the seals' counts.
     pub count: u64,

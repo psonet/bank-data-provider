@@ -452,6 +452,7 @@ where
         let LoadingOptions {
             batch_info,
             end_timestamp,
+            worldwide_day,
             settlement_currency,
             processing_version,
             bank_identifier,
@@ -470,6 +471,7 @@ where
                 LoadingOptions {
                     batch_info: inner_batch_info,
                     end_timestamp,
+                    worldwide_day,
                     settlement_currency,
                     processing_version,
                     bank_identifier,
@@ -826,6 +828,7 @@ mod tests {
             batch_info: ConversionBatchInfo::try_from_after(After::StartDate(Utc::now()))
                 .expect("a fresh session"),
             end_timestamp: Utc::now(),
+            worldwide_day: bdp_integration::worldwide_day::utc_day_ending_at(Utc::now()),
             settlement_currency: settlement,
             processing_version: Default::default(),
             bank_identifier: None,

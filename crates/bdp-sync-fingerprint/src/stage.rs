@@ -7,7 +7,6 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
-use bdp_fingerprint::eligibility::Window;
 use bdp_fingerprint::{
     FingerprintClient, FingerprintRequestItem, RecordFingerprint, UnsignedClaimPage,
 };
@@ -74,22 +73,15 @@ impl<C: ProvedChange> bdp_sync_prover::signing::ClaimedRecord for FingerprintedC
         else {
             return None;
         };
-        let tx = match &self.change.commitment_change().change {
-            TransactionChange::Added(tx) | TransactionChange::Modified(tx) => tx,
-            TransactionChange::Removed { .. } => return None,
-        };
-        // A record with no settlement instant is ineligible and so never
-        // fingerprinted; the `?` states that rather than assuming it, since
-        // the batch's earliest settlement is what bounds the day the seal
-        // may be dated to (RFC-0015).
-        let settlement = tx.settlement_date?;
+        if let TransactionChange::Removed { .. } = &self.change.commitment_change().change {
+            return None;
+        }
         Some(Claim {
             ctx: self.ctx,
             pool_epoch: fingerprint.pool_epoch(),
             fingerprint: *fingerprint.as_bytes(),
             units: amount.base,
             atto: amount.atto,
-            settlement,
         })
     }
 }
@@ -224,7 +216,6 @@ pub struct TransactionSyncFingerprinter<B> {
     signer: RequestSigner,
     /// This SRA's attester address, bound into every batch context.
     attester: [u8; 20],
-    window: Window,
     metrics: Arc<Metrics>,
 }
 
@@ -235,7 +226,6 @@ impl<B> TransactionSyncFingerprinter<B> {
         inner: Arc<B>,
         client: Arc<FingerprintClient>,
         signer: RequestSigner,
-        window: Window,
         metrics: Arc<Metrics>,
     ) -> Self {
         Self {
@@ -243,7 +233,6 @@ impl<B> TransactionSyncFingerprinter<B> {
             client,
             attester: signer.attester(),
             signer,
-            window,
             metrics,
         }
     }
@@ -286,6 +275,7 @@ where
         let LoadingOptions {
             batch_info,
             end_timestamp,
+            worldwide_day,
             settlement_currency,
             processing_version,
             bank_identifier,
@@ -308,6 +298,7 @@ where
                 LoadingOptions {
                     batch_info: inner_batch_info,
                     end_timestamp,
+                    worldwide_day,
                     settlement_currency,
                     processing_version,
                     bank_identifier,
@@ -315,27 +306,17 @@ where
             )
             .await?;
 
-        // One instant for the whole page, taken after the provider call rather
-        // than before it: the settlement window is time-dependent, so a page
-        // judged against the instant the fetch *started* would send records
-        // that have since aged past the window, and one stale record costs the
-        // whole page its fingerprints. Reading the clock here also keeps a page
-        // that straddles a day boundary on a single cut-off.
-        let now = Utc::now();
-
         // Decide every record's fate before the call, in one place: `claim`
-        // owns both the rules and the vocabulary they are reported in. The
-        // window and currency checks are filters rather than errors because the
-        // service rejects a claim batch *whole* — one unsendable record would
-        // cost every record on the page its fingerprint. The settlement
-        // verdict is the stage below's: a record that cannot be settled is
-        // not claimed (RFC-0017).
+        // owns both the rules and the vocabulary they are reported in. Nothing
+        // settled after the request's end is claimed (RFC-0019 B4): it belongs
+        // to a later day's sync. How old a record may be is the service's
+        // rule, which it applies per record and reports as a refusal. The
+        // settlement verdict is the stage below's: a record that cannot be
+        // settled is not claimed (RFC-0017).
         let prepared: Vec<Result<ClaimRequest, NotFingerprinted>> = batch
             .changes
             .iter()
-            .map(|change| {
-                claim::request_for(change.record(), change.settlement(), now, self.window)
-            })
+            .map(|change| claim::request_for(change.record(), change.settlement(), end_timestamp))
             .collect();
         let items: Vec<FingerprintRequestItem> = prepared
             .iter()
@@ -345,7 +326,7 @@ where
         // `None` once the page has been through the service and lost: every
         // record it carried is a service fault rather than an unclaimed record.
         let outcomes = if items.is_empty() {
-            // Routine: a page of removals, or one entirely outside the window.
+            // Routine: a page of removals, or of records this sync does not claim.
             self.count_page("nothing_to_send");
             Some(Default::default())
         } else {
@@ -382,7 +363,6 @@ where
 
             match result {
                 Ok(outcomes) => {
-                    self.count_page("ok");
                     for outcome in outcomes.values() {
                         self.metrics
                             .fingerprint_dedup_verdicts_total
@@ -391,6 +371,36 @@ where
                             })
                             .inc();
                     }
+                    // RFC-0019: a record refused as in an epoch ahead of the
+                    // service's means the service's applied time lags, not
+                    // that the record is early (see `claim::fails_the_request`).
+                    // Served unclaimed, the record would be spent once the
+                    // cursor moves past it, so the request fails retryably,
+                    // like a page the service could not answer; the retry
+                    // re-claims the rest of the page idempotently.
+                    let ahead = outcomes
+                        .values()
+                        .filter(|outcome| claim::fails_the_request(outcome.dedup))
+                        .count();
+                    if ahead > 0 {
+                        warn!(
+                            consent_id,
+                            account_id,
+                            records = items.len(),
+                            ahead,
+                            "the fingerprint service refused records as in a key epoch ahead of \
+                             its own; failing the request so it can be retried",
+                        );
+                        self.count_page("refused_epoch_ahead");
+                        return Err(DomainError::TemporarilyUnavailable {
+                            message: format!(
+                                "fingerprinting unavailable: the service refused {ahead} record(s) \
+                                 as settled in a key epoch it does not serve yet; its applied \
+                                 time lags"
+                            ),
+                        });
+                    }
+                    self.count_page("ok");
                     Some(outcomes)
                 }
 
@@ -578,10 +588,6 @@ mod tests {
         )
     }
 
-    fn window() -> Window {
-        Window::default()
-    }
-
     // ── batch context ───────────────────────────────────────────────────
 
     const ATTESTER: [u8; 20] = [0xAB; 20];
@@ -700,13 +706,7 @@ mod tests {
             )
             .expect("plaintext needs no TLS setup"),
         );
-        TransactionSyncFingerprinter::new(
-            inner,
-            client,
-            signer,
-            Window::default(),
-            Arc::new(Metrics::new()),
-        )
+        TransactionSyncFingerprinter::new(inner, client, signer, Arc::new(Metrics::new()))
     }
 
     #[tokio::test]
@@ -789,6 +789,7 @@ mod tests {
                 inner: TestBatchInfo,
             },
             end_timestamp: Utc::now(),
+            worldwide_day: bdp_integration::worldwide_day::utc_day_ending_at(Utc::now()),
             settlement_currency: bdp_integration::types::Currency::UsDollar,
             processing_version: Default::default(),
             bank_identifier: None,
@@ -907,13 +908,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_page_with_nothing_eligible_makes_no_call_and_still_streams() {
-        // Every record outside the window: the service is never contacted, and
-        // sending even one of these would have failed the whole claim batch.
+        // Nothing this sync claims: the service is never contacted. A record
+        // settled after the request's end belongs to a later day's sync
+        // (RFC-0019 B4).
         let now = Utc::now();
         let changes = vec![
             settled(TransactionChange::Added(tx(
-                "old",
-                Some(now - Duration::days(60)),
+                "tomorrow",
+                Some(now + Duration::days(1)),
                 true,
             ))),
             unsettled(
@@ -938,10 +940,7 @@ mod tests {
                 .iter()
                 .map(|c| c.claim.clone().expect_err("no fingerprint"))
                 .collect::<Vec<_>>(),
-            vec![
-                NotFingerprinted::SettledTooLongAgo,
-                NotFingerprinted::NoRecord
-            ],
+            vec![NotFingerprinted::FutureDated, NotFingerprinted::NoRecord],
             "each record says why it has none, and neither reason is a service fault",
         );
     }

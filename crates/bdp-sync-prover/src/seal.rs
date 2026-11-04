@@ -22,11 +22,16 @@
 //! against the committee's on-chain epoch directory — not the BDP's, and
 //! not a consumer's registry file.
 //!
-//! The service also delivers, with the certificate, the signing epoch's
-//! **directory entry**: the canonical statement that `group_key` is the
-//! committee's key for `fs_epoch`, signed by the epoch before it
-//! (`bdp_seal_codec::epoch_entry`). The enclave checks the entry is
-//! consistent and names the very key *and* tag the handle verified under —
+//! The committee certifies each pool under the attestation key of the
+//! pool's own epoch, `PK_att(pool_epoch)` (RFC-0019), and the handle
+//! message binds that epoch, so the service's answer names no epoch: the
+//! enclave verifies the handle under the pool it asked to seal, and a
+//! certificate made for any other pool fails the pairing. The service also
+//! delivers, with the certificate, that epoch's **directory entry**: the canonical
+//! statement that `group_key` is the committee's key for `pool_epoch`,
+//! signed by the epoch before it (`bdp_seal_codec::epoch_entry`). The
+//! enclave checks the entry is consistent and names the very key *and* tag
+//! the handle verified under, for `pool_epoch` —
 //! an entry for some other pair would certify nothing about this seal, and
 //! the tag is half of it, since the registry checks the next epoch's
 //! signature under the tag the entry stores — and carries it with the seal
@@ -46,24 +51,25 @@
 //! ([`crate::request_signer`]). The handle format this crate accepts:
 //!
 //! ```text
-//! handle_message = "bdp-fs-handle-v3" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
+//! handle_message = "bdp-fs-handle-v4" ‖ attester(20) ‖ ctx(32) ‖ lp(seal_id)
 //!                                     ‖ u64le(count) ‖ f_fold(32)
-//!                                     ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
+//!                                     ‖ u32le(pool_epoch)
 //! lp(x)            = u32le(len x) ‖ x
 //! handle.signature = BLS12-381 threshold signature over handle_message (G1, 48 bytes compressed)
-//! handle.group_key = the key the committee signed under (G2, 96 bytes compressed)
+//! handle.group_key = PK_att(pool_epoch), the key the committee signed under (G2, 96 bytes compressed)
 //! handle.dst       = the RFC 9380 domain separation tag the signature verifies under
 //! verify:  e(signature, G2) == e(H2C(handle_message, dst), group_key)
 //! ```
 //!
-//! **The certificate commits to the batch's contents** (v3, RFC-0015):
-//! `count` and `f_fold` are the two statements about the batch this side
-//! sent and the service checked against its own finalized claims, and the
-//! committee now signs them, so a certificate cannot be moved onto a batch
-//! of another size or another set of fingerprints. The epoch and the day
-//! are in the message for the same reason: the enclave certifies a day the
-//! committee stated rather than one the host put in the response, and a
-//! handle cannot be replayed under another epoch's key.
+//! **The certificate commits to the batch's contents**: `count` and
+//! `f_fold` are the two statements about the batch this side sent and the
+//! service checked against its own finalized claims, and the committee
+//! signs them, so a certificate cannot be moved onto a batch of another
+//! size or another set of fingerprints. The pool epoch is in the message
+//! for the same reason: a handle cannot be replayed under another pool or
+//! another epoch's key. No day is: the day a settlement is offered under is
+//! the one the request named, which the enclave checks and signs itself
+//! (RFC-0019), so a seal holds nothing derived from when it was made.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -81,9 +87,8 @@ use ark_ff::field_hashers::DefaultFieldHasher;
 use ark_serialize::CanonicalDeserialize;
 use bdp_seal_codec::epoch_entry::{EpochEntry, EpochEntryError, SignedEpochEntry};
 use bdp_seal_codec::group_key::decode_group_key;
-use chrono::{DateTime, Duration, NaiveDate, Utc};
 use sha2::{Digest, Sha256};
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::fold::FoldAccumulator;
 use crate::prover::SealInput;
@@ -169,7 +174,7 @@ impl SealError {
 /// it from the seal's contents.
 pub use bdp_seal_codec::settlement::seal_id;
 
-/// The bytes the committee signs for a handle (v3, RFC-0015), and their
+/// The bytes the committee signs for a handle (v4, RFC-0019), and their
 /// domain: the layout lives in `bdp-seal-codec`, where a verifier that
 /// holds the committee's signature rebuilds it from.
 pub use bdp_seal_codec::handle::{handle_message, HANDLE_DOMAIN};
@@ -194,23 +199,20 @@ pub struct CommitteeHandle {
     pub count: u64,
     /// The fold of those fingerprints under `ctx`, likewise signed.
     pub f_fold: [u8; 32],
-    /// The committee signing epoch that certified the batch — the epoch of
-    /// the key `signature` was made under, not the epoch of the claim pool
-    /// the batch was accumulated in.
-    pub fs_epoch: u32,
-    /// The key `signature` was made under: BLS12-381 G2, compressed
-    /// (96 bytes).
+    /// The key `signature` was made under, `PK_att(pool_epoch)` of the
+    /// claim pool the enclave asked to seal (RFC-0019): BLS12-381 G2,
+    /// compressed (96 bytes). The handle names no epoch of its own; the
+    /// signature covers the pool epoch, which [`verify_handle`] takes from
+    /// the enclave's batch.
     pub group_key: Vec<u8>,
     /// The RFC 9380 hash-to-curve domain separation tag `signature` is
     /// verified under. Non-empty and ASCII, as every published tag is.
     pub dst: Vec<u8>,
     /// BLS12-381 G1, compressed.
     pub signature: Vec<u8>,
-    /// The settlement day the committee dated the batch to.
-    pub worldwide_day: u64,
-    /// The signing epoch's directory entry, as delivered: the statement
-    /// that `group_key` is the committee's key for `fs_epoch`. `None` when
-    /// the answering node does not hold it.
+    /// The pool epoch's directory entry, as delivered: the statement that
+    /// `group_key` is the committee's key for `pool_epoch`. `None` when the
+    /// answering node does not hold it.
     pub epoch_entry: Option<EpochEntry>,
 }
 
@@ -233,7 +235,9 @@ fn hash_to_g1(msg: &[u8], dst: &[u8]) -> Result<G1Affine, SealError> {
         .map_err(|e| SealError::HandleInvalid(format!("hash-to-curve: {e}")))
 }
 
-/// Verify a committee handle under the key and tag it came with.
+/// Verify a committee handle under the key and tag it came with, as a
+/// certificate for the claim pool `pool_epoch` — the pool the enclave asked
+/// to seal, never a value the service answered.
 ///
 /// Both are the handle's own (see [`CommitteeHandle`]): this deployment
 /// pins no committee, so what is checked here is that the signature is the
@@ -257,7 +261,7 @@ fn hash_to_g1(msg: &[u8], dst: &[u8]) -> Result<G1Affine, SealError> {
 /// empty domain separation tag) or not ASCII, when the key or the signature
 /// is not a point of the right group, when either is the identity, or when
 /// the pairing check fails.
-pub fn verify_handle(handle: &CommitteeHandle) -> Result<(), SealError> {
+pub fn verify_handle(handle: &CommitteeHandle, pool_epoch: u32) -> Result<(), SealError> {
     if handle.dst.is_empty() {
         return Err(SealError::HandleInvalid(
             "handle DST is empty; RFC 9380 forbids an empty domain separation tag".into(),
@@ -286,8 +290,7 @@ pub fn verify_handle(handle: &CommitteeHandle) -> Result<(), SealError> {
         &handle.seal_id,
         handle.count,
         &handle.f_fold,
-        handle.fs_epoch,
-        handle.worldwide_day,
+        pool_epoch,
     );
     let h = hash_to_g1(&msg, &handle.dst)?;
     // e(sig, G2) == e(H(msg), pk)
@@ -300,120 +303,6 @@ pub fn verify_handle(handle: &CommitteeHandle) -> Result<(), SealError> {
             "pairing check failed: not this key's signature over this handle".into(),
         ))
     }
-}
-
-/// The UTC span during which the local calendar date `day` (`YYYYMMDD`)
-/// exists somewhere on Earth: `[(D−1) 10:00Z, (D+1) 12:00Z)`.
-///
-/// A date begins at `D 00:00` in UTC+14 and ends at `D 24:00` in UTC−12, so
-/// the span is about 50 hours wide and consecutive days overlap: an instant
-/// belongs to two days, and either one dates it honestly. That is why the
-/// enclave checks a day against a span rather than against a date.
-///
-/// `None` when `day` is not a calendar date in `YYYYMMDD` form — a
-/// four-digit year from 1970 on, a month and a day of the month that exist
-/// (leap years included).
-pub fn worldwide_day_span(day: u64) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-    let year = i32::try_from(day / 10_000).ok()?;
-    if !(1970..=9999).contains(&year) {
-        return None;
-    }
-    let month = u32::try_from((day / 100) % 100).ok()?;
-    let dom = u32::try_from(day % 100).ok()?;
-    let date = NaiveDate::from_ymd_opt(year, month, dom)?;
-    let start = date.pred_opt()?.and_hms_opt(10, 0, 0)?.and_utc();
-    let end = date.succ_opt()?.and_hms_opt(12, 0, 0)?.and_utc();
-    Some((start, end))
-}
-
-/// Why the day a committee dated a batch to cannot be the day it settled
-/// on. A **soft** finding: the seal is signed as received, the mismatch is
-/// logged and counted (`prover_seal_day_mismatches_total{reason}`), and the
-/// operator decides what to alert on. The day is the committee's statement
-/// inside its own signature; which day a batch is *offered* under is the
-/// committee's and L2's call, and a batch a provider delivered late is not
-/// something the enclave should keep out of a seal on its own.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DayMismatch {
-    /// Not a `YYYYMMDD` calendar date.
-    NotADate { day: u64 },
-    /// A date whose span does not meet the window the batch could have
-    /// settled in.
-    OutOfSpan {
-        day: u64,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-        earliest_settlement: DateTime<Utc>,
-        latest: DateTime<Utc>,
-    },
-}
-
-impl DayMismatch {
-    /// The `reason` label of `prover_seal_day_mismatches_total`.
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::NotADate { .. } => "not_a_date",
-            Self::OutOfSpan { .. } => "out_of_span",
-        }
-    }
-}
-
-impl fmt::Display for DayMismatch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotADate { day } => write!(f, "worldwide day {day} is not a YYYYMMDD date"),
-            Self::OutOfSpan {
-                day,
-                start,
-                end,
-                earliest_settlement,
-                latest,
-            } => write!(
-                f,
-                "worldwide day {day} cannot date this batch: span [{}, {}) does not meet [{}, {}]",
-                start.to_rfc3339(),
-                end.to_rfc3339(),
-                earliest_settlement.to_rfc3339(),
-                latest.to_rfc3339(),
-            ),
-        }
-    }
-}
-
-/// Whether `day` can be the day this batch settled on.
-///
-/// The day has to be a date, and its span has to meet the window the batch
-/// could have settled in: from the earliest record's settlement instant to
-/// now plus the clock skew the deployment tolerates. A span entirely before
-/// the first record settled dates another batch; one that starts after the
-/// skewed now dates a batch that has not happened. A record a provider
-/// delivered days late passes: its settlement is the window's start, and
-/// any day from then on meets it.
-///
-/// Nothing narrower is checkable here: the enclave holds no committee
-/// calendar, and one instant belongs to two days by construction.
-fn check_worldwide_day(
-    day: u64,
-    earliest_settlement: DateTime<Utc>,
-    now: DateTime<Utc>,
-    future_skew_secs: i64,
-) -> Result<(), DayMismatch> {
-    let Some((start, end)) = worldwide_day_span(day) else {
-        return Err(DayMismatch::NotADate { day });
-    };
-    let latest = Duration::try_seconds(future_skew_secs)
-        .and_then(|skew| now.checked_add_signed(skew))
-        .unwrap_or(now);
-    if start > latest || end <= earliest_settlement {
-        return Err(DayMismatch::OutOfSpan {
-            day,
-            start,
-            end,
-            earliest_settlement,
-            latest,
-        });
-    }
-    Ok(())
 }
 
 /// What the enclave asks the committee to seal, signed.
@@ -508,10 +397,6 @@ pub struct ClaimedBatch {
     pub units: u64,
     /// The total's fraction, in units of 10^-18.
     pub atto: u64,
-    /// The earliest instant any claimed record settled at. A record that has
-    /// not settled is never claimed, so every batch has one, and no
-    /// worldwide day that ended before it can date this batch.
-    pub earliest_settlement: DateTime<Utc>,
     /// Why the batch cannot be totalled exactly (a malformed amount, an
     /// overflow); such a batch is never sealed.
     pub invalid: Option<String>,
@@ -525,7 +410,6 @@ pub struct CommitteeSealSource {
     sealer: Arc<dyn CommitteeSealer>,
     signer: RequestSigner,
     attester: [u8; 20],
-    future_skew_secs: i64,
 }
 
 impl std::fmt::Debug for CommitteeSealSource {
@@ -541,31 +425,17 @@ impl CommitteeSealSource {
     /// signing with its enclave.
     ///
     /// The committee is not configured here, it is disclosed per seal
-    /// (RFC-0015). `future_skew_secs` is the eligibility window's
-    /// future-skew tolerance (`bdp_fingerprint::Window::future_skew_secs`,
-    /// 300 seconds by default): the same allowance the fingerprint stage
-    /// makes for a settlement dated slightly ahead of local time, applied
-    /// to the day a committee dates the batch to.
-    pub fn new(
-        sealer: Arc<dyn CommitteeSealer>,
-        signer: RequestSigner,
-        future_skew_secs: i64,
-    ) -> Self {
+    /// (RFC-0015).
+    pub fn new(sealer: Arc<dyn CommitteeSealer>, signer: RequestSigner) -> Self {
         Self {
             sealer,
             attester: signer.attester(),
             signer,
-            future_skew_secs,
         }
     }
 
-    /// The seal input when the committee certified the batch, and the day
-    /// mismatch to report if its day cannot date the batch.
-    async fn seal_one(
-        &self,
-        batch: &ClaimedBatch,
-        sequence: u64,
-    ) -> Result<(SealInput, Option<DayMismatch>), SealError> {
+    /// The seal input when the committee certified the batch.
+    async fn seal_one(&self, batch: &ClaimedBatch, sequence: u64) -> Result<SealInput, SealError> {
         // The enclave certifies a total only over records whose amounts it
         // could add exactly.
         if let Some(reason) = &batch.invalid {
@@ -621,60 +491,38 @@ impl CommitteeSealSource {
                 "handle certifies another count or fold than this batch".into(),
             ));
         }
-        verify_handle(&handle)?;
+        // Each pool is certified under its own epoch's key (RFC-0019), and
+        // the handle message binds the epoch: verified as a certificate for
+        // this batch's pool, one made for another pool fails the pairing.
+        verify_handle(&handle, batch.pool_epoch)?;
         // The entry must be a consistent statement about *this* key and
-        // tag: an entry whose digest, fields, key or tag disagree is a
-        // certificate the committee assembled wrong, and the seal is refused
-        // by name rather than carried to L2 to fail there. `sig_prev` is
-        // L2's to verify.
+        // tag for *this* pool's epoch: an entry whose digest, fields, epoch,
+        // key or tag disagree is a certificate the committee assembled
+        // wrong, and the seal is refused by name rather than carried to L2
+        // to fail there. `sig_prev` is L2's to verify.
         let epoch_entry = handle
             .epoch_entry
             .as_ref()
             .map(|entry| {
                 entry
-                    .check_certifies(handle.fs_epoch, &handle.group_key, &handle.dst)
+                    .check_certifies(batch.pool_epoch, &handle.group_key, &handle.dst)
                     .map(|_| entry.signed())
             })
             .transpose()
             .map_err(SealError::EpochEntryInvalid)?;
-        // The day is inside the committee's signature: the committee's
-        // statement, signed through as received. A day that cannot date the
-        // batch the enclave tallied is a soft finding — logged, counted, and
-        // left to the operator's alerting (RFC-0015). Meaningful once the
-        // service exports `YYYYMMDD` days (PL-406); until then every day is
-        // `not_a_date`.
-        let day_mismatch = check_worldwide_day(
-            handle.worldwide_day,
-            batch.earliest_settlement,
-            Utc::now(),
-            self.future_skew_secs,
-        )
-        .err();
-        if let Some(mismatch) = &day_mismatch {
-            warn!(
-                ctx = %hex::encode(&batch.ctx[..8]),
-                count = batch.count,
-                worldwide_day = handle.worldwide_day,
-                reason = mismatch.label(),
-                "batch sealed under a day that cannot date it: {mismatch}"
-            );
-        }
-        let input = SealInput {
+        Ok(SealInput {
             context: batch.ctx,
             seal_id: id.to_vec(),
             count: batch.count,
             f_fold: batch.f_fold,
             pool_epoch: batch.pool_epoch,
-            fs_epoch: handle.fs_epoch,
             fs_group_key: handle.group_key,
             handle_dst: handle.dst,
             epoch_entry,
             currency,
             units: batch.units,
             atto: batch.atto,
-            worldwide_day: handle.worldwide_day,
-        };
-        Ok((input, day_mismatch))
+        })
     }
 }
 
@@ -689,10 +537,7 @@ impl CommitteeSealSource {
     pub async fn seals_for(&self, claimed: &[ClaimedBatch], sequence: u64) -> Vec<SealAttempt> {
         let mut out = Vec::with_capacity(claimed.len());
         for batch in claimed {
-            let (result, day_mismatch) = match self.seal_one(batch, sequence).await {
-                Ok((input, mismatch)) => (Ok(input), mismatch),
-                Err(e) => (Err(e), None),
-            };
+            let result = self.seal_one(batch, sequence).await;
             if let Err(e) = &result {
                 warn!(
                     ctx = %hex::encode(&batch.ctx[..8]),
@@ -707,7 +552,6 @@ impl CommitteeSealSource {
                 ctx: batch.ctx,
                 pool_epoch: batch.pool_epoch,
                 result,
-                day_mismatch,
             });
         }
         out
@@ -722,10 +566,6 @@ pub struct SealAttempt {
     /// The claim pool the batch was recorded in.
     pub pool_epoch: u32,
     pub result: Result<SealInput, SealError>,
-    /// The committee dated the batch to a day that cannot date it. The seal
-    /// is still made; this is for the log and
-    /// `prover_seal_day_mismatches_total{reason}`.
-    pub day_mismatch: Option<DayMismatch>,
 }
 
 impl SealAttempt {
@@ -768,7 +608,6 @@ pub fn tally_claimed(currency: u16, records: impl IntoIterator<Item = Claim>) ->
         fingerprint,
         units,
         atto,
-        settlement,
     } in records
     {
         let (entry, fold, seen) = by_ctx.entry((ctx, pool_epoch)).or_insert_with(|| {
@@ -781,7 +620,6 @@ pub fn tally_claimed(currency: u16, records: impl IntoIterator<Item = Claim>) ->
                     currency,
                     units: 0,
                     atto: 0,
-                    earliest_settlement: settlement,
                     invalid: None,
                 },
                 FoldAccumulator::new(),
@@ -792,7 +630,6 @@ pub fn tally_claimed(currency: u16, records: impl IntoIterator<Item = Claim>) ->
             continue;
         }
         entry.count += 1;
-        entry.earliest_settlement = entry.earliest_settlement.min(settlement);
         fold.add(&fingerprint, &ctx);
         entry.f_fold = fold.root_bytes();
         if entry.invalid.is_some() {
@@ -820,12 +657,13 @@ pub fn tally_claimed(currency: u16, records: impl IntoIterator<Item = Claim>) ->
     by_ctx.into_values().map(|(batch, _, _)| batch).collect()
 }
 
-/// A stand-in committee for tests: one BLS12-381 key signs every handle.
+/// A stand-in committee for tests: one BLS12-381 key signs every handle,
+/// whatever the pool's epoch.
 #[cfg(any(test, feature = "test-util"))]
 pub mod stand_in {
     use super::{
         handle_message, hash_to_g1, AffineRepr, CommitteeHandle, CommitteeSealer, Digest, Future,
-        G2Affine, HashToCurve, Pin, SealError, SealRequest, Utc,
+        G2Affine, HashToCurve, Pin, SealError, SealRequest,
     };
     use ark_ec::CurveGroup;
     use ark_ff::{PrimeField, UniformRand};
@@ -837,23 +675,17 @@ pub mod stand_in {
     /// RFC 9380 tag, since nothing in the BDP compares it to anything.
     pub const STAND_IN_HANDLE_DST: &[u8] = b"BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_";
 
-    /// Today's date as the `YYYYMMDD` worldwide day a real committee sends.
-    ///
-    /// Derived rather than pinned so that a stand-in seal dates the batch
-    /// the caller just made: the enclave refuses a day that cannot belong
-    /// to the batch, and a constant here would expire.
-    pub fn today() -> u64 {
-        use chrono::Datelike;
-        let now = Utc::now().date_naive();
-        u64::try_from(now.year()).unwrap_or(0) * 10_000
-            + u64::from(now.month()) * 100
-            + u64::from(now.day())
-    }
+    /// The `YYYYMMDD` day the stand-in's directory entries say an epoch
+    /// opens on. Nothing in the BDP reads it.
+    pub const STAND_IN_START_WWD: u32 = 20_260_907;
 
     pub struct StandInCommittee {
         sk: ark_bls12_381::Fr,
+        /// The epoch [`epoch_entry`](Self::epoch_entry) describes. A handle
+        /// is certified under the requested pool's epoch, as a real
+        /// committee certifies it (RFC-0019), and carries that epoch's
+        /// entry.
         pub epoch: u32,
-        pub worldwide_day: u64,
         pub dst: Vec<u8>,
     }
 
@@ -864,7 +696,6 @@ pub mod stand_in {
             Self {
                 sk: ark_bls12_381::Fr::from_le_bytes_mod_order(&bytes),
                 epoch,
-                worldwide_day: today(),
                 dst: STAND_IN_HANDLE_DST.to_vec(),
             }
         }
@@ -873,7 +704,6 @@ pub mod stand_in {
             Self {
                 sk: ark_bls12_381::Fr::rand(&mut ark_std::rand::rngs::OsRng),
                 epoch,
-                worldwide_day: today(),
                 dst: STAND_IN_HANDLE_DST.to_vec(),
             }
         }
@@ -887,21 +717,26 @@ pub mod stand_in {
             out
         }
 
-        /// The stand-in's directory entry: consistent, naming its own key,
-        /// with a signature-shaped `sig_prev` for every epoch after 0. The
-        /// signature is not one a previous committee made — nothing in the
-        /// BDP verifies it, and L2 would refuse it.
+        /// The stand-in's directory entry for [`epoch`](Self::epoch).
         pub fn epoch_entry(&self) -> EpochEntry {
-            let sig_prev = if self.epoch == 0 {
+            self.epoch_entry_for(self.epoch)
+        }
+
+        /// The stand-in's directory entry for `epoch`: consistent, naming
+        /// its own key, with a signature-shaped `sig_prev` for every epoch
+        /// after 0. The signature is not one a previous committee made —
+        /// nothing in the BDP verifies it, and L2 would refuse it.
+        pub fn epoch_entry_for(&self, epoch: u32) -> EpochEntry {
+            let sig_prev = if epoch == 0 {
                 Vec::new()
             } else {
                 vec![0x5E; SIG_PREV_LEN]
             };
             EntryFields {
-                epoch: self.epoch,
+                epoch,
                 pk_att: g2_to_eip2537(&self.group_key()).expect("the stand-in key is a key"),
                 dst: self.dst.clone(),
-                start_wwd: u32::try_from(self.worldwide_day).unwrap_or(u32::MAX),
+                start_wwd: STAND_IN_START_WWD,
                 members_hash: [0x5A; 32],
                 prev_hash: [0; 32],
             }
@@ -918,8 +753,9 @@ pub mod stand_in {
             out
         }
 
-        /// The handle this committee returns for `request`, carrying the
-        /// key and tag it signed under, as a real service will.
+        /// The handle this committee returns for `request`: certified under
+        /// the requested pool's epoch, carrying the key and tag it signed
+        /// under and that epoch's entry, as a real service will.
         pub fn handle(&self, request: &SealRequest) -> CommitteeHandle {
             CommitteeHandle {
                 attester: request.attester,
@@ -927,7 +763,6 @@ pub mod stand_in {
                 seal_id: request.seal_id.to_vec(),
                 count: request.count,
                 f_fold: request.f_fold,
-                fs_epoch: self.epoch,
                 group_key: self.group_key(),
                 dst: self.dst.clone(),
                 signature: self.sign(&handle_message(
@@ -936,11 +771,9 @@ pub mod stand_in {
                     &request.seal_id,
                     request.count,
                     &request.f_fold,
-                    self.epoch,
-                    self.worldwide_day,
+                    request.pool_epoch,
                 )),
-                worldwide_day: self.worldwide_day,
-                epoch_entry: Some(self.epoch_entry()),
+                epoch_entry: Some(self.epoch_entry_for(request.pool_epoch)),
             }
         }
     }
@@ -981,6 +814,7 @@ mod tests {
         SealId,
         Count,
         Fold,
+        Epoch,
     }
 
     /// A committee that signs a valid handle — for another request than the
@@ -1010,6 +844,7 @@ mod tests {
                 }
                 Swap::Count => other.count += 1,
                 Swap::Fold => other.f_fold[0] ^= 0xFF,
+                Swap::Epoch => other.pool_epoch += 1,
             }
             Box::pin(async move { Ok(self.committee.handle(&other)) })
         }
@@ -1060,45 +895,20 @@ mod tests {
         }
     }
 
-    /// The default future skew (`bdp_fingerprint::Window`), which this
-    /// crate cannot depend on.
-    const SKEW: i64 = 300;
-
-    /// When the records of a test batch settled. Fixed rather than
-    /// `Utc::now()`-relative: the day check compares a span against
-    /// `[earliest settlement, now + skew]`, and only a pinned settlement
-    /// makes a pinned day's verdict the same next year as today.
-    fn settled_at() -> DateTime<Utc> {
-        "2026-09-10T09:00:00Z"
-            .parse::<DateTime<Utc>>()
-            .expect("a valid instant")
-    }
-
     /// The settlement currency every test batch totals in (GBP).
     const GBP: u16 = 826;
-
-    /// A claim of one record, with a fingerprint distinct per `n`.
-    fn claim(ctx: [u8; 32], n: u8, units: u64, atto: u64) -> Claim {
-        claim_settled(ctx, n, units, atto, settled_at())
-    }
 
     /// The pool every test claim is recorded in unless a test says otherwise.
     const POOL: u32 = 9;
 
-    fn claim_settled(
-        ctx: [u8; 32],
-        n: u8,
-        units: u64,
-        atto: u64,
-        settlement: DateTime<Utc>,
-    ) -> Claim {
+    /// A claim of one record, with a fingerprint distinct per `n`.
+    fn claim(ctx: [u8; 32], n: u8, units: u64, atto: u64) -> Claim {
         Claim {
             ctx,
             pool_epoch: POOL,
             fingerprint: [n; 32],
             units,
             atto,
-            settlement,
         }
     }
 
@@ -1108,7 +918,7 @@ mod tests {
             .expect("one context")
     }
 
-    /// **Byte-for-byte pin of the handle message (v3).** The fingerprint
+    /// **Byte-for-byte pin of the handle message (v4).** The fingerprint
     /// service builds the same bytes from its own finalized claims and signs
     /// them; a byte of drift refuses every certificate, so the layout is
     /// pinned field by field and as a whole.
@@ -1124,6 +934,11 @@ mod tests {
         h.update(42u64.to_le_bytes());
         h.update([0xF0; 32]);
         assert_eq!(id, <[u8; 32]>::from(h.finalize()));
+        // The id the service, L2 and the attester library pin for this pool.
+        assert_eq!(
+            hex::encode(id),
+            "50423b68be5d0a5118c7b88239858b0f99cadf2491af8791270e9e3049a96ac5"
+        );
         assert_ne!(id, seal_id(&ctx, 6, 9, 42, &[0xF0; 32]), "another sequence");
         assert_ne!(id, seal_id(&ctx, 5, 10, 42, &[0xF0; 32]), "another pool");
         // The message pin uses the vector's seal id, shared with the service
@@ -1133,28 +948,26 @@ mod tests {
                 .expect("hex")
                 .try_into()
                 .expect("32 bytes");
-        let msg = handle_message(&ATTESTER, &ctx, &id, 42, &[0xF0; 32], 9, 20_331);
-        assert_eq!(msg.len(), 16 + 20 + 32 + 4 + 32 + 8 + 32 + 4 + 8);
-        assert_eq!(&msg[..16], b"bdp-fs-handle-v3");
+        let msg = handle_message(&ATTESTER, &ctx, &id, 42, &[0xF0; 32], 9);
+        assert_eq!(msg.len(), 16 + 20 + 32 + 4 + 32 + 8 + 32 + 4);
+        assert_eq!(&msg[..16], b"bdp-fs-handle-v4");
         assert_eq!(&msg[16..36], &ATTESTER);
         assert_eq!(&msg[36..68], &ctx);
         assert_eq!(&msg[68..72], &32u32.to_le_bytes());
         assert_eq!(&msg[72..104], &id);
         assert_eq!(&msg[104..112], &42u64.to_le_bytes(), "u64le count");
         assert_eq!(&msg[112..144], &[0xF0; 32], "f_fold");
-        assert_eq!(&msg[144..148], &9u32.to_le_bytes());
-        assert_eq!(&msg[148..], &20_331u64.to_le_bytes());
+        assert_eq!(&msg[144..], &9u32.to_le_bytes(), "u32le pool epoch");
         assert_eq!(
             hex::encode(&msg),
-            "6264702d66732d68616e646c652d7633\
+            "6264702d66732d68616e646c652d7634\
              a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7\
              c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7\
              20000000\
              10c3e8b104695f5a9ec6401c657e31d8f7bccd06bdd6e0878a1f5f34fe05369b\
              2a00000000000000\
              f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0\
-             09000000\
-             6b4f000000000000"
+             09000000"
                 .replace(['\n', ' '], "")
         );
     }
@@ -1162,14 +975,14 @@ mod tests {
     #[test]
     fn test_every_field_of_the_handle_message_moves_the_bytes() {
         // Nothing the committee certifies rides outside the signature: the
-        // batch's contents move the message exactly as the cursor and the
-        // attempt do.
+        // batch's contents and the pool move the message exactly as the
+        // cursor and the attempt do.
         let ctx = [0xC7; 32];
         let id = seal_id(&ctx, 5, 9, 42, &[0xF0; 32]);
-        let base = handle_message(&ATTESTER, &ctx, &id, 42, &[0xF0; 32], 9, 20_331);
+        let base = handle_message(&ATTESTER, &ctx, &id, 42, &[0xF0; 32], 9);
         for other in [
-            handle_message(&[0xA8; 20], &ctx, &id, 42, &[0xF0; 32], 9, 20_331),
-            handle_message(&ATTESTER, &[0xC8; 32], &id, 42, &[0xF0; 32], 9, 20_331),
+            handle_message(&[0xA8; 20], &ctx, &id, 42, &[0xF0; 32], 9),
+            handle_message(&ATTESTER, &[0xC8; 32], &id, 42, &[0xF0; 32], 9),
             handle_message(
                 &ATTESTER,
                 &ctx,
@@ -1177,12 +990,10 @@ mod tests {
                 42,
                 &[0xF0; 32],
                 9,
-                20_331,
             ),
-            handle_message(&ATTESTER, &ctx, &id, 43, &[0xF0; 32], 9, 20_331),
-            handle_message(&ATTESTER, &ctx, &id, 42, &[0xF1; 32], 9, 20_331),
-            handle_message(&ATTESTER, &ctx, &id, 42, &[0xF0; 32], 10, 20_331),
-            handle_message(&ATTESTER, &ctx, &id, 42, &[0xF0; 32], 9, 20_332),
+            handle_message(&ATTESTER, &ctx, &id, 43, &[0xF0; 32], 9),
+            handle_message(&ATTESTER, &ctx, &id, 42, &[0xF1; 32], 9),
+            handle_message(&ATTESTER, &ctx, &id, 42, &[0xF0; 32], 10),
         ] {
             assert_ne!(base, other);
         }
@@ -1192,9 +1003,9 @@ mod tests {
     /// implementations cannot drift apart. The service (`fingerprint-service-next`,
     /// `fp-core/tests/seal_handle.rs`) computes this same vector with blst
     /// (`blst_hash_to_g1`, RFC 9380 `BLS12381G1_XMD:SHA-256_SSWU_RO_`) under its
-    /// `DST_SEAL`; this side computes it with arkworks. Message (v3): attester
+    /// `DST_SEAL`; this side computes it with arkworks. Message (v4): attester
     /// `0xA7`×20, ctx `0xC7`×32, `seal_id(ctx, 5)`, count 42, fold `0xF0`×32,
-    /// epoch 9, day 20331.
+    /// pool epoch 9.
     #[test]
     fn test_handle_point_matches_the_fingerprint_service_vector() {
         use ark_serialize::CanonicalSerialize;
@@ -1207,8 +1018,8 @@ mod tests {
                 .expect("hex")
                 .try_into()
                 .expect("32 bytes");
-        let msg = handle_message(&[0xA7; 20], &ctx, &id, 42, &[0xF0; 32], 9, 20_331);
-        assert_eq!(msg.len(), 156);
+        let msg = handle_message(&[0xA7; 20], &ctx, &id, 42, &[0xF0; 32], 9);
+        assert_eq!(msg.len(), 148);
         let point = hash_to_g1(&msg, DST_SEAL).expect("hash-to-curve");
         let mut compressed = Vec::new();
         point
@@ -1216,8 +1027,8 @@ mod tests {
             .expect("serialize");
         assert_eq!(
             hex::encode(compressed),
-            "b2a65457b260a50c91dc8a9ce8e224b6a922bb9f4d8503d4464ba6304b79a9b1\
-             084ef6c22fb0702f20455b4bd7ce9e0e"
+            "b951309c22f33e759d25d958861b506da950d3b60c2f46893874650596913ed5\
+             f5d66c92abba442ddcd7eaec0e06f272"
                 .replace(['\n', ' '], "")
         );
     }
@@ -1239,15 +1050,18 @@ mod tests {
         let handle = committee.handle(&request);
         assert_eq!(handle.group_key, committee.group_key());
         assert_eq!(handle.dst, STAND_IN_HANDLE_DST.to_vec());
-        assert!(verify_handle(&handle).is_ok());
+        assert!(verify_handle(&handle, 1).is_ok());
 
         // A handle whose key is not the one that signed it: well formed,
         // and not this signature's key.
         assert!(matches!(
-            verify_handle(&CommitteeHandle {
-                group_key: other.group_key(),
-                ..handle.clone()
-            }),
+            verify_handle(
+                &CommitteeHandle {
+                    group_key: other.group_key(),
+                    ..handle.clone()
+                },
+                1
+            ),
             Err(SealError::HandleInvalid(_))
         ));
 
@@ -1255,48 +1069,46 @@ mod tests {
         // made under, both break the pairing.
         let mut tampered = handle.clone();
         tampered.ctx[0] ^= 1;
-        assert!(verify_handle(&tampered).is_err());
-        // The day and the epoch are covered: a host that edits the response
-        // breaks the committee's signature.
-        let mut other_day = handle.clone();
-        other_day.worldwide_day += 1;
-        assert!(verify_handle(&other_day).is_err());
-        let mut other_epoch = handle.clone();
-        other_epoch.fs_epoch += 1;
-        assert!(verify_handle(&other_epoch).is_err());
+        assert!(verify_handle(&tampered, 1).is_err());
+        // The pool epoch is covered: the handle is no certificate for
+        // another pool than the one the committee signed it for.
+        assert!(verify_handle(&handle, 2).is_err());
         // The batch's contents are certified, not echoed: a certificate read
         // as covering another count or another set of fingerprints does not
         // verify.
         let mut other_count = handle.clone();
         other_count.count += 1;
-        assert!(verify_handle(&other_count).is_err());
+        assert!(verify_handle(&other_count, 1).is_err());
         let mut other_fold = handle.clone();
         other_fold.f_fold[0] ^= 1;
-        assert!(verify_handle(&other_fold).is_err());
+        assert!(verify_handle(&other_fold, 1).is_err());
         let mut other_attester = handle.clone();
         other_attester.attester[0] ^= 1;
-        assert!(verify_handle(&other_attester).is_err());
+        assert!(verify_handle(&other_attester, 1).is_err());
         let mut other_id = handle.clone();
         other_id.seal_id[0] ^= 1;
-        assert!(verify_handle(&other_id).is_err());
+        assert!(verify_handle(&other_id, 1).is_err());
         let mut bad_sig = handle.clone();
         bad_sig.signature[5] ^= 1;
-        assert!(verify_handle(&bad_sig).is_err());
+        assert!(verify_handle(&bad_sig, 1).is_err());
         let mut short_sig = handle.clone();
         short_sig.signature.pop();
-        assert!(verify_handle(&short_sig).is_err());
-        assert!(verify_handle(&tampered).is_err());
-        assert!(verify_handle(&CommitteeHandle {
-            dst: b"other-dst".to_vec(),
-            ..handle.clone()
-        })
+        assert!(verify_handle(&short_sig, 1).is_err());
+        assert!(verify_handle(&tampered, 1).is_err());
+        assert!(verify_handle(
+            &CommitteeHandle {
+                dst: b"other-dst".to_vec(),
+                ..handle.clone()
+            },
+            1
+        )
         .is_err());
     }
 
     /// A certificate the committee really made — over a batch of another
     /// size, or another set of fingerprints — verifies as what it is: a
-    /// statement about something else. Since the v3 handle message the
-    /// batch's contents are inside the signature, so this is a pairing
+    /// statement about something else. The handle message carries the
+    /// batch's contents inside the signature, so this is a pairing
     /// failure and not a matter of trusting an echoed field.
     #[test]
     fn test_a_certificate_over_another_count_or_fold_does_not_verify() {
@@ -1311,7 +1123,7 @@ mod tests {
             enclave_pk: [0; 32],
             enclave_sig: [0; 64],
         };
-        assert!(verify_handle(&committee.handle(&request)).is_ok());
+        assert!(verify_handle(&committee.handle(&request), 1).is_ok());
 
         // The committee signed another batch; the handle reports this one's
         // count and fold beside that signature.
@@ -1330,7 +1142,7 @@ mod tests {
                 f_fold: request.f_fold,
                 ..committee.handle(&other)
             };
-            let err = verify_handle(&handle)
+            let err = verify_handle(&handle, 1)
                 .expect_err("a certificate for another batch certifies this one of nothing");
             assert!(matches!(err, SealError::HandleInvalid(_)), "{err}");
         }
@@ -1359,10 +1171,13 @@ mod tests {
             vec![0u8; 96],
             committee.group_key()[..95].to_vec(),
         ] {
-            let err = verify_handle(&CommitteeHandle {
-                group_key: key,
-                ..handle.clone()
-            })
+            let err = verify_handle(
+                &CommitteeHandle {
+                    group_key: key,
+                    ..handle.clone()
+                },
+                1,
+            )
             .expect_err("a key that is not a compressed G2 point verifies nothing");
             assert!(matches!(err, SealError::HandleInvalid(_)), "{err}");
         }
@@ -1384,165 +1199,16 @@ mod tests {
             enclave_sig: [0; 64],
         });
         for dst in [Vec::new(), "BDP-FS-HANDLE-Vé".as_bytes().to_vec()] {
-            let err = verify_handle(&CommitteeHandle {
-                dst,
-                ..handle.clone()
-            })
+            let err = verify_handle(
+                &CommitteeHandle {
+                    dst,
+                    ..handle.clone()
+                },
+                1,
+            )
             .expect_err("a malformed tag is refused");
             assert!(matches!(err, SealError::HandleInvalid(_)), "{err}");
         }
-    }
-
-    #[test]
-    fn test_a_worldwide_day_spans_from_utc_plus_14_to_utc_minus_12() {
-        // 2026-09-10 exists somewhere on Earth from 2026-09-09 10:00Z (the
-        // date opening in UTC+14) until 2026-09-11 12:00Z (it closing in
-        // UTC−12): 50 hours.
-        let (start, end) = worldwide_day_span(20_260_910).expect("a date");
-        assert_eq!(start.to_rfc3339(), "2026-09-09T10:00:00+00:00");
-        assert_eq!(end.to_rfc3339(), "2026-09-11T12:00:00+00:00");
-        assert_eq!((end - start).num_hours(), 50);
-        // Consecutive days overlap by 26 hours, which is why one instant
-        // belongs to two days.
-        let (next_start, _) = worldwide_day_span(20_260_911).expect("a date");
-        assert!(next_start < end);
-        // Leap days exist, invented dates do not.
-        assert!(worldwide_day_span(20_240_229).is_some());
-        for not_a_date in [
-            20_331, // the genesis-relative index the service used to send
-            0,
-            19_691_231,  // before 1970
-            20_260_931,  // September has 30 days
-            20_261_301,  // no thirteenth month
-            20_260_900,  // no zeroth day
-            20_250_229,  // 2025 is not a leap year
-            202_609_100, // not a four-digit year
-            u64::MAX,
-        ] {
-            assert!(
-                worldwide_day_span(not_a_date).is_none(),
-                "{not_a_date} is not a YYYYMMDD date",
-            );
-        }
-    }
-
-    #[test]
-    fn test_the_day_check_takes_any_day_the_batch_could_have_settled_on() {
-        let settled = settled_at(); // 2026-09-10T09:00:00Z
-        let now = "2026-09-11T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        // The day the batch settled on, and its neighbours whose spans still
-        // cover the batch.
-        for day in [20_260_910, 20_260_911, 20_260_909] {
-            assert_eq!(check_worldwide_day(day, settled, now, SKEW), Ok(()));
-        }
-        // Not a date: refused by name, whatever the batch.
-        let err = check_worldwide_day(20_331, settled, now, SKEW)
-            .expect_err("20331 is an index, not a date");
-        assert!(
-            format!("{err}").contains("worldwide day 20331 is not a YYYYMMDD date"),
-            "{err}",
-        );
-        // Two weeks before the earliest record settled: that span closed
-        // before this batch existed.
-        let err = check_worldwide_day(20_260_827, settled, now, SKEW)
-            .expect_err("a fortnight before the batch");
-        assert!(format!("{err}").contains("cannot date this batch"), "{err}");
-        // A day whose span has not opened yet: the batch has not happened.
-        let err = check_worldwide_day(20_260_913, settled, now, SKEW)
-            .expect_err("a span that starts after now + skew");
-        assert!(format!("{err}").contains("cannot date this batch"), "{err}");
-        // The skew is the only future tolerance: a span opening one second
-        // inside it is taken, one second outside it is not.
-        let opens = worldwide_day_span(20_260_913).expect("a date").0;
-        assert!(
-            check_worldwide_day(20_260_913, settled, opens - Duration::seconds(SKEW), SKEW).is_ok()
-        );
-        assert!(check_worldwide_day(
-            20_260_913,
-            settled,
-            opens - Duration::seconds(SKEW + 1),
-            SKEW
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn test_an_instant_that_belongs_to_two_days_is_dated_by_either() {
-        // 2026-09-10T11:00Z is 2026-09-10 in UTC−12 and already 2026-09-11
-        // in UTC+14. Both days date it, and the enclave takes both.
-        let settled = "2026-09-10T11:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        let now = "2026-09-10T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        for day in [20_260_910, 20_260_911] {
-            let (start, end) = worldwide_day_span(day).expect("a date");
-            assert!(start <= settled && settled < end, "{day} spans the instant");
-            assert_eq!(check_worldwide_day(day, settled, now, SKEW), Ok(()));
-        }
-    }
-
-    #[tokio::test]
-    async fn test_a_day_that_cannot_date_the_batch_is_sealed_through_and_reported() {
-        // End to end through the seal source: the committee signs the day,
-        // so it is not the host's to edit, and the enclave signs it through
-        // as received — a provider that delivers late must not lose its seal
-        // to the enclave's own calendar. The mismatch rides on the attempt
-        // for the log and the metric.
-        async fn day_of(batch: &ClaimedBatch, day: u64) -> Vec<SealAttempt> {
-            let mut committee = StandInCommittee::new(5, 9);
-            committee.worldwide_day = day;
-            CommitteeSealSource::new(Arc::new(committee), signer(), SKEW)
-                .seals_for(std::slice::from_ref(batch), 4)
-                .await
-        }
-
-        let batch = one_batch(); // settled 2026-09-10T09:00:00Z
-                                 // Two days whose spans already opened and still cover the batch.
-        for good in [20_260_910, 20_260_909] {
-            let attempts = day_of(&batch, good).await;
-            assert_eq!(
-                attempts[0].outcome(),
-                "sealed",
-                "day {good} dates the batch"
-            );
-            assert_eq!(attempts[0].day_mismatch, None, "day {good}");
-        }
-        for (bad, label) in [
-            (20_331, "not_a_date"),      // the genesis-relative index: not a date
-            (20_260_827, "out_of_span"), // a fortnight before the batch settled
-            (stand_in::today() + 10_000_000, "out_of_span"), // a decade from now
-        ] {
-            let attempts = day_of(&batch, bad).await;
-            assert_eq!(
-                attempts[0].outcome(),
-                "sealed",
-                "day {bad} is signed through"
-            );
-            let input = attempts[0].result.as_ref().unwrap();
-            assert_eq!(input.worldwide_day, bad, "as the committee stated it");
-            assert_eq!(
-                attempts[0].day_mismatch.as_ref().map(DayMismatch::label),
-                Some(label),
-                "day {bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_the_tally_reports_the_earliest_settlement_of_the_batch() {
-        let early = "2026-09-08T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        let late = "2026-09-12T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        let batches = tally_claimed(
-            GBP,
-            [
-                claim_settled([7u8; 32], 1, 1, 0, late),
-                claim_settled([7u8; 32], 2, 1, 0, early),
-                claim_settled([7u8; 32], 2, 1, 0, early - Duration::days(1)),
-            ],
-        );
-        assert_eq!(batches.len(), 1);
-        assert_eq!(
-            batches[0].earliest_settlement, early,
-            "a re-claimed fingerprint contributes nothing, its settlement included",
-        );
     }
 
     #[test]
@@ -1616,7 +1282,7 @@ mod tests {
         assert!(bad_atto[0].invalid.as_deref().unwrap().contains("10^18"));
         // A bad batch is reported as such by the seal source, not sealed.
         let committee = Arc::new(StandInCommittee::new(3, 9));
-        let source = CommitteeSealSource::new(committee, signer(), SKEW);
+        let source = CommitteeSealSource::new(committee, signer());
         let attempts = source.seals_for(&over, 1).await;
         assert!(matches!(
             attempts[0].result,
@@ -1628,8 +1294,7 @@ mod tests {
     #[tokio::test]
     async fn test_seal_source_verifies_then_hands_over_the_facts() {
         let committee = Arc::new(StandInCommittee::new(3, 9));
-        let source =
-            CommitteeSealSource::new(Arc::<StandInCommittee>::clone(&committee), signer(), SKEW);
+        let source = CommitteeSealSource::new(Arc::<StandInCommittee>::clone(&committee), signer());
         let claimed = tally_claimed(
             GBP,
             [
@@ -1653,16 +1318,12 @@ mod tests {
             s.seal_id,
             seal_id(&[0xC7; 32], 4, POOL, s.count, &s.f_fold).to_vec()
         );
-        assert_eq!(s.fs_epoch, 9);
         assert_eq!(
             (s.fs_group_key.clone(), s.handle_dst.clone()),
             (committee.group_key(), STAND_IN_HANDLE_DST.to_vec()),
             "the seal discloses the key and tag the handle was verified under",
         );
-        assert_eq!(
-            (s.currency, s.units, s.atto, s.worldwide_day),
-            (826, 42, 0, committee.worldwide_day)
-        );
+        assert_eq!((s.currency, s.units, s.atto), (826, 42, 0));
         assert_eq!(
             s.epoch_entry,
             Some(committee.epoch_entry().signed()),
@@ -1677,7 +1338,7 @@ mod tests {
             committee: StandInCommittee::new(3, 9),
             other: StandInCommittee::new(4, 9),
         });
-        let source = CommitteeSealSource::new(liar, signer(), SKEW);
+        let source = CommitteeSealSource::new(liar, signer());
         let attempts = source.seals_for(&claimed, 4).await;
         assert!(attempts.iter().any(|a| a.outcome() == "handle_invalid"));
         assert_eq!(sealed(attempts), 0);
@@ -1712,7 +1373,7 @@ mod tests {
                 committee: StandInCommittee::new(3, 9),
                 entry,
             });
-            CommitteeSealSource::new(sealer, signer(), SKEW)
+            CommitteeSealSource::new(sealer, signer())
                 .seals_for(&claimed, 4)
                 .await
                 .pop()
@@ -1737,7 +1398,7 @@ mod tests {
             Err(SealError::EpochEntryInvalid(EpochEntryError::Digest))
         ));
 
-        // An entry for another epoch than the certificate's.
+        // An entry for another epoch than the pool's.
         let attempt = seal_with(Some(StandInCommittee::new(3, 10).epoch_entry())).await;
         assert!(matches!(
             attempt.result,
@@ -1770,10 +1431,11 @@ mod tests {
             Swap::SealId,
             Swap::Count,
             Swap::Fold,
+            Swap::Epoch,
         ] {
             let committee = StandInCommittee::new(5, 9);
             let sealer = Arc::new(SealsAnotherRequest { committee, swap });
-            let source = CommitteeSealSource::new(sealer, signer(), SKEW);
+            let source = CommitteeSealSource::new(sealer, signer());
             // The handle is validly signed — for something else.
             assert!(
                 matches!(
@@ -1791,7 +1453,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_committee_that_refuses_is_a_committee_error() {
-        let source = CommitteeSealSource::new(Arc::new(RefusingCommittee), signer(), SKEW);
+        let source = CommitteeSealSource::new(Arc::new(RefusingCommittee), signer());
         let batch = one_batch();
         assert!(matches!(
             source.seal_one(&batch, 4).await,
@@ -1836,7 +1498,6 @@ mod tests {
         let source = CommitteeSealSource::new(
             Arc::<Recording>::clone(&sealer) as Arc<dyn CommitteeSealer>,
             signer.clone(),
-            SKEW,
         );
         let attempts = source.seals_for(&[one_batch()], 4).await;
         assert_eq!(attempts[0].outcome(), "sealed");
@@ -1871,7 +1532,6 @@ mod tests {
                 crate::registration::RegistrationSlot::empty(),
                 ATTESTER,
             ),
-            SKEW,
         );
         let attempts = source.seals_for(&[one_batch()], 4).await;
         assert_eq!(attempts[0].outcome(), "unavailable");
@@ -1881,7 +1541,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_committee_that_cannot_answer_is_retryable() {
-        let source = CommitteeSealSource::new(Arc::new(UnavailableCommittee), signer(), SKEW);
+        let source = CommitteeSealSource::new(Arc::new(UnavailableCommittee), signer());
         let batch = one_batch();
         let attempts = source.seals_for(std::slice::from_ref(&batch), 4).await;
         assert_eq!(attempts.len(), 1);
@@ -1919,7 +1579,7 @@ mod tests {
             enclave_sig: [0; 64],
         };
         let handle = committee.handle(&request);
-        assert!(verify_handle(&handle).is_ok());
+        assert!(verify_handle(&handle, 1).is_ok());
 
         // The identity element: `e(1, G2) == e(H(m), pk)` never holds for a
         // real message, but a verifier that skipped the check would accept
@@ -1933,7 +1593,7 @@ mod tests {
             ..handle.clone()
         };
         assert!(matches!(
-            verify_handle(&zero_sig),
+            verify_handle(&zero_sig, 1),
             Err(SealError::HandleInvalid(_))
         ));
 
@@ -1943,27 +1603,36 @@ mod tests {
         let mut off_curve = vec![0u8; 48];
         off_curve[0] = 1;
         assert!(matches!(
-            verify_handle(&CommitteeHandle {
-                signature: off_curve,
-                ..handle.clone()
-            }),
+            verify_handle(
+                &CommitteeHandle {
+                    signature: off_curve,
+                    ..handle.clone()
+                },
+                1
+            ),
             Err(SealError::HandleInvalid(_))
         ));
 
         // A truncated encoding, and one byte flipped in a valid signature.
         let mut truncated = handle.signature.clone();
         truncated.pop();
-        assert!(verify_handle(&CommitteeHandle {
-            signature: truncated,
-            ..handle.clone()
-        })
+        assert!(verify_handle(
+            &CommitteeHandle {
+                signature: truncated,
+                ..handle.clone()
+            },
+            1
+        )
         .is_err());
         let mut flipped = handle.signature.clone();
         flipped[10] ^= 0x01;
-        assert!(verify_handle(&CommitteeHandle {
-            signature: flipped,
-            ..handle
-        })
+        assert!(verify_handle(
+            &CommitteeHandle {
+                signature: flipped,
+                ..handle
+            },
+            1
+        )
         .is_err());
     }
 }

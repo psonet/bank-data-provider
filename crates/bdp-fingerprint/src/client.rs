@@ -25,12 +25,13 @@ use tracing::debug;
 use volo::net::tls::{ClientTlsConfig, TlsConnector};
 
 use crate::config::{FingerprintConfig, TlsConfig};
-use crate::eligibility::{self, Ineligible, Window};
+use crate::eligibility::{self, Ineligible};
 use crate::error::FingerprintError;
 use crate::net::pso::transaction_fingerprinting::common::v1::{Currency, Money};
 use crate::net::pso::transaction_fingerprinting::common::v1::{
     DedupRejectedError, EnclaveRejectedError,
 };
+use crate::net::pso::transaction_fingerprinting::fingerprint::v2::compute_batch_fingerprint_response::item_fingerprint::ClaimRefusal as WireRefusal;
 use crate::net::pso::transaction_fingerprinting::fingerprint::v2::{
     compute_batch_fingerprint_request::Item, ComputeBatchFingerprintRequest, DedupStatus,
     Direction, EpochEntry as ProtoEpochEntry, FingerprintServiceClient,
@@ -80,12 +81,10 @@ impl RecordFingerprint {
 /// Why a record cannot be sent to the service.
 ///
 /// Both reasons are *filters*, not failures: the caller drops the record and
-/// sends the rest of the page. Sending one anyway would cost every record on
-/// that page its fingerprint, which is why neither condition is reachable —
-/// see [`FingerprintRequestItem::new`].
+/// sends the rest of the page — see [`FingerprintRequestItem::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unsendable {
-    /// Outside the settlement window the service serves.
+    /// Not settled, or settled after the request's end (RFC-0019).
     Ineligible(Ineligible),
     /// The currency is not an ISO-4217 code the service's enum knows. It is part
     /// of the fingerprint preimage, so it can be neither defaulted nor dropped:
@@ -100,8 +99,7 @@ impl Unsendable {
     /// A short stable label, for metric dimensions and log fields.
     pub fn label(&self) -> &'static str {
         match self {
-            // The window reasons keep their own labels, so `too_old` (permanent)
-            // stays distinguishable from `not_settled` (resolves on its own).
+            // The window reasons keep their own labels.
             Self::Ineligible(reason) => reason.label(),
             Self::UnsupportedCurrency { .. } => "unsupported_currency",
         }
@@ -112,18 +110,13 @@ impl Unsendable {
 ///
 /// # An unsendable item cannot exist
 ///
-/// The service rejects a claim batch **whole** when any record in it names an
-/// epoch outside the served window, so one stale record costs an entire page
-/// its fingerprints. The fields are therefore private and
-/// [`new`](Self::new) is the only way to obtain one: it applies the window and
-/// currency checks, so by the time a caller holds an item, the reasons a page
-/// could be refused for its contents are already ruled out.
-///
-/// That is why nothing re-checks these conditions later. A boundary assertion
-/// in [`compute_batch`](FingerprintClient::compute_batch) could only fail a
-/// page the service would likely have accepted — its true window is wider than
-/// the conservative one applied here — which is the loss the checks exist to
-/// prevent.
+/// The fields are private and [`new`](Self::new) is the only way to obtain
+/// one: it applies the settlement and currency checks, so by the time a
+/// caller holds an item, a record this sync must not claim — not settled, or
+/// settled after the request's end — and one no party can fingerprint
+/// consistently are already ruled out. How old a record may be is not
+/// checked here: the service refuses an item whose epoch it does not serve,
+/// per item, and claims the rest of the page (RFC-0019).
 ///
 /// The mapping from a provider record to these fields is the part that must
 /// match every other producer byte for byte, so it stays in the pipeline stage
@@ -150,11 +143,8 @@ pub struct FingerprintRequestItem {
 impl FingerprintRequestItem {
     /// Build an item for one record, or say why the record cannot be sent.
     ///
-    /// `now` is passed in rather than read here so a whole page is judged
-    /// against a single instant: the settlement window is time-dependent, and a
-    /// page evaluated across a day boundary would otherwise apply two different
-    /// cut-offs.
-    #[allow(clippy::too_many_arguments)]
+    /// `end_timestamp` is the request's: nothing settled after it is claimed
+    /// (RFC-0019 B4).
     pub fn new(
         item_id: impl Into<String>,
         bank_identifier: impl Into<String>,
@@ -162,8 +152,7 @@ impl FingerprintRequestItem {
         base: u64,
         atto: u64,
         settlement: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
-        window: Window,
+        end_timestamp: DateTime<Utc>,
     ) -> Result<Self, Unsendable> {
         let currency = Currency::try_from_i32(currency_iso_numeric).ok_or(
             Unsendable::UnsupportedCurrency {
@@ -173,7 +162,7 @@ impl FingerprintRequestItem {
 
         // Yields the settlement instant in the form the wire wants.
         let settlement_secs =
-            eligibility::check(settlement, now, window).map_err(Unsendable::Ineligible)?;
+            eligibility::check(settlement, end_timestamp).map_err(Unsendable::Ineligible)?;
 
         Ok(Self {
             item_id: item_id.into(),
@@ -194,7 +183,9 @@ impl FingerprintRequestItem {
 /// One record's outcome.
 #[derive(Debug, Clone, Copy)]
 pub struct FingerprintOutcome {
-    /// The fingerprint.
+    /// The fingerprint. All zero for an item the service refused
+    /// ([`DedupVerdict::Refused`]), whose `pool_epoch` is the epoch that
+    /// refused it.
     pub fingerprint: RecordFingerprint,
     /// The service's first/duplicate verdict for this record.
     ///
@@ -216,9 +207,49 @@ pub enum DedupVerdict {
     Duplicate,
     /// Re-claimed under the same context, i.e. a retry.
     Idempotent,
+    /// The service refused to claim the record (RFC-0019): its key epoch is
+    /// one the service does not serve. The rest of the page was claimed; this
+    /// record has no fingerprint and is in no claim pool.
+    Refused(ClaimRefusal),
     /// A status this client does not know. Forward-compatibility: the service may
     /// add verdicts, and an unrecognised one must not be mistaken for `NotRun`.
     Unknown(i32),
+}
+
+/// Why the service refused to claim one record of an accepted page
+/// (`ItemFingerprint.refusal`, RFC-0019).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimRefusal {
+    /// The record's key epoch is past its retention: its key is gone and no
+    /// party can claim it any more. Permanent.
+    EpochExpired,
+    /// The record's key epoch is beyond the service's current epoch plus its
+    /// slack. Transient: the service's applied time lags, and a retry claims
+    /// the record once it catches up.
+    EpochAhead,
+    /// A refusal this client does not know.
+    Unknown(i32),
+}
+
+impl ClaimRefusal {
+    /// The refusal an item carries, or `None` when it was not refused.
+    fn from_wire(refusal: WireRefusal) -> Option<Self> {
+        match refusal {
+            WireRefusal::CLAIM_REFUSAL_UNSPECIFIED => None,
+            WireRefusal::CLAIM_REFUSAL_EPOCH_EXPIRED => Some(Self::EpochExpired),
+            WireRefusal::CLAIM_REFUSAL_EPOCH_AHEAD => Some(Self::EpochAhead),
+            other => Some(Self::Unknown(other.inner())),
+        }
+    }
+
+    /// A short stable label, for metric dimensions.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::EpochExpired => "refused_epoch_expired",
+            Self::EpochAhead => "refused_epoch_ahead",
+            Self::Unknown(_) => "refused_unknown",
+        }
+    }
 }
 
 impl DedupVerdict {
@@ -238,7 +269,8 @@ impl DedupVerdict {
     /// and `f_fold` range over, and therefore what a settled total may include.
     /// A [`Duplicate`](Self::Duplicate) belongs to another SRA's batch, and a
     /// verdict of [`NotRun`](Self::NotRun) or one this client does not know
-    /// cannot be assumed to have been recorded at all.
+    /// cannot be assumed to have been recorded at all; a
+    /// [`Refused`](Self::Refused) record was not claimed by anyone.
     pub fn is_claimed(&self) -> bool {
         matches!(self, Self::First | Self::Idempotent)
     }
@@ -250,6 +282,7 @@ impl DedupVerdict {
             Self::First => "first",
             Self::Duplicate => "duplicate",
             Self::Idempotent => "idempotent",
+            Self::Refused(refusal) => refusal.label(),
             Self::Unknown(_) => "unknown",
         }
     }
@@ -410,7 +443,7 @@ fn fixed_or_zero<const N: usize>(bytes: &[u8]) -> [u8; N] {
 /// plus the height the seal applied at.
 ///
 /// The certificate travels with the key and the tag it verifies under, because
-/// the caller pins no committee, and with the signing epoch's directory entry,
+/// the caller pins no committee, and with the pool epoch's directory entry,
 /// which says that key *is* the committee's key for the epoch. Nothing here is
 /// checked by this client: the bytes are handed on to the enclave, which
 /// verifies the handle under exactly the key and tag delivered, checks the
@@ -419,17 +452,13 @@ fn fixed_or_zero<const N: usize>(bytes: &[u8]) -> [u8; N] {
 pub struct SealAnswer {
     /// The finalized height the seal was applied at.
     pub applied_height: u64,
-    /// The committee **signing epoch** that produced `handle_sig`: the epoch
-    /// of the key the certificate is verified under, as it stood when the
-    /// batch was certified. It is not the epoch of the claim pool the batch
-    /// accumulated in, and a caller must not read it as one.
-    pub fs_epoch: u32,
-    /// The settlement day the committee dates the batch to.
-    pub worldwide_day: u64,
-    /// The committee's attestation public key `PK_att` for `fs_epoch` — the
-    /// key `handle_sig` verifies under, never the OPRF key: BLS12-381 G2,
-    /// compressed. The same key the epoch entry's `pk_att` carries in the
-    /// EIP-2537 layout.
+    /// The committee's attestation public key `PK_att` for the pool epoch
+    /// the request named — the key `handle_sig` verifies under, never the
+    /// OPRF key: BLS12-381 G2, compressed. The same key the epoch entry's
+    /// `pk_att` carries in the EIP-2537 layout. The committee certifies each
+    /// pool under its own epoch's key (RFC-0019) and the handle message binds
+    /// that epoch, so the answer names no epoch of its own: the caller's
+    /// request already does.
     pub group_key: Vec<u8>,
     /// The RFC 9380 hash-to-curve tag `handle_sig` verifies under.
     pub dst: String,
@@ -441,9 +470,9 @@ pub struct SealAnswer {
     /// [`seal_batch`](FingerprintClient::seal_batch) runs the round again,
     /// which is how the service heals a failed one.
     pub handle_sig: Vec<u8>,
-    /// The signing epoch's self-certifying directory entry: the statement
-    /// that `group_key` is the committee's attestation key for `fs_epoch`,
-    /// signed by the epoch before it. `None` without a certificate, or when
+    /// The pool epoch's self-certifying directory entry: the statement
+    /// that `group_key` is the committee's attestation key for the pool
+    /// epoch, signed by the epoch before it. `None` without a certificate, or when
     /// the node answering does not hold the entry.
     pub epoch_entry: Option<EpochEntry>,
 }
@@ -452,8 +481,6 @@ impl From<SealBatchResponse> for SealAnswer {
     fn from(r: SealBatchResponse) -> Self {
         Self {
             applied_height: r.applied_height,
-            fs_epoch: r.fs_epoch,
-            worldwide_day: r.worldwide_day,
             group_key: r.group_key.to_vec(),
             dst: r.dst.to_string(),
             handle_sig: r.handle_sig.to_vec(),
@@ -466,8 +493,6 @@ impl From<GetSealedBatchResponse> for SealAnswer {
     fn from(r: GetSealedBatchResponse) -> Self {
         Self {
             applied_height: r.applied_height,
-            fs_epoch: r.fs_epoch,
-            worldwide_day: r.worldwide_day,
             group_key: r.group_key.to_vec(),
             dst: r.dst.to_string(),
             handle_sig: r.handle_sig.to_vec(),
@@ -605,12 +630,10 @@ impl FingerprintClient {
     /// one it cannot check because its view of L2 is unavailable comes back
     /// `unavailable`, which [`FingerprintError::is_retryable`] retries.
     ///
-    /// # Errors
+    /// An item whose key epoch the service does not serve comes back refused
+    /// ([`DedupVerdict::Refused`]) without failing the page (RFC-0019).
     ///
-    /// Nothing here checks whether an item may be sent: the service rejects a
-    /// claim batch whole on epoch grounds, and
-    /// [`FingerprintRequestItem::new`] is what makes such an item impossible to
-    /// hold in the first place.
+    /// # Errors
     ///
     /// Every error means the page has no fingerprints. None is fatal to a sync:
     /// the fingerprint is an optional enrichment, and a consumer that does not
@@ -661,6 +684,20 @@ impl FingerprintClient {
                     .ok_or_else(|| FingerprintError::MissingResult {
                         item_id: item_id.clone(),
                     })?;
+
+            // A refused item carries no fingerprint (RFC-0019): its epoch is
+            // one the service does not serve, and the rest of the page was
+            // claimed as usual.
+            if let Some(refusal) = ClaimRefusal::from_wire(result.refusal) {
+                outcomes.insert(
+                    item_id,
+                    FingerprintOutcome {
+                        fingerprint: RecordFingerprint::new([0; 32], result.fs_epoch),
+                        dedup: DedupVerdict::Refused(refusal),
+                    },
+                );
+                continue;
+            }
 
             let bytes = result
                 .fingerprint
@@ -959,7 +996,6 @@ mod tests {
             340_000_000_000_000_000,
             Some(now - chrono::Duration::days(2)),
             now,
-            Window::default(),
         )
         .expect("inside the window, in a known currency")
     }
@@ -1012,23 +1048,32 @@ mod tests {
     }
 
     #[test]
-    fn an_item_outside_the_window_cannot_be_built() {
-        // The reason nothing re-checks this later: it cannot reach the wire,
-        // so a page can never be refused for containing one.
-        let now = DateTime::from_timestamp(1_800_000_000, 0).expect("valid timestamp");
+    fn an_item_settled_after_the_request_end_cannot_be_built() {
+        // RFC-0019 B4: it belongs to a later day's sync, which claims it.
+        let end = DateTime::from_timestamp(1_800_000_000, 0).expect("valid timestamp");
         let reason = FingerprintRequestItem::new(
             "tx-1",
             "dbc:GB:NWBK",
             826,
             12,
             0,
-            Some(now - chrono::Duration::days(30)),
-            now,
-            Window::default(),
+            Some(end + chrono::Duration::seconds(1)),
+            end,
         )
-        .expect_err("30 days is past every epoch's window");
-        assert_eq!(reason.label(), "too_old");
+        .expect_err("settled after the end");
+        assert_eq!(reason.label(), "future_dated");
         assert!(matches!(reason, Unsendable::Ineligible(_)));
+        // How old a record is, is the service's question.
+        assert!(FingerprintRequestItem::new(
+            "tx-1",
+            "dbc:GB:NWBK",
+            826,
+            12,
+            0,
+            Some(end - chrono::Duration::days(30)),
+            end,
+        )
+        .is_ok());
     }
 
     #[test]
@@ -1036,17 +1081,9 @@ mod tests {
         // The currency is in the fingerprint preimage, so an unrecognised code
         // would silently fork the fingerprint rather than fail loudly.
         let now = DateTime::from_timestamp(1_800_000_000, 0).expect("valid timestamp");
-        let reason = FingerprintRequestItem::new(
-            "tx-1",
-            "dbc:GB:NWBK",
-            9_999,
-            12,
-            0,
-            Some(now),
-            now,
-            Window::default(),
-        )
-        .expect_err("9999 is not an ISO-4217 code the service knows");
+        let reason =
+            FingerprintRequestItem::new("tx-1", "dbc:GB:NWBK", 9_999, 12, 0, Some(now), now)
+                .expect_err("9999 is not an ISO-4217 code the service knows");
         assert_eq!(reason.label(), "unsupported_currency");
         assert_eq!(reason, Unsendable::UnsupportedCurrency { code: 9_999 });
     }
@@ -1054,17 +1091,8 @@ mod tests {
     #[test]
     fn a_pending_record_cannot_be_built() {
         let now = DateTime::from_timestamp(1_800_000_000, 0).expect("valid timestamp");
-        let reason = FingerprintRequestItem::new(
-            "tx-1",
-            "dbc:GB:NWBK",
-            826,
-            12,
-            0,
-            None,
-            now,
-            Window::default(),
-        )
-        .expect_err("a pending record has no settlement date");
+        let reason = FingerprintRequestItem::new("tx-1", "dbc:GB:NWBK", 826, 12, 0, None, now)
+            .expect_err("a pending record has no settlement date");
         assert_eq!(reason.label(), "not_settled");
     }
 
@@ -1083,6 +1111,32 @@ mod tests {
         assert!(
             !DedupVerdict::Unknown(99).is_claimed(),
             "an unrecognised verdict must not be assumed to be a claim",
+        );
+        for refusal in [ClaimRefusal::EpochExpired, ClaimRefusal::EpochAhead] {
+            assert!(
+                !DedupVerdict::Refused(refusal).is_claimed(),
+                "a refused record is in no claim pool",
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_read_off_the_item_and_an_unknown_one_kept() {
+        assert_eq!(
+            ClaimRefusal::from_wire(WireRefusal::CLAIM_REFUSAL_UNSPECIFIED),
+            None
+        );
+        assert_eq!(
+            ClaimRefusal::from_wire(WireRefusal::CLAIM_REFUSAL_EPOCH_EXPIRED),
+            Some(ClaimRefusal::EpochExpired)
+        );
+        assert_eq!(
+            ClaimRefusal::from_wire(WireRefusal::CLAIM_REFUSAL_EPOCH_AHEAD),
+            Some(ClaimRefusal::EpochAhead)
+        );
+        assert_eq!(
+            ClaimRefusal::from_wire(WireRefusal::from(7)),
+            Some(ClaimRefusal::Unknown(7))
         );
     }
 
@@ -1236,7 +1290,6 @@ mod tests {
                 500_000_000_000_000_000,
                 Some(now - chrono::Duration::days(1)),
                 now,
-                Window::default(),
             )
             .expect("sendable"),
             FingerprintRequestItem::new(
@@ -1247,7 +1300,6 @@ mod tests {
                 0,
                 Some(now - chrono::Duration::days(2)),
                 now,
-                Window::default(),
             )
             .expect("sendable"),
         ]
@@ -1403,8 +1455,6 @@ mod tests {
         SealBatchResponse {
             sealed: true,
             applied_height: 12,
-            fs_epoch: 7,
-            worldwide_day: 20_260_910,
             group_key: Bytes::from_static(&[0xAA; 96]),
             dst: "PSO-FP-v1-SEAL".into(),
             handle_sig: Bytes::from_static(&[0xBB; 48]),
@@ -1416,10 +1466,7 @@ mod tests {
     #[test]
     fn a_seal_answer_carries_the_entry_when_the_service_delivers_one() {
         let answer = SealAnswer::from(certificate(Some(wire_entry())));
-        assert_eq!(
-            (answer.applied_height, answer.fs_epoch, answer.worldwide_day),
-            (12, 7, 20_260_910)
-        );
+        assert_eq!(answer.applied_height, 12);
         assert_eq!(answer.group_key, vec![0xAA; 96]);
         assert_eq!(answer.dst, "PSO-FP-v1-SEAL");
         assert_eq!(answer.handle_sig, vec![0xBB; 48]);
@@ -1447,8 +1494,6 @@ mod tests {
         let read = SealAnswer::from(GetSealedBatchResponse {
             sealed: true,
             applied_height: 12,
-            fs_epoch: 7,
-            worldwide_day: 20_260_910,
             group_key: Bytes::from_static(&[0xAA; 96]),
             dst: "PSO-FP-v1-SEAL".into(),
             handle_sig: Bytes::from_static(&[0xBB; 48]),

@@ -438,7 +438,25 @@ impl TransactionIntegration for AcmeIntegration {
 - The final `Cursor` string is returned to the gRPC client so it can
   resume from where it left off on the next sync.
 - Filter transactions by `options.end_timestamp` if the provider does
-  not support server-side date filtering.
+  not support server-side date filtering, and **keep a record that
+  settled after it for the next sync** (RFC-0019 B4): leave it out of
+  this sync's snapshot and resume the next window at this one's end, so
+  the next day's sync delivers it as new. A record left in the snapshot
+  is not delivered again and is never claimed.
+- **The cursor carries the day and is tagged under the enclave's key**
+  (RFC-0019 B3). Hold a `bdp_sync_adapter::cursor::CursorKeys` slot (the
+  binary creates it empty, hands it to the integration and to
+  `bdp_tee_boot::boot_prover`, which installs the key), write
+  `options.worldwide_day` into every cursor you issue, tag it with
+  `CursorKeys::tag` (or use `CursorState` from the same module), and on
+  resume authenticate the cursor and refuse a request whose day is not
+  later than the cursor's (`cursor::ensure_later_day`, which returns the
+  typed `DomainError::WorldwideDayNotAfterCursor`) before fetching
+  anything. A cursor that does not decode or verify is
+  `DomainError::InvalidCursor`; there is no other cursor format to fall
+  back to. `BatchInfo::try_from_after` holds no key: carry the raw
+  cursor in the batch state, or read it unauthenticated there and decode
+  it again, authenticated, in the integration.
 - Set `transaction.is_mutable` appropriately -- mutable transactions are
   tracked by the delta sync snapshot system.
 - **A continuation must keep returning mutable records.** The snapshot

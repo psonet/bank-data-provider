@@ -99,11 +99,13 @@ where
         account_id: &str,
         after: After,
         end_timestamp: DateTime<Utc>,
+        worldwide_day: u64,
         settlement_currency: Currency,
     ) -> Result<SyncHandle<P::Change, P::Summary>, DomainError> {
         info!(
             consent_id,
             account_id,
+            worldwide_day,
             settlement_currency = settlement_currency.as_str(),
             "Loading transactions"
         );
@@ -196,6 +198,7 @@ where
                         LoadingOptions {
                             batch_info,
                             end_timestamp,
+                            worldwide_day,
                             settlement_currency,
                             processing_version,
                             bank_identifier: Some(bank_identifier.clone()),
@@ -444,6 +447,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
+                20_260_910,
                 bdp_integration::types::Currency::UsDollar,
             )
             .await
@@ -483,6 +487,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
+                20_260_910,
                 bdp_integration::types::Currency::UsDollar,
             )
             .await
@@ -523,6 +528,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
+                20_260_910,
                 bdp_integration::types::Currency::UsDollar,
             )
             .await;
@@ -563,6 +569,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
+                20_260_910,
                 bdp_integration::types::Currency::UsDollar,
             )
             .await
@@ -607,6 +614,7 @@ mod tests {
                 "account-1",
                 After::StartDate(Utc::now()),
                 Utc::now(),
+                20_260_910,
                 bdp_integration::types::Currency::UsDollar,
             )
             .await;

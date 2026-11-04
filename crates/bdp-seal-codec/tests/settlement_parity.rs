@@ -32,7 +32,7 @@ fn u32_of(v: &serde_json::Value) -> u32 {
 
 fn fixture() -> serde_json::Value {
     let fixture: serde_json::Value = serde_json::from_str(FIXTURE).expect("fixture json");
-    assert_eq!(fixture["schema_version"], 2);
+    assert_eq!(fixture["schema_version"], 3);
     fixture
 }
 
@@ -101,8 +101,9 @@ fn test_every_settlement_vector_encodes_identically() {
 }
 
 /// The batch: its seals' ids derive from their own contents under the
-/// batch's context and sequence, its count and day are the seals' sum and
-/// latest, and its message encodes those totals.
+/// batch's context and sequence, its count is the seals' sum, no seal
+/// carries a day (the batch's is the one the request named, RFC-0019), and
+/// its message encodes those totals.
 #[test]
 fn test_the_batch_is_its_seals_totals() {
     let fixture = fixture();
@@ -128,10 +129,20 @@ fn test_the_batch_is_its_seals_totals() {
         seals.iter().map(|s| u64_of(&s["count"])).sum::<u64>(),
         u64_of(&batch["count"])
     );
-    assert_eq!(
-        seals.iter().map(|s| u64_of(&s["worldwide_day"])).max(),
-        Some(u64_of(&batch["worldwide_day"]))
-    );
+    for (i, s) in seals.iter().enumerate() {
+        let mut fields: Vec<&str> = s
+            .as_object()
+            .expect("a seal object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            ["count", "f_fold", "pool_epoch", "seal_id"],
+            "batch seal {i}: a seal names its pool, count and fold only",
+        );
+    }
     assert_eq!(
         settlement_id(&context, sequence).to_vec(),
         hex(&batch["settlement_id"])

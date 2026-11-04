@@ -24,6 +24,7 @@ use bdp_mock::data_store::MockBankDataStore;
 use bdp_mock::{MockIntegration, MockProviderData};
 use bdp_reference_rate::{reference_certs_router, ChainStore, KvChainStore};
 use bdp_store::{open_stores_and_run, RunWithStores, SealedStores};
+use bdp_sync_adapter::cursor::CursorKeys;
 use bdp_sync_adapter::{TransactionSyncAdapter, TransactionSyncOrchestrator};
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
@@ -80,6 +81,7 @@ async fn run_server<S>(
     bank_data_store: Arc<MockBankDataStore>,
     metrics: Arc<Metrics>,
     quarantine: Quarantine,
+    cursor_keys: CursorKeys,
 ) where
     S: KvStore + Clone + 'static,
 {
@@ -172,6 +174,7 @@ async fn run_server<S>(
         },
         &config.commitment.srs,
         &stores.envelope,
+        &cursor_keys,
         commitment,
         Arc::clone(&metrics),
     )
@@ -188,8 +191,9 @@ async fn run_server<S>(
     ));
 
     // GRPC API
-    let transaction_grpc =
-        TransactionGrpcApi::new(orchestrator).with_quarantine(quarantine.clone());
+    let transaction_grpc = TransactionGrpcApi::new(orchestrator)
+        .with_quarantine(quarantine.clone())
+        .with_end_timestamp_tolerance_secs(config.tee.sync_day.end_timestamp_tolerance_secs);
     let account_grpc = AccountServiceGrpcApi::new(account_service);
     let consent_grpc = ConsentServiceGrpcApi::new(consent_service);
 
@@ -287,6 +291,7 @@ struct RunMock {
     bank_data_store: Arc<MockBankDataStore>,
     metrics: Arc<Metrics>,
     quarantine: Quarantine,
+    cursor_keys: CursorKeys,
 }
 
 impl RunWithStores for RunMock {
@@ -300,6 +305,7 @@ impl RunWithStores for RunMock {
             self.bank_data_store,
             self.metrics,
             self.quarantine,
+            self.cursor_keys,
         )
         .await;
     }
@@ -354,6 +360,9 @@ async fn main() {
 
     // Build integration (read-only, no generation)
     let url_signing_key = config.tee.parse_sealing_key();
+    // RFC-0019: the sync cursors' MAC key, installed by the boot once the
+    // enclave exists.
+    let cursor_keys = CursorKeys::empty();
     let integration = Arc::new(MockIntegration::new(
         Arc::clone(&bank_data_store),
         config.generation.currency.clone(),
@@ -362,6 +371,7 @@ async fn main() {
         config.bank_name.clone(),
         Arc::clone(&metrics),
         url_signing_key,
+        cursor_keys.clone(),
     ));
 
     info!(
@@ -388,6 +398,7 @@ async fn main() {
             integration,
             bank_data_store,
             metrics,
+            cursor_keys,
         },
     )
     .await;

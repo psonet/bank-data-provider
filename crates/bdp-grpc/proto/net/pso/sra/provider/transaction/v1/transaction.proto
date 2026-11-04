@@ -42,12 +42,16 @@ enum FingerprintSkipReason {
   // Resolves once the provider posts the record.
   FINGERPRINT_SKIP_REASON_NOT_SETTLED = 5;
 
-  // Dated further ahead than the permitted clock skew. Resolves once local
-  // time reaches it.
+  // Settled after the request's `end_timestamp`, so it belongs to a later
+  // day's sync: it comes again with the sync whose day covers it (RFC-0019).
+  // A record the deduplication network refuses as in a key epoch it does not
+  // serve yet is not reported here: the network's time lags, and the request
+  // fails with UNAVAILABLE so a retry claims it.
   FINGERPRINT_SKIP_REASON_FUTURE_DATED = 6;
 
-  // Settled longer ago than the deduplication window allows. The epoch key is
-  // destroyed, so no party can compute this record's fingerprint, ever.
+  // The deduplication network refused the record's key epoch as past its
+  // retention. The epoch key is destroyed, so no party can compute this
+  // record's fingerprint, ever.
   FINGERPRINT_SKIP_REASON_SETTLED_TOO_LONG_AGO = 7;
 
   // A currency the deduplication network does not know, so no party can

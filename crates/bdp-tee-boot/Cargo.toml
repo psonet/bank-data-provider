@@ -29,6 +29,9 @@ bdp-reference-rate.workspace = true
 bdp-sync-commitment-verkle.workspace = true
 bdp-store.workspace = true
 bdp-metrics.workspace = true
+# RFC-0019: the sync cursors' MAC key, derived from the enclave secret and
+# installed at boot beside the store envelope keys
+bdp-sync-adapter.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 
 # The `tee` config section — HOCON/serde deserialization + hex key

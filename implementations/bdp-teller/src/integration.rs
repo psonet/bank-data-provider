@@ -27,7 +27,7 @@ use bdp_metrics::{Metrics, ProviderOpLabel};
 
 use crate::client::{TellerClient, TellerError, TransactionQuery};
 use crate::{map_account, map_transaction, TellerBatchInfo, PAGE_LIMIT};
-use bdp_sync_adapter::cursor::TellerCursor as CursorState;
+use bdp_sync_adapter::cursor::{cursor_day, CursorKeys, TellerCursor as CursorState};
 
 // ── Provider data & institution mapping ──────────────────────────────────────
 
@@ -89,6 +89,9 @@ pub struct TellerIntegration {
     authorization_url_ttl_secs: u64,
     metrics: Arc<Metrics>,
     bank_identifier_scheme: BankIdentifierScheme,
+    /// The enclave-held key the sync cursors are tagged under (RFC-0019 B3),
+    /// installed at boot.
+    cursor_keys: CursorKeys,
 }
 
 impl TellerIntegration {
@@ -98,6 +101,7 @@ impl TellerIntegration {
         authorization_url_ttl_secs: u64,
         metrics: Arc<Metrics>,
         bank_identifier_scheme: BankIdentifierScheme,
+        cursor_keys: CursorKeys,
     ) -> Self {
         Self {
             client,
@@ -105,6 +109,7 @@ impl TellerIntegration {
             authorization_url_ttl_secs,
             metrics,
             bank_identifier_scheme,
+            cursor_keys,
         }
     }
 
@@ -434,16 +439,18 @@ impl TransactionIntegration for TellerIntegration {
         } = options.batch_info;
         let end_timestamp = options.end_timestamp;
 
-        // On resume, ensure the cursor was issued for this consent+account.
+        // On resume, ensure the cursor is one this enclave issued, for this
+        // consent+account, by the sync of an earlier day (RFC-0019 B3). The
+        // batch state was read from it unauthenticated; nothing is fetched
+        // before this check.
         if let After::Cursor(ref cursor) = current_cursor {
-            let state = CursorState::decode(cursor).map_err(|e| DomainError::InvalidCursor {
-                message: e.to_string(),
-            })?;
+            let state = CursorState::decode(cursor, &self.cursor_keys)?;
             if !state.validate_scope(consent_id, account_id) {
                 return Err(DomainError::InvalidCursor {
                     message: "Cursor does not match provided consent_id and account_id".to_string(),
                 });
             }
+            state.ensure_before(consent_id, options.worldwide_day)?;
         }
 
         // Resolve currency once per sync, then carry it across pages.
@@ -515,7 +522,10 @@ impl TransactionIntegration for TellerIntegration {
 
             let date = domain_tx.settlement_date.unwrap_or(end_timestamp);
             if date > end_timestamp {
-                continue; // newer than the requested window
+                // Newer than the requested window: the next day's sync,
+                // whose window starts at this one's end, reads it (RFC-0019
+                // B4).
+                continue;
             }
             if date < start_date {
                 reached_start = true; // older than the window — stop after this page
@@ -566,9 +576,10 @@ impl TransactionIntegration for TellerIntegration {
                 oldest_mutable_transaction,
                 end_timestamp,
                 previous_sequence + 1,
+                cursor_day(options.worldwide_day)?,
             );
             self.metrics.provider_cursor_transitions_total.inc();
-            BatchLoadingState::Finished(cursor_state.encode())
+            BatchLoadingState::Finished(cursor_state.encode(&self.cursor_keys)?)
         };
 
         Ok(DataBatch {
@@ -640,7 +651,12 @@ mod tests {
             1800,
             Arc::new(Metrics::new()),
             BankIdentifierScheme::Aba,
+            test_cursor_keys(),
         )
+    }
+
+    fn test_cursor_keys() -> CursorKeys {
+        CursorKeys::installed([0x5C; 32])
     }
 
     fn token_data(token: &str) -> TellerProviderData {
@@ -706,6 +722,7 @@ mod tests {
         LoadingOptions {
             batch_info: TellerBatchInfo::try_from_after(After::StartDate(start)).unwrap(),
             end_timestamp: end,
+            worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(end),
             settlement_currency: bdp_core::integration::types::Currency::UsDollar,
             processing_version: ProcessingVersion::current(),
             bank_identifier: None,
@@ -1086,10 +1103,13 @@ mod tests {
         // HTTP call, so no mock server is needed.
         let integ = make_integration("https://api.example.com");
         let foreign =
-            CursorState::new_from_consent("c-1", "other-acc", None, Utc::now(), 1).encode();
+            CursorState::new_from_consent("c-1", "other-acc", None, Utc::now(), 1, 20_260_909)
+                .encode(&test_cursor_keys())
+                .unwrap();
         let opts = LoadingOptions {
             batch_info: TellerBatchInfo::try_from_after(After::Cursor(foreign)).unwrap(),
             end_timestamp: Utc::now(),
+            worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(Utc::now()),
             settlement_currency: bdp_core::integration::types::Currency::UsDollar,
             processing_version: ProcessingVersion::current(),
             bank_identifier: None,
@@ -1099,6 +1119,60 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, DomainError::InvalidCursor { .. }));
+    }
+
+    /// RFC-0019 B3: a cursor this enclave issued for day D refuses D and
+    /// every earlier day, before any HTTP call; one tagged under another key
+    /// is refused outright.
+    #[tokio::test]
+    async fn load_batch_refuses_a_day_at_or_before_the_cursors() {
+        let integ = make_integration("https://api.example.com");
+        let end = DateTime::from_timestamp(1_789_084_800, 0).unwrap(); // 2026-09-11T00:00Z
+        let cursor = CursorState::new_from_consent("c-1", "acc_1", None, end, 1, 20_260_910)
+            .encode(&test_cursor_keys())
+            .unwrap();
+        for day in [20_260_910, 20_260_909] {
+            let opts = LoadingOptions {
+                batch_info: TellerBatchInfo::try_from_after(After::Cursor(cursor.clone())).unwrap(),
+                end_timestamp: end,
+                worldwide_day: day,
+                settlement_currency: bdp_core::integration::types::Currency::UsDollar,
+                processing_version: ProcessingVersion::current(),
+                bank_identifier: None,
+            };
+            let err = integ
+                .load_batch("c-1", "acc_1", "tok", opts)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DomainError::WorldwideDayNotAfterCursor {
+                        cursor_day: 20_260_910,
+                        requested_day,
+                        ..
+                    } if u64::from(requested_day) == day
+                ),
+                "{day}: {err}"
+            );
+        }
+
+        let forged = CursorState::new_from_consent("c-1", "acc_1", None, end, 1, 20_260_901)
+            .encode(&CursorKeys::installed([0x00; 32]))
+            .unwrap();
+        let opts = LoadingOptions {
+            batch_info: TellerBatchInfo::try_from_after(After::Cursor(forged)).unwrap(),
+            end_timestamp: end,
+            worldwide_day: 20_260_911,
+            settlement_currency: bdp_core::integration::types::Currency::UsDollar,
+            processing_version: ProcessingVersion::current(),
+            bank_identifier: None,
+        };
+        let err = integ
+            .load_batch("c-1", "acc_1", "tok", opts)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::InvalidCursor { .. }), "{err}");
     }
 
     #[test]

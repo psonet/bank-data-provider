@@ -39,6 +39,7 @@ use crate::client::{
 };
 use crate::config::PlaidConfig;
 use crate::cursor::{compute_scope_hash, PlaidCursorState};
+use bdp_sync_adapter::cursor::{cursor_day, CursorKeys};
 
 /// Maximum number of transactions to fetch per sync page.
 const SYNC_PAGE_COUNT: i32 = 100;
@@ -124,21 +125,24 @@ pub struct PlaidBatchInfo {
     pub(crate) plaid_cursor: Option<String>,
     /// Hash of `consent_id || "|" || account_id`. Zero for initial sync.
     pub(crate) scope_hash: u64,
+    /// The request's cursor, not yet authenticated: the first page decodes
+    /// it under the enclave-held cursor key, checks its day (RFC-0019 B3),
+    /// and fills the two fields above from it.
+    pub(crate) incoming_cursor: Option<String>,
 }
 
 impl BatchInfo for PlaidBatchInfo {
     fn try_from_after(after: After) -> Result<Self, DomainError> {
         match after {
-            After::Cursor(cursor) => {
-                let state = PlaidCursorState::decode(&cursor)?;
-                Ok(PlaidBatchInfo {
-                    plaid_cursor: Some(state.plaid_cursor),
-                    scope_hash: state.scope_hash,
-                })
-            }
+            After::Cursor(cursor) => Ok(PlaidBatchInfo {
+                plaid_cursor: None,
+                scope_hash: 0,
+                incoming_cursor: Some(cursor),
+            }),
             After::StartDate(_) => Ok(PlaidBatchInfo {
                 plaid_cursor: None,
                 scope_hash: 0,
+                incoming_cursor: None,
             }),
         }
     }
@@ -151,11 +155,17 @@ impl BatchInfo for PlaidBatchInfo {
 /// Implements:
 /// - [`ConsentIntegration`] — Plaid Hosted Link consent flow
 /// - [`AccountIntegration`] — Plaid `/accounts/get`
-/// - [`TransactionSyncIntegration`] — Plaid `/transactions/sync` (Path B)
+/// - [`TransactionSyncIntegration`] — Plaid `/transactions/sync` (Path B),
+///   unfiltered: the server syncs through
+///   [`PlaidDateRangeFilter`](crate::date_filter::PlaidDateRangeFilter),
+///   which holds back what settled after the request's end
 pub struct PlaidIntegration {
     client: Arc<PlaidClient>,
     config: PlaidConfig,
     metrics: Arc<Metrics>,
+    /// The enclave-held key the sync cursors are tagged under (RFC-0019 B3);
+    /// empty unless set with [`with_cursor_keys`](Self::with_cursor_keys).
+    cursor_keys: CursorKeys,
 }
 
 impl PlaidIntegration {
@@ -165,7 +175,16 @@ impl PlaidIntegration {
             client,
             config,
             metrics,
+            cursor_keys: CursorKeys::empty(),
         }
+    }
+
+    /// Issue and read sync cursors under `cursor_keys`, the slot the boot
+    /// installs the enclave-held key into.
+    #[must_use]
+    pub fn with_cursor_keys(mut self, cursor_keys: CursorKeys) -> Self {
+        self.cursor_keys = cursor_keys;
+        self
     }
 }
 
@@ -897,6 +916,7 @@ impl TransactionSyncIntegration for PlaidIntegration {
     > + Send {
         let client = Arc::clone(&self.client);
         let metrics = Arc::clone(&self.metrics);
+        let cursor_keys = self.cursor_keys.clone();
         let consent_id = consent_id.to_string();
         let account_id = account_id.to_string();
         let consent_token = consent_token.to_string();
@@ -909,7 +929,24 @@ impl TransactionSyncIntegration for PlaidIntegration {
                 .as_ref()
                 .map(BankIdentifier::to_wire_string)
                 .unwrap_or_default();
-            let batch_info = options.batch_info;
+            let mut batch_info = options.batch_info;
+            let worldwide_day = options.worldwide_day;
+
+            // The request's cursor: one this enclave issued, for this
+            // consent and account, by the sync of an earlier day (RFC-0019
+            // B3). Checked before anything is fetched.
+            if let Some(incoming) = batch_info.incoming_cursor.take() {
+                let state = PlaidCursorState::decode(&incoming, &cursor_keys)?;
+                if !state.validate_scope(&consent_id, &account_id) {
+                    return Err(DomainError::InvalidCursor {
+                        message: "Cursor scope does not match request (consent_id/account_id)"
+                            .into(),
+                    });
+                }
+                state.ensure_before(&consent_id, worldwide_day)?;
+                batch_info.plaid_cursor = state.resume_from();
+                batch_info.scope_hash = state.scope_hash;
+            }
 
             // Validate cursor scope if resuming from a cursor
             if batch_info.scope_hash != 0
@@ -1019,15 +1056,17 @@ impl TransactionSyncIntegration for PlaidIntegration {
                 BatchLoadingState::HasMore(PlaidBatchInfo {
                     plaid_cursor: Some(sync_response.next_cursor),
                     scope_hash: compute_scope_hash(&consent_id, &account_id),
+                    incoming_cursor: None,
                 })
             } else {
                 let cursor_state = PlaidCursorState::new_from_consent(
                     sync_response.next_cursor,
                     &consent_id,
                     &account_id,
+                    cursor_day(worldwide_day)?,
                 );
                 metrics.provider_cursor_transitions_total.inc();
-                BatchLoadingState::Finished(cursor_state.encode())
+                BatchLoadingState::Finished(cursor_state.encode(&cursor_keys)?)
             };
 
             Ok(ChangeBatch { changes, state })
@@ -1465,20 +1504,15 @@ mod tests {
     }
 
     #[test]
-    fn test_batch_info_from_cursor_roundtrip() {
-        let cursor_state =
-            PlaidCursorState::new_from_consent("plaid-cursor-abc".into(), "c-1", "a-2");
-        let encoded = cursor_state.encode();
+    fn test_batch_info_carries_the_cursor_to_the_first_page() {
+        let encoded =
+            PlaidCursorState::new_from_consent("plaid-cursor-abc".into(), "c-1", "a-2", 20_260_910)
+                .encode(&crate::cursor::test_keys())
+                .unwrap();
 
-        let info = PlaidBatchInfo::try_from_after(After::Cursor(encoded)).unwrap();
-        assert_eq!(info.plaid_cursor.as_deref(), Some("plaid-cursor-abc"));
-        assert_eq!(info.scope_hash, compute_scope_hash("c-1", "a-2"));
-    }
-
-    #[test]
-    fn test_batch_info_from_tampered_cursor_fails() {
-        let result = PlaidBatchInfo::try_from_after(After::Cursor("garbage-data".into()));
-        assert!(result.is_err());
+        let info = PlaidBatchInfo::try_from_after(After::Cursor(encoded.clone())).unwrap();
+        assert_eq!(info.incoming_cursor.as_deref(), Some(encoded.as_str()));
+        assert!(info.plaid_cursor.is_none());
     }
 
     #[test]
@@ -2483,6 +2517,7 @@ mod tests {
             management: Default::default(),
         };
         PlaidIntegration::new(client, config, Arc::new(Metrics::default()))
+            .with_cursor_keys(crate::cursor::test_keys())
     }
 
     /// Provider data with an access_token suitable for the
@@ -2622,8 +2657,10 @@ mod tests {
             batch_info: PlaidBatchInfo {
                 plaid_cursor: None,
                 scope_hash: 0,
+                incoming_cursor: None,
             },
             end_timestamp: Utc::now(),
+            worldwide_day: bdp_integration::worldwide_day::utc_day_ending_at(Utc::now()),
             settlement_currency: bdp_integration::types::Currency::UsDollar,
             processing_version: ProcessingVersion::current(),
             bank_identifier: None,
@@ -2674,10 +2711,15 @@ mod tests {
         match batch.state {
             BatchLoadingState::Finished(cursor) => {
                 // The finished cursor must decode and bind to the same scope.
-                let info = PlaidBatchInfo::try_from_after(After::Cursor(cursor))
+                let state = PlaidCursorState::decode(&cursor, &crate::cursor::test_keys())
                     .expect("finished cursor decodes");
-                assert_eq!(info.plaid_cursor.as_deref(), Some("next-cursor-final"));
-                assert_eq!(info.scope_hash, compute_scope_hash("consent-1", "acct-1"));
+                assert_eq!(state.plaid_cursor, "next-cursor-final");
+                assert_eq!(state.scope_hash, compute_scope_hash("consent-1", "acct-1"));
+                assert_eq!(
+                    u64::from(state.worldwide_day),
+                    initial_load_options().worldwide_day,
+                    "the cursor carries the request's day"
+                );
             }
             other => panic!("expected Finished, got {other:?}"),
         }
@@ -2792,8 +2834,10 @@ mod tests {
             batch_info: PlaidBatchInfo {
                 plaid_cursor: Some("some-cursor".into()),
                 scope_hash: compute_scope_hash("other-consent", "other-account"),
+                incoming_cursor: None,
             },
             end_timestamp: Utc::now(),
+            worldwide_day: bdp_integration::worldwide_day::utc_day_ending_at(Utc::now()),
             settlement_currency: bdp_integration::types::Currency::UsDollar,
             processing_version: ProcessingVersion::current(),
             bank_identifier: None,
@@ -2804,6 +2848,45 @@ mod tests {
             .await
             .expect_err("scope mismatch must error");
         assert!(matches!(err, DomainError::InvalidCursor { .. }));
+    }
+
+    /// A cursor issued for another account of the consent is refused as an
+    /// invalid cursor even when its day would also refuse the request
+    /// (RFC-0019 B3): the scope is checked before the day.
+    #[tokio::test]
+    async fn test_load_changes_checks_the_cursor_scope_before_its_day() {
+        use wiremock::MockServer;
+
+        let server = MockServer::start().await;
+        let integration = make_integration(&server.uri(), "US");
+        let cursor = PlaidCursorState::new_from_consent(
+            "plaid-cursor".into(),
+            "consent-1",
+            "acct-2",
+            20_260_910,
+        )
+        .encode(&crate::cursor::test_keys())
+        .unwrap();
+
+        let options = LoadingOptions {
+            batch_info: PlaidBatchInfo::try_from_after(After::Cursor(cursor)).unwrap(),
+            end_timestamp: Utc::now(),
+            worldwide_day: 20_260_910,
+            settlement_currency: bdp_integration::types::Currency::UsDollar,
+            processing_version: ProcessingVersion::current(),
+            bank_identifier: None,
+        };
+
+        let err = integration
+            .load_changes("consent-1", "acct-1", "access-token", options)
+            .await
+            .expect_err("another account's cursor must error");
+        assert!(matches!(err, DomainError::InvalidCursor { .. }), "{err}");
+        assert!(server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
     }
 
     /// An `ITEM_LOGIN_REQUIRED` error from `/transactions/sync` maps to

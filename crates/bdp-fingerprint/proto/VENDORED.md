@@ -8,7 +8,7 @@ complete drift check.
 | --- | --- |
 | Upstream repo | `fingerprint-service-next` |
 | Upstream path | `crates/fp-grpc/proto/net/pso/transaction_fingerprinting/` |
-| Vendored revision | `v0.20.0-rc.1` (`d9511ad`); re-pin to `v0.20.0` once it is released: claim pages and seals are authenticated by the BDP enclave's Ed25519 key (`page_sig`, `enclave_pk`, `enclave_sig`) instead of the attester key, and `AttesterRejectedError` became `EnclaveRejectedError` beside a new `EnclaveRegistryUnavailableError` |
+| Vendored revision | `v0.21.0` (`6c2c9a3`), the fingerprint service's RFC-0019 settlement-day change: handle message v4 (no day, the pool epoch's key), `fs_epoch` and `worldwide_day` reserved on both seal responses, the per-item `ItemFingerprint.refusal` (`ClaimRefusal`), and `ConsensusClockUnavailableError` (`UNAVAILABLE` from a node that has applied no block since it started). Before it, `v0.20.0-rc.1` (`d9511ad`): claim pages and seals are authenticated by the BDP enclave's Ed25519 key (`page_sig`, `enclave_pk`, `enclave_sig`) instead of the attester key, and `AttesterRejectedError` became `EnclaveRejectedError` beside a new `EnclaveRegistryUnavailableError` |
 
 ## Files
 

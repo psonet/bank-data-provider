@@ -54,6 +54,8 @@ use bdp_core::integration::{
     LoadingOptions, TransactionIntegration,
 };
 
+use bdp_sync_adapter::cursor::{cursor_day, ensure_later_day, CursorError, CursorKeys, TAG_SIZE};
+
 use crate::config::ConsentConfig;
 use crate::data_store::{MockBankDataStore, SerializableTransaction};
 
@@ -84,46 +86,67 @@ pub struct MockProviderData {
 pub struct MockBatchInfo {
     pub offset: usize,
     pub start_date: Option<DateTime<Utc>>,
+    /// The request's cursor, not yet authenticated: the integration, which
+    /// holds the cursor key, decodes it and checks its day (RFC-0019 B3) on
+    /// the first page, and takes `start_date` from it.
+    pub incoming_cursor: Option<String>,
 }
 
 impl BatchInfo for MockBatchInfo {
     fn try_from_after(
         after: bdp_core::integration::transaction::After,
     ) -> Result<Self, DomainError> {
-        let start_date = match after {
-            bdp_core::integration::transaction::After::Cursor(ref cursor) => {
-                let state = MockCursorState::decode(cursor)?;
-                Some(state.end_timestamp)
-            }
-            bdp_core::integration::transaction::After::StartDate(dt) => Some(dt),
-        };
-        Ok(Self {
-            offset: 0,
-            start_date,
+        Ok(match after {
+            bdp_core::integration::transaction::After::Cursor(cursor) => Self {
+                offset: 0,
+                start_date: None,
+                incoming_cursor: Some(cursor),
+            },
+            bdp_core::integration::transaction::After::StartDate(dt) => Self {
+                offset: 0,
+                start_date: Some(dt),
+                incoming_cursor: None,
+            },
         })
     }
 }
 
 // ── Cursor ─────────────────────────────────────────────────────────────
 
+/// The mock provider's label under the enclave-held cursor key.
+const CURSOR_DOMAIN: &[u8] = b"bdp-mock-cursor:";
+
+/// The mock's sync cursor: base64url(JSON ‖ tag), the tag a truncated
+/// HMAC-SHA256 under the enclave-held cursor key (RFC-0019 B3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MockCursorState {
     end_timestamp: DateTime<Utc>,
+    /// The `YYYYMMDD` day of the sync that issued the cursor.
+    worldwide_day: u32,
 }
 
 impl MockCursorState {
-    fn encode(&self) -> String {
-        let json = serde_json::to_string(self).expect("cursor serialization");
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.as_bytes())
+    fn encode(&self, keys: &CursorKeys) -> Result<String, DomainError> {
+        let mut bytes = serde_json::to_vec(self).map_err(|e| DomainError::Internal {
+            message: format!("cursor serialization: {e}"),
+        })?;
+        let tag = keys.tag(CURSOR_DOMAIN, &bytes)?;
+        bytes.extend_from_slice(&tag);
+        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
     }
 
-    fn decode(cursor: &str) -> Result<Self, DomainError> {
+    fn decode(cursor: &str, keys: &CursorKeys) -> Result<Self, DomainError> {
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(cursor)
             .map_err(|e| DomainError::InvalidCursor {
                 message: format!("Invalid base64: {}", e),
             })?;
-        serde_json::from_slice(&bytes).map_err(|e| DomainError::InvalidCursor {
+        if bytes.len() <= TAG_SIZE {
+            return Err(CursorError::InvalidSize.into());
+        }
+        let (data, tag) = bytes.split_at(bytes.len() - TAG_SIZE);
+        keys.verify(CURSOR_DOMAIN, data, tag)?;
+        serde_json::from_slice(data).map_err(|e| DomainError::InvalidCursor {
             message: format!("Invalid cursor JSON: {}", e),
         })
     }
@@ -136,6 +159,13 @@ fn parse_consent_id(s: &str) -> Result<Uuid, DomainError> {
     Uuid::parse_str(s).map_err(|e| DomainError::Internal {
         message: format!("Invalid consent_id UUID: {}", e),
     })
+}
+
+/// Whether a record belongs in a window ending at `end_timestamp`. One
+/// settled after it is left out: the next day's sync, which starts at this
+/// one's end, reads it (RFC-0019 B4). One not settled yet stays in.
+fn settled_by(tx: &Transaction, end_timestamp: DateTime<Utc>) -> bool {
+    tx.settlement_date.is_none_or(|d| d <= end_timestamp)
 }
 
 /// Parse an account_id string to UUID.
@@ -158,9 +188,13 @@ pub struct MockIntegration {
     bank_name: String,
     metrics: Arc<Metrics>,
     url_signing_key: [u8; 32],
+    /// The enclave-held key the sync cursors are tagged under (RFC-0019 B3),
+    /// installed at boot.
+    cursor_keys: CursorKeys,
 }
 
 impl MockIntegration {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         data_store: Arc<MockBankDataStore>,
         currency: String,
@@ -169,6 +203,7 @@ impl MockIntegration {
         bank_name: String,
         metrics: Arc<Metrics>,
         url_signing_key: [u8; 32],
+        cursor_keys: CursorKeys,
     ) -> Self {
         Self {
             data_store,
@@ -178,6 +213,7 @@ impl MockIntegration {
             bank_name,
             metrics,
             url_signing_key,
+            cursor_keys,
         }
     }
 }
@@ -414,8 +450,15 @@ impl TransactionIntegration for MockIntegration {
 
         let cid = parse_consent_id(consent_id)?;
         let aid = parse_account_id(account_id)?;
-        let batch_info = options.batch_info;
+        let mut batch_info = options.batch_info;
         let end_timestamp = options.end_timestamp;
+        // The request's cursor: one this enclave issued, by the sync of an
+        // earlier day (RFC-0019 B3). Its window end is where this one starts.
+        if let Some(incoming) = batch_info.incoming_cursor.take() {
+            let state = MockCursorState::decode(&incoming, &self.cursor_keys)?;
+            ensure_later_day(consent_id, state.worldwide_day, options.worldwide_day)?;
+            batch_info.start_date = Some(state.end_timestamp);
+        }
         let start_date = batch_info.start_date;
         let offset = batch_info.offset;
 
@@ -463,15 +506,21 @@ impl TransactionIntegration for MockIntegration {
                     None
                 }
             })
+            .filter(|tx| settled_by(tx, end_timestamp))
             .collect();
 
         let state = if has_more {
             BatchLoadingState::HasMore(MockBatchInfo {
                 offset: offset + PAGE_SIZE,
                 start_date,
+                incoming_cursor: None,
             })
         } else {
-            let cursor = MockCursorState { end_timestamp }.encode();
+            let cursor = MockCursorState {
+                end_timestamp,
+                worldwide_day: cursor_day(options.worldwide_day)?,
+            }
+            .encode(&self.cursor_keys)?;
             self.metrics.provider_cursor_transitions_total.inc();
             BatchLoadingState::Finished(cursor)
         };
@@ -582,15 +631,39 @@ fn map_to_domain_transaction(
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeZone;
+
     use super::*;
+
+    fn test_keys() -> CursorKeys {
+        CursorKeys::installed([0x5C; 32])
+    }
 
     #[test]
     fn test_cursor_round_trip() {
         let now = Utc::now();
-        let state = MockCursorState { end_timestamp: now };
-        let encoded = state.encode();
-        let decoded = MockCursorState::decode(&encoded).unwrap();
+        let state = MockCursorState {
+            end_timestamp: now,
+            worldwide_day: 20_260_910,
+        };
+        let encoded = state.encode(&test_keys()).unwrap();
+        let decoded = MockCursorState::decode(&encoded, &test_keys()).unwrap();
         assert_eq!(decoded.end_timestamp.timestamp(), now.timestamp());
+        assert_eq!(decoded.worldwide_day, 20_260_910);
+        // Under another key it verifies nothing.
+        assert!(MockCursorState::decode(&encoded, &CursorKeys::installed([1; 32])).is_err());
+    }
+
+    /// An untagged cursor is an invalid cursor: there is no other format to
+    /// fall back to.
+    #[test]
+    fn test_an_untagged_cursor_is_invalid() {
+        let untagged = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"end_timestamp":"2026-09-10T00:00:00Z","worldwide_day":20260910}"#);
+        assert!(matches!(
+            MockCursorState::decode(&untagged, &test_keys()),
+            Err(DomainError::InvalidCursor { .. })
+        ));
     }
 
     #[test]
@@ -671,7 +744,89 @@ mod tests {
             "Mock Bank".to_string(),
             Arc::new(Metrics::new()),
             [0u8; 32],
+            test_keys(),
         )
+    }
+
+    /// RFC-0019 B3: a cursor issued by the sync of day D refuses a request
+    /// for D or any earlier day, before the store is read (its pool never
+    /// connects, so a read would fail as `Internal`).
+    #[tokio::test]
+    async fn test_load_batch_refuses_a_day_at_or_before_the_cursors() {
+        let integration = make_integration();
+        let end_timestamp = Utc.with_ymd_and_hms(2026, 9, 11, 0, 0, 0).unwrap();
+        let cursor = MockCursorState {
+            end_timestamp,
+            worldwide_day: 20_260_910,
+        }
+        .encode(&test_keys())
+        .unwrap();
+        for day in [20_260_910, 20_260_909] {
+            let err = integration
+                .load_batch(
+                    &Uuid::now_v7().to_string(),
+                    &Uuid::now_v7().to_string(),
+                    "token",
+                    LoadingOptions {
+                        batch_info: MockBatchInfo::try_from_after(
+                            bdp_core::integration::transaction::After::Cursor(cursor.clone()),
+                        )
+                        .unwrap(),
+                        end_timestamp,
+                        worldwide_day: day,
+                        settlement_currency: Currency::UsDollar,
+                        processing_version: ProcessingVersion::current(),
+                        bank_identifier: None,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DomainError::WorldwideDayNotAfterCursor {
+                        cursor_day: 20_260_910,
+                        requested_day,
+                        ..
+                    } if u64::from(requested_day) == day
+                ),
+                "{day}: {err:?}"
+            );
+        }
+    }
+
+    /// RFC-0019 B4: a record settled after the window's end is left for the
+    /// next day's sync; one settled at the end, or not settled yet, is not.
+    #[test]
+    fn test_a_record_settled_after_the_end_waits_for_the_next_sync() {
+        let end = Utc.with_ymd_and_hms(2026, 9, 11, 0, 0, 0).unwrap();
+        let record = |settled: Option<DateTime<Utc>>| {
+            let mut tx = map_to_domain_transaction(
+                &SerializableTransaction {
+                    id: Uuid::now_v7(),
+                    bank_identifier: "dbc:GB:MOCK".to_string(),
+                    currency: "GBP".to_string(),
+                    amount_base: 1,
+                    amount_atto: 0,
+                    initiation_date: Some(end - chrono::Duration::hours(1)),
+                    settlement_date: None,
+                    name: "Test".to_string(),
+                    is_pending: false,
+                    is_cancelled: false,
+                    is_spending: true,
+                },
+                "GBP",
+            )
+            .unwrap();
+            tx.settlement_date = settled;
+            tx
+        };
+        assert!(settled_by(&record(Some(end)), end));
+        assert!(settled_by(&record(None), end));
+        assert!(!settled_by(
+            &record(Some(end + chrono::Duration::seconds(1))),
+            end
+        ));
     }
 
     /// Any caller-supplied institution id is accepted (trust model) and

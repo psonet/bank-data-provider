@@ -27,8 +27,6 @@
 //! [`crate::identity::change_signing_message`]:
 //! `DST ‖ 0x11 ‖ SHA-256(consent_id) ‖ SHA-256(account_id) ‖ payload`.
 
-use chrono::{DateTime, Utc};
-
 use bdp_integration::transaction::TransactionChange;
 use bdp_sync_commitment::CommitmentChange;
 
@@ -93,10 +91,6 @@ pub struct Claim {
     pub units: u64,
     /// The amount's fraction, in units of 10^-18.
     pub atto: u64,
-    /// When the record settled. A record that has not settled is never
-    /// claimed, so this is present on every claim; the batch's earliest is
-    /// what bounds the day a committee may date the batch to (RFC-0015).
-    pub settlement: DateTime<Utc>,
 }
 
 /// What a change contributes to a settled batch (RFC-0015): the record's

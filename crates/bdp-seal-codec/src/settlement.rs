@@ -18,13 +18,15 @@
 //! records each claim in a **claim pool**, so a sync whose records settled
 //! across a key-epoch boundary is sealed once per pool. It is settled
 //! **once**: the enclave signs the batch's totals over every pool it sealed
-//! — `count` and `worldwide_day` the sum and the latest of the seals', and
-//! `f_fold` their sum in the BN254 scalar field, since the fold is a sum of
-//! leaves in that field — and L2 checks that the seals it is handed add up
-//! to them. L2 recomputes every `seal_id` from the seal's own contents, so
-//! for one `(ctx, sequence)` each pool has exactly one id the chain
-//! accepts, and leaving a pool out, adding one or swapping in another
-//! sync's changes the ids or the sums the enclave signed.
+//! — `count` the sum of the seals', and `f_fold` their sum in the BN254
+//! scalar field, since the fold is a sum of leaves in that field — and the
+//! worldwide day the request named (RFC-0019), and L2 checks that the seals
+//! it is handed add up to them. The day is the submitter's, checked by the
+//! enclave against the request's window and cursor; no seal carries one.
+//! L2 recomputes every `seal_id` from the seal's own contents, so for one
+//! `(ctx, sequence)` each pool has exactly one id the chain accepts, and
+//! leaving a pool out, adding one or swapping in another sync's changes the
+//! ids or the sums the enclave signed.
 //!
 //! The settlement is named by `settlement_id`, which L2 stores per context,
 //! settle-once. A re-run of the sync from the same cursor keeps the context
@@ -57,11 +59,13 @@ pub const SETTLEMENT_ID_DOMAIN: &[u8] = b"bdp-settlement-id-v1";
 
 /// The most pool seals one settlement carries; L2 refuses more.
 ///
-/// The provider claims records that settled under 22 days ago (whole days,
-/// truncated) and up to a few minutes ahead, so one sync spans a little
-/// over 22 days, which touches at most five weekly pools. A sync that
-/// would need more seals fails rather than settle without some of its
-/// pools (`bdp-fingerprint` ties its eligibility window to this bound).
+/// The fingerprint service claims a record into its pool's epoch while
+/// that epoch is within its retention (the pool's epoch and the three
+/// after it, RFC-0019), and the provider claims nothing settled after the
+/// request's end, so one sync claims into at most the current weekly pool
+/// and the three before it, and the next one at an epoch boundary: five.
+/// A sync that would need more seals fails rather than settle without
+/// some of its pools.
 pub const MAX_SEALS: usize = 5;
 
 /// `SHA-256("bdp-seal-id-v3" ‖ ctx ‖ u64le(sequence) ‖ u32le(pool_epoch)
@@ -124,7 +128,8 @@ pub struct SettlementFields<'a> {
     pub units: u64,
     /// Atto (10⁻¹⁸) units of the batch total.
     pub atto: u64,
-    /// The latest settlement day any seal of the batch is dated to.
+    /// The worldwide day (`YYYYMMDD`) the request named and the enclave
+    /// checked the sync's window and cursor against (RFC-0019).
     pub worldwide_day: u64,
     /// Distinct fingerprints the batch claimed: the sum of the seals'
     /// certified counts.
@@ -195,6 +200,34 @@ mod tests {
         assert_eq!(&msg[..14], b"bdp-enclave-v1");
         assert_eq!(msg[14], TAG_SETTLEMENT);
         assert_eq!(&msg[15..], &body[..]);
+    }
+
+    /// `MAX_SEALS` follows from the fingerprint service's calendar (RFC-0019
+    /// C1): 7-day epochs, a claim into epoch `e` refused after genesis day
+    /// `7e + 27`, and one epoch of slack ahead of its consensus clock. The
+    /// provider claims nothing settled after the request's end, which is at
+    /// most the provider's clock, so no record's epoch is past the epoch of
+    /// "now". Whatever day of its epoch the service is on, and whether its
+    /// clock is current or behind by the slack, the pools one sync can claim
+    /// into number at most `MAX_SEALS`, and at most is reached.
+    #[test]
+    fn test_one_sync_claims_into_no_more_pools_than_a_settlement_carries() {
+        const EPOCH_DAYS: i64 = 7;
+        const LAST_CLAIM_DAY: i64 = 27;
+        const FUTURE_EPOCH_SLACK: i64 = 1;
+
+        let now_epoch: i64 = 100;
+        let mut most = 0;
+        for service_epoch in now_epoch - FUTURE_EPOCH_SLACK..=now_epoch {
+            for service_day in EPOCH_DAYS * service_epoch..EPOCH_DAYS * (service_epoch + 1) {
+                let pools = (0..=now_epoch)
+                    .filter(|&e| e <= service_epoch + FUTURE_EPOCH_SLACK)
+                    .filter(|&e| service_day <= EPOCH_DAYS * e + LAST_CLAIM_DAY)
+                    .count();
+                most = most.max(pools);
+            }
+        }
+        assert_eq!(most, MAX_SEALS);
     }
 
     #[test]

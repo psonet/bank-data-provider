@@ -59,10 +59,12 @@ impl BatchInfo for TellerBatchInfo {
     fn try_from_after(after: After) -> Result<Self, DomainError> {
         let (start_date, previous_sequence) = match after {
             After::Cursor(ref cursor) => {
-                let state =
-                    CursorState::decode(cursor).map_err(|e| DomainError::InvalidCursor {
-                        message: e.to_string(),
-                    })?;
+                // Read, not yet authenticated: the integration decodes the
+                // same cursor under the enclave-held key, and checks its day,
+                // before anything is fetched.
+                let state = CursorState::peek(cursor).map_err(|e| DomainError::InvalidCursor {
+                    message: e.to_string(),
+                })?;
                 // Resume from the oldest still-mutable transaction if known,
                 // otherwise from the previous window end.
                 let start = state.oldest_mutable_tx.unwrap_or(state.end_timestamp);
@@ -245,7 +247,10 @@ mod tests {
         // try_from_after must restore it as the next window's start_date.
         let oldest = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let end = DateTime::from_timestamp(1_700_100_000, 0).unwrap();
-        let cursor = CursorState::new_from_consent("c-1", "acc-1", Some(oldest), end, 3).encode();
+        let cursor =
+            CursorState::new_from_consent("c-1", "acc-1", Some(oldest), end, 3, 20_231_116)
+                .encode(&bdp_sync_adapter::cursor::CursorKeys::installed([0x5C; 32]))
+                .unwrap();
 
         let info = TellerBatchInfo::try_from_after(After::Cursor(cursor)).unwrap();
         assert_eq!(info.start_date, oldest);

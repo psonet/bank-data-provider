@@ -573,6 +573,12 @@ enum TransactionAction {
         /// End date: "now", -Nd/-Nw/-Nh/-Nm, DD.MM.YYYY, YYYY-MM-DD, or epoch seconds
         #[arg(long, value_parser = parse_timestamp)]
         end: i64,
+        /// The worldwide day (YYYYMMDD) this sync settles under (RFC-0019).
+        /// Required: `--end` must end local day D in some UTC offset, and a
+        /// first sync's `--start` must be `--end` minus 24 hours. The
+        /// settlement must carry this day.
+        #[arg(long = "worldwide-day", value_name = "YYYYMMDD")]
+        worldwide_day: u64,
         /// Reject the stream unless the disclosed runtime manifest passes the
         /// production source policy (RFC-0008 §4.5): real provider, release
         /// build, production host and environment, non-zero sealing key.
@@ -664,6 +670,10 @@ enum TransactionAction {
         /// End date: "now", -Nd/-Nw/-Nh/-Nm, DD.MM.YYYY, YYYY-MM-DD, or epoch seconds
         #[arg(long, value_parser = parse_timestamp)]
         end: i64,
+        /// The worldwide day (YYYYMMDD) this sync settles under (RFC-0019):
+        /// later than the day `--cursor` carries.
+        #[arg(long = "worldwide-day", value_name = "YYYYMMDD")]
+        worldwide_day: u64,
         #[arg(long)]
         cursor: String,
         /// Reject the stream unless the disclosed runtime manifest passes the
@@ -2402,6 +2412,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         consent_id,
         account_id,
         end,
+        worldwide_day,
         after,
         require_production,
         accept_measurement,
@@ -2417,6 +2428,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             account,
             start,
             end,
+            worldwide_day,
             require_production,
             accept_measurement,
             tcb_floor,
@@ -2435,6 +2447,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             consent,
             account,
             end,
+            worldwide_day,
             After::StartTimestamp(Timestamp {
                 seconds: start,
                 nanos: 0,
@@ -2458,6 +2471,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             consent,
             account,
             end,
+            worldwide_day,
             cursor,
             require_production,
             accept_measurement,
@@ -2477,6 +2491,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             consent,
             account,
             end,
+            worldwide_day,
             After::Cursor(cursor.into()),
             require_production,
             accept_measurement,
@@ -2588,7 +2603,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     };
 
     eprintln!("Connecting to {addr} ...");
-    eprintln!("consent={consent_id} account={account_id} end={end}");
+    eprintln!("consent={consent_id} account={account_id} end={end} worldwide_day={worldwide_day}");
     eprintln!();
 
     let req = ListTransactionsRequest {
@@ -2601,6 +2616,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             ..Default::default()
         }),
         settlement_currency: ProtoCurrency::from(i32::from(settlement_currency)),
+        worldwide_day,
         ..Default::default()
     };
 
@@ -2623,9 +2639,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
     let mut commitment_sequence: u64 = 0;
     struct DisclosedSeal {
         seal_id: Vec<u8>,
-        /// The committee signing epoch the handle was certified under.
-        fs_epoch: u32,
-        /// The claim pool the seal certifies: inside `seal_id`.
+        /// The claim pool the seal certifies, inside `seal_id`, and the
+        /// epoch whose committee key certified it (RFC-0019).
         pool_epoch: u32,
         /// The committee key the enclave verified the handle under, as the
         /// seal discloses it (RFC-0015).
@@ -2633,12 +2648,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         /// The hash-to-curve tag that key was used with.
         handle_dst: String,
         /// The distinct fingerprints the batch claimed, as the seal
-        /// discloses them (RFC-0015 v3).
+        /// discloses them (RFC-0015).
         count: u64,
         /// Their fold under the context, as disclosed — 32 bytes, or
         /// absent on a seal older than the v3 contract.
         f_fold: Vec<u8>,
-        worldwide_day: u64,
     }
     /// The sync's settlement over its seals (RFC-0015).
     struct DisclosedSettlement {
@@ -2953,13 +2967,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                         .iter()
                         .map(|seal| DisclosedSeal {
                             seal_id: seal.seal_id.to_vec(),
-                            fs_epoch: seal.fs_epoch,
                             pool_epoch: seal.pool_epoch,
                             fs_group_key: seal.fs_group_key.to_vec(),
                             handle_dst: seal.handle_dst.to_string(),
                             count: seal.count,
                             f_fold: seal.f_fold.to_vec(),
-                            worldwide_day: seal.worldwide_day,
                         })
                         .collect();
                     disclosed_settlement =
@@ -3986,12 +3998,16 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 let count = disclosed_seals
                     .iter()
                     .try_fold(0u64, |sum, seal| sum.checked_add(seal.count));
-                let day = disclosed_seals.iter().map(|seal| seal.worldwide_day).max();
-                if count != Some(s.count)
-                    || day != Some(s.worldwide_day)
-                    || sum_folds(&folds) != f_fold
-                {
+                if count != Some(s.count) || sum_folds(&folds) != f_fold {
                     return Err("the seals do not add up to the settlement's totals".into());
+                }
+                // RFC-0019: the settlement signs the day the request named;
+                // any other is a provider defect.
+                if s.worldwide_day != worldwide_day {
+                    return Err(format!(
+                        "the settlement is for day {}, the request named {worldwide_day}",
+                        s.worldwide_day
+                    ));
                 }
                 let fields = SettlementFields {
                     context: &s.context,
@@ -4016,7 +4032,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
             let mut unverifiable = 0usize;
             for (i, seal) in disclosed_seals.iter().enumerate() {
                 eprintln!(
-                    "  Seal #{}:        pool {}, committee key {} dst {} (epoch {})",
+                    "  Seal #{}:        pool {}, committee key {} dst {}",
                     i + 1,
                     seal.pool_epoch,
                     hex::encode(&seal.fs_group_key[..seal.fs_group_key.len().min(8)]),
@@ -4025,7 +4041,6 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     } else {
                         &seal.handle_dst
                     },
-                    seal.fs_epoch,
                 );
                 // A key that is not a point verified no handle, so the
                 // seal certifies nothing: a failure, not a seal this

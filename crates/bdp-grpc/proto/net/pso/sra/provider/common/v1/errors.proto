@@ -1,6 +1,7 @@
 syntax = "proto3";
 package net.pso.sra.provider.common.v1;
 
+import "google/protobuf/timestamp.proto";
 import "net/pso/common/v1/errors.proto";
 
 option csharp_namespace = "Net.Pso.Sra.Provider.Common.V1";
@@ -141,4 +142,42 @@ message BankIdentifierUnavailableError {
   };
 
   string account_id = 1;
+}
+
+// Error returned when a ListTransactions request's worldwide_day is not after
+// the day its cursor was issued for (RFC-0019 B3): a cursor chain settles at
+// most one sync per day, so a cursor saved after day D's sync refuses D and
+// every earlier day. Retrying the same request cannot succeed; the cursor
+// holder moves on to a later day.
+message WorldwideDayNotAfterCursorError {
+  option (net.pso.common.v1.server_error) = {
+    error_code: OPERATION_ERROR_CODE_INVALID_INPUT
+    is_retryable: false
+    grpc_status_code: GRPC_STATUS_CODE_INVALID_ARGUMENT
+  };
+
+  string consent_id = 1;
+  // The day the cursor was issued for, YYYYMMDD.
+  uint32 cursor_day = 2;
+  // The day the request named, YYYYMMDD.
+  uint32 requested_day = 3;
+}
+
+// Error returned when a ListTransactions request's end_timestamp lies more
+// than the provider's configured tolerance after its own clock (RFC-0019 B5):
+// the day the request names has not ended. The same request succeeds once it
+// has, so it is retryable.
+message DayNotEndedError {
+  option (net.pso.common.v1.server_error) = {
+    error_code: OPERATION_ERROR_CODE_CUSTOM
+    is_retryable: true
+    grpc_status_code: GRPC_STATUS_CODE_FAILED_PRECONDITION
+  };
+
+  // The day the request named, YYYYMMDD.
+  uint32 worldwide_day = 1;
+  // The request's end_timestamp.
+  google.protobuf.Timestamp end_timestamp = 2;
+  // The provider's clock when it refused the request.
+  google.protobuf.Timestamp provider_time = 3;
 }

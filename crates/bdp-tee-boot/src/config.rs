@@ -20,6 +20,9 @@
 //!     allow_insecure_sealing_key = false   # true only for development
 //!     deployment_registration_file = "/etc/bdp/registration.hex"  # optional
 //!     snp { identity_cache_path = "/var/lib/bdp/identity.seal" }  # snp only
+//!     sync_day {                           # RFC-0019; optional
+//!         end_timestamp_tolerance_secs = 3600
+//!     }
 //! }
 //! ```
 
@@ -129,10 +132,41 @@ pub struct TeeConfig {
     /// clone / restore check. 0 disables it. Defaults to 15.
     #[serde(default = "default_heartbeat_secs")]
     pub heartbeat_secs: u32,
+
+    /// The settlement day's request check (RFC-0019 B5): how far a
+    /// request's `end_timestamp` may lie after the enclave's clock.
+    #[serde(default)]
+    pub sync_day: SyncDayConfig,
 }
 
 fn default_heartbeat_secs() -> u32 {
     15
+}
+
+/// The `tee.sync_day { … }` section (RFC-0019).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncDayConfig {
+    /// How many seconds a request's `end_timestamp` may lie after the
+    /// enclave's clock (B5). A request beyond it names a day that has not
+    /// ended and is refused with `FAILED_PRECONDITION` (`DayNotEndedError`,
+    /// retryable). Defaults to 3600, for a submitter that starts a day
+    /// shortly before the last time zone finishes it. The clock is the host's, so this is a sanity check and
+    /// nothing else rests on it.
+    #[serde(default = "default_end_timestamp_tolerance_secs")]
+    pub end_timestamp_tolerance_secs: u32,
+}
+
+fn default_end_timestamp_tolerance_secs() -> u32 {
+    3_600
+}
+
+impl Default for SyncDayConfig {
+    fn default() -> Self {
+        Self {
+            end_timestamp_tolerance_secs: default_end_timestamp_tolerance_secs(),
+        }
+    }
 }
 
 impl Default for TeeConfig {
@@ -146,6 +180,7 @@ impl Default for TeeConfig {
             identity_request_file: None,
             store_envelope: EnvelopeConfig::default(),
             heartbeat_secs: default_heartbeat_secs(),
+            sync_day: SyncDayConfig::default(),
         }
     }
 }
@@ -169,6 +204,7 @@ impl fmt::Debug for TeeConfig {
             .field("identity_request_file", &self.identity_request_file)
             .field("store_envelope", &self.store_envelope)
             .field("heartbeat_secs", &self.heartbeat_secs)
+            .field("sync_day", &self.sync_day)
             .finish()
     }
 }
@@ -398,6 +434,35 @@ mod tests {
             Some("/var/lib/bdp/identity.seal")
         );
         assert!(!root.tee.snp.seal_with_measurement);
+    }
+
+    #[test]
+    fn test_sync_day_defaults_and_overrides() {
+        use hocon::HoconLoader;
+
+        #[derive(Deserialize)]
+        struct Root {
+            tee: TeeConfig,
+        }
+
+        let defaults: Root = HoconLoader::new()
+            .load_str(r#"tee { heartbeat_secs = 15 }"#)
+            .expect("parse")
+            .resolve()
+            .expect("resolve");
+        assert_eq!(defaults.tee.sync_day.end_timestamp_tolerance_secs, 3_600);
+
+        let set: Root = HoconLoader::new()
+            .load_str(r#"tee { sync_day { end_timestamp_tolerance_secs = 600 } }"#)
+            .expect("parse")
+            .resolve()
+            .expect("resolve");
+        assert_eq!(
+            set.tee.sync_day,
+            SyncDayConfig {
+                end_timestamp_tolerance_secs: 600,
+            }
+        );
     }
 
     #[test]

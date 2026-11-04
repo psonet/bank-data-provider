@@ -26,7 +26,7 @@ use tracing::info;
 
 use bdp_integration::error::DomainError;
 use bdp_integration::{BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration};
-use bdp_metrics::{Metrics, OutcomeLabel, ReasonLabel};
+use bdp_metrics::{Metrics, OutcomeLabel};
 use bdp_seal_codec::epoch_entry::SignedEpochEntry;
 use bdp_seal_codec::reference::ReferenceEvidence;
 use bdp_sync_commitment::BatchCommitment;
@@ -52,10 +52,10 @@ use crate::signing::{signing_payload, ClaimedRecord, ProvedChange, SignedChange}
 /// Who supplies what: `context`, `seal_id`, `count`, `f_fold`, `currency`,
 /// `units` and `atto` are the enclave's own, computed from the records the
 /// commitment covers.
-/// `fs_epoch`, `worldwide_day`, `fs_group_key`, `handle_dst` and
-/// `epoch_entry` come from the committee's response; the key and the tag
-/// are the very values the handle verified under, and the entry has been
-/// checked to name that key — the deployment configures no committee, so a
+/// `fs_group_key`, `handle_dst` and `epoch_entry` come from the committee's
+/// response; the key and the tag are the very values the handle verified
+/// under, and the entry has been checked to name that key and tag for
+/// `pool_epoch` — the deployment configures no committee, so a
 /// seal states which key it was made against instead of appealing to one
 /// (RFC-0015). Nothing here is supplied by the host or the submitter, which
 /// is what makes the enclave's settlement over these facts worth verifying.
@@ -71,20 +71,20 @@ pub struct SealInput {
     /// The fold of those fingerprints under `context`, likewise.
     pub f_fold: [u8; 32],
     /// The claim pool the batch was recorded in: the key epoch its records
-    /// were claimed under, from the enclave's own tally.
+    /// were claimed under, from the enclave's own tally, and the epoch whose
+    /// committee key certified the batch (RFC-0019).
     pub pool_epoch: u32,
-    /// The committee signing epoch that certified the batch.
-    pub fs_epoch: u32,
-    /// The committee key the handle verified under, as the committee
-    /// delivered it: disclosed with the seal.
+    /// The committee key the handle verified under, `PK_att(pool_epoch)`,
+    /// as the committee delivered it: disclosed with the seal.
     pub fs_group_key: Vec<u8>,
     /// The RFC 9380 hash-to-curve tag the handle verified under, as the
     /// committee delivered it. Disclosed with the seal, so a verifier can
     /// tell which tag the key was used with; not part of the settlement
     /// signing message, whose layout RFC-0015 fixes.
     pub handle_dst: Vec<u8>,
-    /// The signing epoch's directory entry, checked to name `fs_group_key`,
-    /// as delivered by the committee; `None` when it delivered none.
+    /// The pool epoch's directory entry, checked to name `fs_group_key` and
+    /// `handle_dst` for `pool_epoch`, as delivered by the committee; `None`
+    /// when it delivered none.
     /// Disclosed with the seal for L2 to verify against its epoch chain;
     /// not signed, since its authenticity is the previous committee's
     /// signature, not the enclave's.
@@ -95,8 +95,6 @@ pub struct SealInput {
     pub units: u64,
     /// The total's fraction, in units of 10^-18.
     pub atto: u64,
-    /// The settlement day the committee dated the batch to.
-    pub worldwide_day: u64,
 }
 
 /// TEE prover pipeline stage.
@@ -190,6 +188,10 @@ where
         // record is claimed only once it is settled in it (RFC-0017), so the
         // seal totals in it.
         let settlement_currency = options.settlement_currency as u16;
+        // RFC-0019: the settlement signs the day the request named. The
+        // gRPC layer checked the request's window against it and the
+        // adapter checked the cursor, so it is the day the sync read.
+        let worldwide_day = options.worldwide_day;
         // Delegate to inner pipeline for proved changes.
         let batch = self
             .inner
@@ -309,14 +311,6 @@ where
                                 outcome: attempt.outcome().to_string(),
                             })
                             .inc();
-                        if let Some(mismatch) = &attempt.day_mismatch {
-                            self.metrics
-                                .prover_seal_day_mismatches_total
-                                .get_or_create(&ReasonLabel {
-                                    reason: mismatch.label().to_string(),
-                                })
-                                .inc();
-                        }
                     }
                     // One settlement over every pool the sync sealed. The
                     // builder refuses while a later sync could still seal a
@@ -330,6 +324,7 @@ where
                         attempts,
                         summary.commitment_root.as_ref(),
                         summary.sequence,
+                        worldwide_day,
                     )
                     .map_err(|e| match e {
                         e if e.is_retryable() => DomainError::TemporarilyUnavailable {
@@ -578,6 +573,7 @@ mod tests {
         LoadingOptions {
             batch_info: TestBatchInfo,
             end_timestamp: Utc::now(),
+            worldwide_day: 20_260_910,
             settlement_currency: bdp_integration::types::Currency::Euro,
             processing_version: ProcessingVersion::default(),
             bank_identifier: None,
@@ -628,9 +624,6 @@ mod tests {
                 fingerprint: tx.id_hash,
                 units: 100,
                 atto: 0,
-                // Yesterday, so the stand-in committee's day (today)
-                // can date the batch.
-                settlement: Utc::now() - chrono::Duration::days(1),
             })
         }
     }
@@ -698,8 +691,6 @@ mod tests {
                     &crate::registration::AttesterKey::from_seed([0x11; 32])
                         .expect("valid secp256k1 scalar"),
                 ),
-                // `bdp_fingerprint::Window`'s default future skew.
-                300,
             )))
     }
 
@@ -718,8 +709,9 @@ mod tests {
         };
         assert_eq!(summary.seals.len(), 1);
         let seal = &summary.seals[0];
-        // Signed under the committee's epoch 7, for the records' pool 5.
-        assert_eq!((seal.fs_epoch, seal.pool_epoch), (7, 5));
+        // Certified under the records' pool epoch 5, whatever epoch the
+        // committee is live in (RFC-0019).
+        assert_eq!(seal.pool_epoch, 5);
         // The seal discloses the committee key and tag it was made under.
         assert_eq!(seal.fs_group_key.len(), 96);
         assert_eq!(seal.handle_dst.as_bytes(), STAND_IN_HANDLE_DST);
@@ -740,10 +732,9 @@ mod tests {
             ),
             (2, 978, 200, 0)
         );
-        assert_eq!(
-            (settlement.f_fold, settlement.worldwide_day),
-            (seal.f_fold, seal.worldwide_day)
-        );
+        // The fold is the one seal's; the day is the one the request named.
+        assert_eq!(settlement.f_fold, seal.f_fold);
+        assert_eq!(settlement.worldwide_day, make_options().worldwide_day);
         assert_eq!(
             seal.seal_id,
             crate::seal::seal_id(&[0xC7; 32], 1, 5, seal.count, &seal.f_fold).to_vec()

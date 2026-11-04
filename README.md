@@ -260,7 +260,8 @@ The client sends a single request and receives a stream of
 `TransactionChange` messages followed by a final `SyncCommitment`:
 
 ```
-ListTransactions(consent_id, account_id, start_timestamp, end_timestamp)
+ListTransactions(consent_id, account_id, start_timestamp, end_timestamp,
+                 settlement_currency, worldwide_day)
   → stream:
       TransactionChange { change_type: ADDED,    transaction: {...}, prev_proof, curr_proof, signature }
       TransactionChange { change_type: ADDED,    transaction: {...}, prev_proof, curr_proof, signature }
@@ -271,13 +272,19 @@ ListTransactions(consent_id, account_id, start_timestamp, end_timestamp)
                         commitment_signature, runtime_manifest, deployment_registration }
 ```
 
+Every request names the worldwide day it settles under (`worldwide_day`,
+`YYYYMMDD`, RFC-0019): `end_timestamp` must end local day D in some UTC
+offset, a first sync's window is that one day, and the settlement the
+stream ends with signs D.
+
 For subsequent syncs, the client passes `next_cursor` instead of
-`start_timestamp`. The server detects only changes since the previous
+`start_timestamp`, and a later day than the one the cursor was issued for.
+The server detects only changes since the previous
 cursor — new transactions appear as `ADDED`, changed ones as
 `MODIFIED`, and disappeared ones as `REMOVED`.
 
 ```
-ListTransactions(consent_id, account_id, cursor: "abc123", end_timestamp)
+ListTransactions(consent_id, account_id, cursor: "abc123", end_timestamp, worldwide_day)
   → stream:
       TransactionChange { change_type: ADDED,   ..., signature }
       TransactionChange { change_type: REMOVED, ..., signature }
@@ -639,17 +646,22 @@ cargo run -p cli -- consent init \
 # Open the authorization URL in a browser, click Authorize, then:
 cargo run -p cli -- consent get --consent <CONSENT_ID>
 cargo run -p cli -- account list --consent <CONSENT_ID>
+# One worldwide day in UTC (RFC-0019): the window is the day, and the
+# settlement signs it.
 cargo run -p cli -- transaction load \
     --consent <CONSENT_ID> \
     --account <ACCOUNT_ID> \
-    --start -90d --end now
+    --start 2026-09-09 --end 2026-09-10 --worldwide-day 20260909 \
+    --settlement-currency EUR
 
 # Verify against a reviewed policy and the release's signed measurements
 # (RFC-0013, RFC-0016); add --amd-crl for a SEV-SNP deployment:
 curl -fsSLO https://psonet.github.io/bank-data-provider/fragments/attestation-registry-<version>.json
 cargo run -p cli -- release verify --registry attestation-registry-<version>.json --signer <release public key>
 cargo run -p cli -- transaction load \
-    --consent <CONSENT_ID> --account <ACCOUNT_ID> --start -90d --end now \
+    --consent <CONSENT_ID> --account <ACCOUNT_ID> \
+    --start 2026-09-09 --end 2026-09-10 --worldwide-day 20260909 \
+    --settlement-currency EUR \
     --registry deploy/verifier/registry.example.json \
     --release-fragment attestation-registry-<version>.json \
     --amd-crl milan.crl --require-production
@@ -717,7 +729,8 @@ Design documents for the protocol and trust model:
 | [RFC-0013: Hardware and Verifier Readiness](docs/rfc/0013-hardware-and-verifier-readiness.md) | Implemented | Fetches the SEV-SNP certificate chain from AMD's KDS when the host provisions none; a verifier registry file for trusted attesters, measurements, TCB floors and SRS digests; release-published launch measurements of the reference and Kata (`kata-qemu-snp`) guest profiles. Three stacked stages. |
 | [RFC-0014: Erasure and Key Rotation](docs/rfc/0014-erasure-and-key-rotation.md) | Implemented | Epoch keys for the consent store envelope with in-place re-wrap and epoch retirement, cascading erasure of a deleted consent's snapshots, tree states and sync heads, and a retention janitor for consents that can no longer produce data. Two stacked stages. |
 | [RFC-0016: Verifier Trust Conditions](docs/rfc/0016-verifier-trust-conditions.md) | Implemented | The conditions under which a verifier trusts an enclave signature: the deployment's jurisdiction and exclusively-trusted upstream CA disclosed in the manifest and checked by the production policy; release-signed release measurements; the AMD CRL verified and consulted, chip ids revocable by the verifier, and pinned local-profile signing keys. Three stacked stages. |
-| [RFC-0015: The Batch Seal](docs/rfc/0015-batch-seal.md) | Implemented (BDP side) | One enclave signature per sync, over the totals of a seal per claim pool: the `BatchSeal` aligned with the commitment (no duplicate identity, no private key on the wire), the committee's handle verified in the enclave under the key and hash-to-curve tag the fingerprint service delivers with each seal — nothing about the committee is configured — with that key disclosed on the wire, the signing epoch's directory entry carried beside it so L2 can check the key against its own epoch chain, and the batch's contents (`count`, `f_fold`) certified by the committee and disclosed with the seal; the attester key as the organisation's credential. |
+| [RFC-0015: The Batch Seal](docs/rfc/0015-batch-seal.md) | Implemented (BDP side) | One enclave signature per sync, over the totals of a seal per claim pool: the `BatchSeal` aligned with the commitment (no duplicate identity, no private key on the wire), the committee's handle verified in the enclave under the key and hash-to-curve tag the fingerprint service delivers with each seal — nothing about the committee is configured — with that key disclosed on the wire, the pool epoch's directory entry carried beside it so L2 can check the key against its own epoch chain (the pool epoch since RFC-0019), and the batch's contents (`count`, `f_fold`) certified by the committee and disclosed with the seal; the attester key as the organisation's credential. |
+| [RFC-0019: Settlement Day](docs/rfc/0019-settlement-day.md) | Accepted, in progress (BDP side implemented) | The submitter names the day a sync settles under and the enclave signs it, checking the window against it and requiring days to move forward along a cursor chain under an enclave-held cursor MAC; nothing settled after the window is claimed, and how old a record may be is the fingerprint service's per-record refusal. The committee certifies each claim pool under its own epoch's key and states no day (handle v4). Revises RFC-0015's day, handle and signing epoch. |
 | [RFC-0005: Orderable Cursor](docs/rfc/0005-orderable-cursor.md) | Draft (Partially Implemented) | Replaces opaque `type Cursor = String` with a structured cursor whose serialized form is lexicographically ordered by sync time (big-endian timestamp + sequence). Enables range-scanned GC for snapshot and commitment stores, `load_latest` for tree state, and domain-level HMAC integrity. Already implemented: cursor-keyed storage in `SyncCommitmentStore` and `SnapshotStore`, `NO_CURSOR` sentinel, TTL-based retention. Pending: structured `Cursor` type with big-endian encoding, `load_latest` / `gc` store methods, domain-level HMAC. |
 
 ### Consent Extension

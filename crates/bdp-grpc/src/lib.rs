@@ -13,4 +13,4 @@ pub use account_service::AccountServiceGrpcApi;
 pub use consent_service::ConsentServiceGrpcApi;
 pub use health_service::{HealthRegistry, HealthStatus, ServingFlag};
 pub use r#gen::proto_gen::*;
-pub use transaction_service::TransactionGrpcApi;
+pub use transaction_service::{TransactionGrpcApi, DEFAULT_END_TIMESTAMP_TOLERANCE_SECS};

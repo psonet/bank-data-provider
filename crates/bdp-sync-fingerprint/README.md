@@ -91,12 +91,23 @@ page, with every record on it reporting `SERVICE_ERROR` as the reason it carries
 no fingerprint. Retrying only repeats it.
 
 Records that simply cannot be fingerprinted are neither: not settled — no
-settlement date, or not posted yet — outside the window, not consumption,
-cancelled, zero-amount, an unknown currency, or — under a settlement
-currency — not settleable, because the exchange-rate stage below left the
-record without an amount. Those are routine — most of a first historical
-sync is not fingerprintable at all — and the page is served with each
-record's own reason.
+settlement date, or not posted yet — settled after the request's
+`end_timestamp` (`FUTURE_DATED`, claimed by a later day's sync), not
+consumption, cancelled, zero-amount, an unknown currency, or — under a
+settlement currency — not settleable, because the exchange-rate stage below
+left the record without an amount. The service adds its own per-record
+refusal of a key epoch past its retention (RFC-0019), reported as
+`SETTLED_TOO_LONG_AGO` while the rest of the page is claimed. Those are
+routine, and the page is served with each record's own reason.
+
+A record the service refuses as in a key epoch **ahead** of its own
+(`CLAIM_REFUSAL_EPOCH_AHEAD`) is not one of them: it fails the sync with
+`UNAVAILABLE`, like a retryable failure. Nothing settled after the request's
+end is sent, that end lies at most the tolerance past the provider's clock,
+and the service is dealt the next epoch's key `rollover_lead_days` ahead, so
+the refusal means the service's applied time lags, not that the record is
+early. Served unclaimed, the record would be lost once the cursor moved past
+it; the retry claims it once the service catches up.
 
 ## What a delivered fingerprint means
 
@@ -139,7 +150,7 @@ certify each batch. `FingerprintSealer` is what answers:
 
 ```text
 enclave_sig = Ed25519( "bdp-enclave-v1" ‖ 0x17 ‖ attester(20) ‖ ctx(32) ‖ seal_id(32)
-                       ‖ u64le(count) ‖ f_fold(32) ‖ u32le(fs_epoch) )
+                       ‖ u64le(count) ‖ f_fold(32) ‖ u32le(pool_epoch) )
 ```
 
 `count` is the distinct fingerprints the batch won, `f_fold` their
@@ -152,15 +163,19 @@ active L2 `EnclaveRegistry` deployment of the declared attester, so every
 value that decides what the seal is sits inside a signature only the
 measured code can make.
 
-What comes back is the committee's certificate — the signing epoch and the
-day it established, the group key, tag and signature the handle verifies
-under, and the signing epoch's directory entry, which says that key is the
-committee's for that epoch. It covers the count and the fold as well
-(handle message v3), so it is a statement about *this* batch's contents and
-not a blanket authorization for the cursor. Nothing here checks any of it:
-`CommitteeSealSource` does, in the enclave, under exactly the key and tag
-delivered, checks the entry names that key, and the `BatchSeal` it hands
-the prover discloses the key, the tag, the entry, the count and the fold.
+What comes back is the committee's certificate — made under the attestation
+key of the pool's own epoch, `PK_att(pool_epoch)` (RFC-0019): the group key,
+tag and signature the handle verifies under, and the pool epoch's directory
+entry, which says that key is the committee's for that epoch. It covers the
+count, the fold and the pool epoch (handle message v4), so it is a statement
+about *this* batch's contents and not a blanket authorization for the
+cursor; it names no epoch and carries no day. Nothing here checks any of
+it: `CommitteeSealSource` does, in the enclave: it verifies the handle as a
+certificate for the pool it asked to seal, under exactly the key and tag
+delivered, so one made for another pool fails the pairing; it checks the
+entry names that key and tag for the pool's epoch, and the `BatchSeal` it
+hands the prover discloses the key, the tag, the entry, the count and the
+fold.
 The prover settles the sync once, over every pool's seal (RFC-0015). An empty
 signature means the attempt is recorded but not certified yet; re-sending
 the proposal runs the committee's round again.
@@ -222,7 +237,7 @@ needs no signature and streams as before. See `docs/tee-operations.md` §9.
 | Dependency | Purpose |
 |------------|---------|
 | `bdp-integration` | `TransactionSyncIntegration`, `TransactionChange`, `DomainError` |
-| `bdp-fingerprint` | The fingerprint-service client, eligibility window, dedup verdicts |
+| `bdp-fingerprint` | The fingerprint-service client, eligibility rules, dedup verdicts and refusals |
 | `bdp-sync-commitment` | `CommitmentChange`, `BatchCommitment` |
 | `bdp-sync-prover` | `ProvedChange` -- the seam that lets this stage sit under the prover; `RequestSigner`, which signs each claim page; `CommitteeSealer` and the fold, for the seal |
 | `bdp-sync-exchange-rate` | `HasRecord` and `HasSettlement` -- the seams this stage reads the record and its settlement verdict through; `Settlement`, whose amount the claim carries |

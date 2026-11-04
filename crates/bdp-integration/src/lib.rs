@@ -27,6 +27,7 @@ pub mod processing_version;
 pub mod redirect;
 pub mod transaction;
 pub mod types;
+pub mod worldwide_day;
 
 // Re-export integration traits at crate root for convenience.
 pub use integration::*;

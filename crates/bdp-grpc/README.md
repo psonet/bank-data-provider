@@ -82,5 +82,7 @@ trailer.
 | `BankIdentifierUnavailable` | `FAILED_PRECONDITION` | `BankIdentifierUnavailableError` |
 | `ConsentTokenUnavailable` | `UNAUTHENTICATED` | `ReauthorizationRequired` |
 | `InvalidCursor` / `InvalidRequest` | `INVALID_ARGUMENT` | `InvalidRequestError` |
+| `WorldwideDayNotAfterCursor` | `INVALID_ARGUMENT` | `WorldwideDayNotAfterCursorError` (RFC-0019 B3; not retryable) |
+| `DayNotEnded` | `FAILED_PRECONDITION` | `DayNotEndedError` (RFC-0019 B5; retryable once the day has ended) |
 | `CommitmentError` | `INTERNAL` | *(none)* |
 | `ProviderError` / `Internal` | `INTERNAL` | *(none)* |

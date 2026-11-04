@@ -57,13 +57,16 @@ cli account list --consent <CONSENT_ID>
 ### Transaction Operations
 
 ```bash
-# Initial load from a start date
+# Initial load: one worldwide day D (RFC-0019). --end must be (D+1) 00:00
+# in some UTC offset from -12:00 to +14:00, and --start 24 hours before it.
 cli transaction load --consent <CONSENT_ID> --account <ACCOUNT_ID> \
-    --start <START> --end <END>
+    --start 2026-09-09 --end 2026-09-10 --worldwide-day 20260909 \
+    --settlement-currency EUR
 
-# Continue from a previous cursor
+# Continue from a previous cursor, for a later day than the cursor's
 cli transaction continue --consent <CONSENT_ID> --account <ACCOUNT_ID> \
-    --end <END> --cursor <CURSOR>
+    --end 2026-09-11 --worldwide-day 20260910 --cursor <CURSOR> \
+    --settlement-currency EUR
 ```
 
 ### Date Format

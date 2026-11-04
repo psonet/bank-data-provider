@@ -32,7 +32,7 @@ use bdp_core::integration::{
     error::DomainError, transaction::After, AccountIntegration, BatchLoadingState,
     ConsentIntegration, DataBatch, LoadingOptions, TransactionIntegration,
 };
-use bdp_sync_adapter::cursor::YapilyCursor as CursorState;
+use bdp_sync_adapter::cursor::{cursor_day, CursorKeys, YapilyCursor as CursorState};
 
 // ── Yapily Provider Data ─────────────────────────────────────────────────────
 
@@ -130,13 +130,16 @@ pub struct YapilyIntegration {
     bank_identifier_scheme: BankIdentifierScheme,
     /// Repair MOD-97 check digits before derivation (sandbox-only gate).
     fix_sandbox_iban_checksums: bool,
+    /// The enclave-held key the sync cursors are tagged under (RFC-0019 B3),
+    /// installed at boot.
+    cursor_keys: CursorKeys,
 }
 
 impl YapilyIntegration {
     /// Create a new Yapily integration with the given API client, callback
     /// URL, mutability config, unsupported-account-type denylist, metrics
-    /// collector, bank identifier scheme, and the sandbox-only IBAN checksum
-    /// fixup gate.
+    /// collector, bank identifier scheme, the sandbox-only IBAN checksum
+    /// fixup gate, and the slot of the cursor MAC key the boot installs.
     pub fn new(
         client: Arc<YapilyClient>,
         callback_url: String,
@@ -145,6 +148,7 @@ impl YapilyIntegration {
         metrics: Arc<Metrics>,
         bank_identifier_scheme: BankIdentifierScheme,
         fix_sandbox_iban_checksums: bool,
+        cursor_keys: CursorKeys,
     ) -> Self {
         Self {
             client,
@@ -154,6 +158,7 @@ impl YapilyIntegration {
             metrics,
             bank_identifier_scheme,
             fix_sandbox_iban_checksums,
+            cursor_keys,
         }
     }
 }
@@ -795,18 +800,19 @@ impl TransactionIntegration for YapilyIntegration {
         let offset = batch_info.offset;
         let after = batch_info.current_cursor;
 
-        // Validate provided cursor matches consent and account
+        // Validate the provided cursor: one this enclave issued, for this
+        // consent and account, by the sync of an earlier day (RFC-0019 B3).
+        // The batch state was read from it unauthenticated; nothing is
+        // fetched before this check.
         if let After::Cursor(ref cursor) = after {
-            let cursor_state =
-                CursorState::decode(cursor).map_err(|e| DomainError::InvalidCursor {
-                    message: format!("{}", e),
-                })?;
+            let cursor_state = CursorState::decode(cursor, &self.cursor_keys)?;
 
             if !cursor_state.validate_scope(consent_id, account_id) {
                 return Err(DomainError::InvalidCursor {
                     message: "Cursor does not match provided consent_id and account_id".to_string(),
                 });
             }
+            cursor_state.ensure_before(consent_id, options.worldwide_day)?;
         }
 
         let start_date = batch_info.start_date.ok_or(DomainError::InvalidRequest {
@@ -1035,9 +1041,10 @@ impl TransactionIntegration for YapilyIntegration {
                 oldest_mutable_transaction,
                 end_timestamp,
                 batch_info.previous_sequence + 1,
+                cursor_day(options.worldwide_day)?,
             );
 
-            let cursor = cursor_state.encode();
+            let cursor = cursor_state.encode(&self.cursor_keys)?;
 
             self.metrics.provider_cursor_transitions_total.inc();
 
@@ -1470,6 +1477,7 @@ mod tests {
             metrics.clone(),
             BankIdentifierScheme::Dbc,
             false,
+            bdp_sync_adapter::cursor::CursorKeys::installed([0x5C; 32]),
         ));
         let consent_service = Arc::new(ConsentServiceOrchestrator::new(
             integration.clone(),

@@ -13,8 +13,6 @@
 //!     # optional — these have canonical values and are rarely set
 //!     timeout_secs = 10
 //!     seal_attempts = 3
-//!     max_settlement_age_days = 21
-//!     future_skew_secs = 300
 //!
 //!     # optional — only for a private CA, or a certificate that names
 //!     # something other than the endpoint's host
@@ -28,15 +26,13 @@
 use bdp_misc::endpoint::endpoint_host;
 use serde::{Deserialize, Deserializer};
 
-use crate::eligibility::{Window, DEFAULT_FUTURE_SKEW_SECS, MAX_SETTLEMENT_AGE_DAYS};
-
 /// Per-call deadline in seconds when unset.
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
 
 /// Seal proposals per claim pool and sync when unset.
 const DEFAULT_SEAL_ATTEMPTS: u32 = 3;
 
-/// Connection and eligibility settings for the fingerprint service.
+/// Connection settings for the fingerprint service.
 ///
 /// There is no on/off switch: fingerprinting is part of the sync pipeline, not an
 /// opt-in feature. An unreachable service is handled by the pipeline, not by
@@ -55,8 +51,11 @@ const DEFAULT_SEAL_ATTEMPTS: u32 = 3;
 /// coverage.
 ///
 /// The remaining fields do have defaults, because unlike an address they have
-/// canonical values — see [`MAX_SETTLEMENT_AGE_DAYS`] in particular, where the
-/// correct setting is a property of the protocol rather than of a deployment.
+/// canonical values.
+///
+/// There is no eligibility window here (RFC-0019): how old a record may be is
+/// the service's per-record rule, and nothing settled after the request's end
+/// is claimed.
 ///
 /// Construct one in tests with [`FingerprintConfig::new`].
 #[derive(Debug, Clone, Deserialize)]
@@ -150,19 +149,6 @@ pub struct FingerprintConfig {
     )]
     pub seal_attempts: u32,
 
-    /// Maximum settlement age in days.
-    ///
-    /// Defaults to [`MAX_SETTLEMENT_AGE_DAYS`] (21), the largest value the service
-    /// accepts for a record settled at any point in its epoch. Lowering it is safe;
-    /// **raising it causes whole pages to be rejected** — see the constant's
-    /// documentation. Exposed only so a deployment can tighten it.
-    #[serde(default = "default_max_settlement_age_days")]
-    pub max_settlement_age_days: i64,
-
-    /// Tolerated clock skew, in seconds, for a settlement dated ahead of local time.
-    #[serde(default = "default_future_skew_secs")]
-    pub future_skew_secs: i64,
-
     /// Extra TLS settings, for the cases the flag alone cannot express.
     ///
     /// Not what turns TLS on — [`tls_enabled`](Self::tls_enabled) does that.
@@ -252,14 +238,6 @@ fn de_seal_attempts<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D
     }
 }
 
-fn default_max_settlement_age_days() -> i64 {
-    MAX_SETTLEMENT_AGE_DAYS
-}
-
-fn default_future_skew_secs() -> i64 {
-    DEFAULT_FUTURE_SKEW_SECS
-}
-
 impl FingerprintConfig {
     /// A configuration for one `host:port` endpoint, with every optional field
     /// at its default — plaintext, and the zero attester.
@@ -285,8 +263,6 @@ impl FingerprintConfig {
             attester: [0u8; 20],
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             seal_attempts: DEFAULT_SEAL_ATTEMPTS,
-            max_settlement_age_days: MAX_SETTLEMENT_AGE_DAYS,
-            future_skew_secs: DEFAULT_FUTURE_SKEW_SECS,
             tls: None,
             retired_attester_key_file: None,
         })
@@ -320,24 +296,6 @@ impl FingerprintConfig {
                 .unwrap_or_else(|| self.host()),
         )
     }
-
-    /// The eligibility bounds these settings imply.
-    pub fn window(&self) -> Window {
-        Window {
-            max_age_days: self.max_settlement_age_days,
-            future_skew_secs: self.future_skew_secs,
-        }
-    }
-
-    /// Whether the configured age window exceeds what the service accepts under
-    /// every epoch phase.
-    ///
-    /// Callers should log a warning at startup when this is true: the setting will
-    /// not fail on its own, it will intermittently cost whole pages their
-    /// fingerprints once a record settled late in an epoch ages past 21 days.
-    pub fn exceeds_safe_age_window(&self) -> bool {
-        self.max_settlement_age_days > MAX_SETTLEMENT_AGE_DAYS
-    }
 }
 
 #[cfg(test)]
@@ -345,11 +303,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_new_config_sits_inside_the_safe_window() {
+    fn a_new_config_takes_the_canonical_values() {
         let cfg = FingerprintConfig::new("127.0.0.1:9090").expect("valid endpoint");
-        assert!(!cfg.exceeds_safe_age_window());
-        assert_eq!(cfg.window().max_age_days, MAX_SETTLEMENT_AGE_DAYS);
         assert_eq!(cfg.timeout_secs, DEFAULT_TIMEOUT_SECS);
+        assert_eq!(cfg.seal_attempts, DEFAULT_SEAL_ATTEMPTS);
     }
 
     #[test]
@@ -368,24 +325,6 @@ mod tests {
             "::1",
             "an IPv6 endpoint is dialled bracketed and verified unbracketed",
         );
-    }
-
-    #[test]
-    fn an_over_wide_age_window_is_detectable() {
-        let cfg = FingerprintConfig {
-            max_settlement_age_days: 27,
-            ..FingerprintConfig::new("h:1").expect("valid endpoint")
-        };
-        assert!(cfg.exceeds_safe_age_window());
-    }
-
-    #[test]
-    fn a_tightened_age_window_is_not_flagged() {
-        let cfg = FingerprintConfig {
-            max_settlement_age_days: 14,
-            ..FingerprintConfig::new("h:1").expect("valid endpoint")
-        };
-        assert!(!cfg.exceeds_safe_age_window());
     }
 
     /// The constructor applies the config-file rule: there is no back door
@@ -410,8 +349,6 @@ mod tests {
         assert_eq!(cfg.attester[19], 0x33);
         assert_eq!(cfg.timeout_secs, DEFAULT_TIMEOUT_SECS);
         assert_eq!(cfg.seal_attempts, DEFAULT_SEAL_ATTEMPTS);
-        assert_eq!(cfg.max_settlement_age_days, MAX_SETTLEMENT_AGE_DAYS);
-        assert_eq!(cfg.future_skew_secs, DEFAULT_FUTURE_SKEW_SECS);
     }
 
     #[test]
