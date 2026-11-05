@@ -3,9 +3,131 @@
   "format_version": 1,
   "source_repository": "psonet/bank-data-provider",
   "fragment_schema_version": 1,
-  "latest": "6.0.0",
+  "latest": "7.0.0-rc.1",
   "latest_stable": "6.0.0",
   "releases": [
+    {
+      "version": "7.0.0-rc.1",
+      "tag": "v7.0.0-rc.1",
+      "prerelease": true,
+      "published_at": "2026-11-05T00:05:43Z",
+      "fragment": "fragments/attestation-registry-7.0.0-rc.1.json",
+      "fragment_sha256": "049ed529b59cd6357950b6fff781045d740c9995b56eaa20d003c67734bd61d3",
+      "signers": [
+        "6f7e91328ae122e13e952dcb8aead1ccaa7c8d5c87357021dfa68f528aae41ad"
+      ],
+      "measurements": [
+        {
+          "measurement": "0e2c1c8f1ac8c42e0334192c5ce2c809b8a9a6f43c746e474b0da355819f05064ee89318297a837b6fbcb3f0133a207e",
+          "label": "bdp v7.0.0-rc.1 · kata-qemu-snp 3.25.0 · small · 2 vCPU · EPYC-v4 · qemu · features 0x1 · OVMF d9bbf4c9279c",
+          "platform": "snp"
+        },
+        {
+          "measurement": "20f3511f258c00c796ad3f2f855aef6ab02c8b721af86708110c698f3abb409295801e12ec9c88b4150db4e7c2f08d42",
+          "label": "bdp v7.0.0-rc.1 · small · 2 vCPU · EPYC-Milan · qemu · features 0x1 · OVMF a50b4bca32ad",
+          "platform": "snp"
+        },
+        {
+          "measurement": "29c6a5a51372f16011ebb1e0c4145f4be9db3e83a49c5ea9fc0cc426392446930755dd9707a124e269698f0a59f1169c",
+          "label": "bdp v7.0.0-rc.1 · large · 4 vCPU · EPYC-Milan · qemu · features 0x1 · OVMF a50b4bca32ad",
+          "platform": "snp"
+        },
+        {
+          "measurement": "5322ab01ab2ecf34f6b7cb269274e51e4b342ef1f2a89cf402fc10e8dfe84c7b2ab620b539f3f1a06d5ddc09c660b0a1",
+          "label": "bdp v7.0.0-rc.1 · kata-qemu-snp 3.25.0 · xxlarge · 16 vCPU · EPYC-v4 · qemu · features 0x1 · OVMF d9bbf4c9279c",
+          "platform": "snp"
+        },
+        {
+          "measurement": "62073266cee88aea6e07baba6ac58b02a360dc9dd83dcaade7f8da5048533be05abec15843ac01794f83ac992384a5d1",
+          "label": "bdp v7.0.0-rc.1 · small · 2 vCPU · EPYC-Genoa · qemu · features 0x1 · OVMF a50b4bca32ad",
+          "platform": "snp"
+        },
+        {
+          "measurement": "afb64206653be2811f00cd15500a7741abd8b5d88c3850e8c6e3275517eb4bfd1a3066f9614e0f484c56219a2a272dbf",
+          "label": "bdp v7.0.0-rc.1 · xsmall · 1 vCPU · EPYC-Genoa · qemu · features 0x1 · OVMF a50b4bca32ad",
+          "platform": "snp"
+        },
+        {
+          "measurement": "b096083044392512259362ebd8ae31996ccc55edeb50dc9a2cbc4ff4fbad0141678f07986eb3b68509d55cb55cbe5b14",
+          "label": "bdp v7.0.0-rc.1 · xxlarge · 16 vCPU · EPYC-Milan · qemu · features 0x1 · OVMF a50b4bca32ad",
+          "platform": "snp"
+        },
+        {
+          "measurement": "bce2cb2840dfa52464b74d769dc4f364aad01b7a0bf4ff0d5a980045ae9ae7140a84cd648991363c4e1cfa7056ca7f3f",
+          "label": "bdp v7.0.0-rc.1 · xlarge · 8 vCPU · EPYC-Genoa · qemu · features 0x1 · OVMF a50b4bca32ad",
+          "platform": "snp"
+        },
+        {
+          "measurement": "be99438f7d6222d3bf359fbb84e47f542c8d83a11d15126a4324a902e06fc6f47a5cd8a31ed6f3a06352b33a8b2da6db",
+          "label": "bdp v7.0.0-rc.1 · xsmall · 1 vCPU · EPYC-Milan · qemu · features 0x1 · OVMF a50b4bca32ad",
+          "platform": "snp"
+        },
+        {
+          "measurement": "bf6d4276f860bdbec33d26c8bf8858cf6ff8e90c3fcd59cc1506063e30e3fbd246567e94cb0fb0677bce3e891f652870",
+          "label": "bdp v7.0.0-rc.1 · kata-qemu-snp 3.25.0 · large · 4 vCPU · EPYC-v4 · qemu · features 0x1 · OVMF d9bbf4c9279c",
+          "platform": "snp"
+        },
+        {
+          "measurement": "cace914f93326181c3091fa9f711d02bb52c9454dece491be5fe65f7f50fd5f2a056a9a88211e1c39ff097c2f4644ed2",
+          "label": "bdp v7.0.0-rc.1 · kata-qemu-snp 3.25.0 · xsmall · 1 vCPU · EPYC-v4 · qemu · features 0x1 · OVMF d9bbf4c9279c",
+          "platform": "snp"
+        },
+        {
+          "measurement": "ddf4bd82573ca05deae9c32bc1e63099f74eba4eeba6cd6209675a960beb4b841d1945d2fce6588a3cd6089778a2bb14",
+          "label": "bdp v7.0.0-rc.1 · large · 4 vCPU · EPYC-Genoa · qemu · features 0x1 · OVMF a50b4bca32ad",
+          "platform": "snp"
+        },
+        {
+          "measurement": "e3dafe1501ce005772aff7641c6b0777af9f65b13446819f94abdb6ec94a6968ce8cf0f3aa4d4ec2879f97473747a297",
+          "label": "bdp v7.0.0-rc.1 · xxlarge · 16 vCPU · EPYC-Genoa · qemu · features 0x1 · OVMF a50b4bca32ad",
+          "platform": "snp"
+        },
+        {
+          "measurement": "e404736cc3c28b7d3feed090204e701a0c9768cbf3b7d3f09fb0df2a3d5b76d321b64cd70512192aad7ec9fcdbc9b0bf",
+          "label": "bdp v7.0.0-rc.1 · kata-qemu-snp 3.25.0 · xlarge · 8 vCPU · EPYC-v4 · qemu · features 0x1 · OVMF d9bbf4c9279c",
+          "platform": "snp"
+        },
+        {
+          "measurement": "fd75892e4ef888c713f480a9ed4bad8c53b38cd2d4383dbae7ea1b013348107c7ff00219d4aa4b8bc11e064486203c97",
+          "label": "bdp v7.0.0-rc.1 · xlarge · 8 vCPU · EPYC-Milan · qemu · features 0x1 · OVMF a50b4bca32ad",
+          "platform": "snp"
+        }
+      ],
+      "binaries": [
+        {
+          "name": "dev/plaid-server",
+          "sha256": "4e3143ba0781e98ea56cc805e7b62326f7acac2647987190ffe05caf168a6d53"
+        },
+        {
+          "name": "dev/teller-server",
+          "sha256": "7b100cfdfde33bb64fcc2da082095b1731e637885f8c5c08add858a37705b826"
+        },
+        {
+          "name": "dev/yapily-server",
+          "sha256": "5310db31b83edbc4b7206fb2ee6cf297a00f85f0ccb522a8a9020c08822b6702"
+        },
+        {
+          "name": "nondev/cli",
+          "sha256": "a857bd4c2704e97fadc98fcc700489246b8ed473dc4b6bf6754feb3cf87f43bc"
+        },
+        {
+          "name": "nondev/mock-server",
+          "sha256": "f84c37b678b1ba2983d51f65a4f2d4814fc0048834f44eac62553e06011a493a"
+        },
+        {
+          "name": "nondev/plaid-server",
+          "sha256": "8c6ddd184b53fb8b7dfab21f1e4994a06cf98a8623913716da4ec81a0333654f"
+        },
+        {
+          "name": "nondev/teller-server",
+          "sha256": "68a995b25e1a53741fbf994b016cf3c4e3a2a66d0caf1836732b4abbc764cfc7"
+        },
+        {
+          "name": "nondev/yapily-server",
+          "sha256": "e670f3a8c74d836416c69c884f83912f44938ccfa45c07ca72aa8499c936cedc"
+        }
+      ]
+    },
     {
       "version": "6.0.0",
       "tag": "v6.0.0",
@@ -3426,7 +3548,8 @@
         "5.2.1",
         "5.3.0-rc.1",
         "6.0.0-rc.1",
-        "6.0.0"
+        "6.0.0",
+        "7.0.0-rc.1"
       ]
     },
     "5322ab01ab2ecf34f6b7cb269274e51e4b342ef1f2a89cf402fc10e8dfe84c7b2ab620b539f3f1a06d5ddc09c660b0a1": {
@@ -3451,7 +3574,8 @@
         "5.2.1",
         "5.3.0-rc.1",
         "6.0.0-rc.1",
-        "6.0.0"
+        "6.0.0",
+        "7.0.0-rc.1"
       ]
     },
     "bf6d4276f860bdbec33d26c8bf8858cf6ff8e90c3fcd59cc1506063e30e3fbd246567e94cb0fb0677bce3e891f652870": {
@@ -3476,7 +3600,8 @@
         "5.2.1",
         "5.3.0-rc.1",
         "6.0.0-rc.1",
-        "6.0.0"
+        "6.0.0",
+        "7.0.0-rc.1"
       ]
     },
     "cace914f93326181c3091fa9f711d02bb52c9454dece491be5fe65f7f50fd5f2a056a9a88211e1c39ff097c2f4644ed2": {
@@ -3501,7 +3626,8 @@
         "5.2.1",
         "5.3.0-rc.1",
         "6.0.0-rc.1",
-        "6.0.0"
+        "6.0.0",
+        "7.0.0-rc.1"
       ]
     },
     "e404736cc3c28b7d3feed090204e701a0c9768cbf3b7d3f09fb0df2a3d5b76d321b64cd70512192aad7ec9fcdbc9b0bf": {
@@ -3526,7 +3652,8 @@
         "5.2.1",
         "5.3.0-rc.1",
         "6.0.0-rc.1",
-        "6.0.0"
+        "6.0.0",
+        "7.0.0-rc.1"
       ]
     },
     "20f3511f258c00c796ad3f2f855aef6ab02c8b721af86708110c698f3abb409295801e12ec9c88b4150db4e7c2f08d42": {
@@ -3538,7 +3665,8 @@
         "5.2.1",
         "5.3.0-rc.1",
         "6.0.0-rc.1",
-        "6.0.0"
+        "6.0.0",
+        "7.0.0-rc.1"
       ]
     },
     "29c6a5a51372f16011ebb1e0c4145f4be9db3e83a49c5ea9fc0cc426392446930755dd9707a124e269698f0a59f1169c": {
@@ -3550,7 +3678,8 @@
         "5.2.1",
         "5.3.0-rc.1",
         "6.0.0-rc.1",
-        "6.0.0"
+        "6.0.0",
+        "7.0.0-rc.1"
       ]
     },
     "62073266cee88aea6e07baba6ac58b02a360dc9dd83dcaade7f8da5048533be05abec15843ac01794f83ac992384a5d1": {
@@ -3562,7 +3691,8 @@
         "5.2.1",
         "5.3.0-rc.1",
         "6.0.0-rc.1",
-        "6.0.0"
+        "6.0.0",
+        "7.0.0-rc.1"
       ]
     },
     "afb64206653be2811f00cd15500a7741abd8b5d88c3850e8c6e3275517eb4bfd1a3066f9614e0f484c56219a2a272dbf": {
@@ -3574,7 +3704,8 @@
         "5.2.1",
         "5.3.0-rc.1",
         "6.0.0-rc.1",
-        "6.0.0"
+        "6.0.0",
+        "7.0.0-rc.1"
       ]
     },
     "b096083044392512259362ebd8ae31996ccc55edeb50dc9a2cbc4ff4fbad0141678f07986eb3b68509d55cb55cbe5b14": {
@@ -3586,7 +3717,8 @@
         "5.2.1",
         "5.3.0-rc.1",
         "6.0.0-rc.1",
-        "6.0.0"
+        "6.0.0",
+        "7.0.0-rc.1"
       ]
     },
     "bce2cb2840dfa52464b74d769dc4f364aad01b7a0bf4ff0d5a980045ae9ae7140a84cd648991363c4e1cfa7056ca7f3f": {
@@ -3598,7 +3730,8 @@
         "5.2.1",
         "5.3.0-rc.1",
         "6.0.0-rc.1",
-        "6.0.0"
+        "6.0.0",
+        "7.0.0-rc.1"
       ]
     },
     "be99438f7d6222d3bf359fbb84e47f542c8d83a11d15126a4324a902e06fc6f47a5cd8a31ed6f3a06352b33a8b2da6db": {
@@ -3610,7 +3743,8 @@
         "5.2.1",
         "5.3.0-rc.1",
         "6.0.0-rc.1",
-        "6.0.0"
+        "6.0.0",
+        "7.0.0-rc.1"
       ]
     },
     "ddf4bd82573ca05deae9c32bc1e63099f74eba4eeba6cd6209675a960beb4b841d1945d2fce6588a3cd6089778a2bb14": {
@@ -3622,7 +3756,8 @@
         "5.2.1",
         "5.3.0-rc.1",
         "6.0.0-rc.1",
-        "6.0.0"
+        "6.0.0",
+        "7.0.0-rc.1"
       ]
     },
     "e3dafe1501ce005772aff7641c6b0777af9f65b13446819f94abdb6ec94a6968ce8cf0f3aa4d4ec2879f97473747a297": {
@@ -3634,7 +3769,8 @@
         "5.2.1",
         "5.3.0-rc.1",
         "6.0.0-rc.1",
-        "6.0.0"
+        "6.0.0",
+        "7.0.0-rc.1"
       ]
     },
     "fd75892e4ef888c713f480a9ed4bad8c53b38cd2d4383dbae7ea1b013348107c7ff00219d4aa4b8bc11e064486203c97": {
@@ -3646,7 +3782,8 @@
         "5.2.1",
         "5.3.0-rc.1",
         "6.0.0-rc.1",
-        "6.0.0"
+        "6.0.0",
+        "7.0.0-rc.1"
       ]
     }
   },
