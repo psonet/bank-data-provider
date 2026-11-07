@@ -29,6 +29,7 @@ use bdp_plaid::{
 };
 use bdp_reference_rate::{reference_certs_router, ChainStore, KvChainStore};
 use bdp_store::{open_stores_and_run, RunWithStores, SealedStores};
+use bdp_sync_adapter::cursor::CursorKeys;
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use bdp_tee_boot::{boot_prover, upstream_pins, ProviderManifest, SettlementInputs};
@@ -92,6 +93,7 @@ async fn run_server<S>(
     metrics: Arc<Metrics>,
     upstream_ca_pem: Option<Vec<u8>>,
     quarantine: Quarantine,
+    cursor_keys: CursorKeys,
 ) where
     S: KvStore + Clone + 'static,
 {
@@ -144,7 +146,10 @@ async fn run_server<S>(
     // Path B pipeline: PlaidDateRangeFilter → commitment → prover → orchestrator
     // PlaidDateRangeFilter wraps PlaidIntegration with date-range enforcement
     // and re-call cursor positioning. No TransactionSyncAdapter, no SnapshotStore.
-    let date_filter = Arc::new(PlaidDateRangeFilter::new(Arc::clone(&client)));
+    let date_filter = Arc::new(PlaidDateRangeFilter::new(
+        Arc::clone(&client),
+        cursor_keys.clone(),
+    ));
     let commitment = Arc::new(
         TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
             date_filter,
@@ -182,6 +187,7 @@ async fn run_server<S>(
         },
         &config.commitment.srs,
         &stores.envelope,
+        &cursor_keys,
         commitment,
         Arc::clone(&metrics),
     )
@@ -198,8 +204,9 @@ async fn run_server<S>(
     ));
 
     // gRPC API
-    let transaction_grpc =
-        TransactionGrpcApi::new(orchestrator).with_quarantine(quarantine.clone());
+    let transaction_grpc = TransactionGrpcApi::new(orchestrator)
+        .with_quarantine(quarantine.clone())
+        .with_end_timestamp_tolerance_secs(config.tee.sync_day.end_timestamp_tolerance_secs);
     let account_grpc = AccountServiceGrpcApi::new(account_service);
     let consent_grpc = ConsentServiceGrpcApi::new(consent_service);
 
@@ -288,6 +295,7 @@ struct RunPlaid {
     metrics: Arc<Metrics>,
     upstream_ca_pem: Option<Vec<u8>>,
     quarantine: Quarantine,
+    cursor_keys: CursorKeys,
 }
 
 impl RunWithStores for RunPlaid {
@@ -302,6 +310,7 @@ impl RunWithStores for RunPlaid {
             self.metrics,
             self.upstream_ca_pem,
             self.quarantine,
+            self.cursor_keys,
         )
         .await;
     }
@@ -353,12 +362,15 @@ async fn main() {
 
     let metrics = Arc::new(Metrics::new());
 
+    // RFC-0019: the sync cursors' MAC key, installed by the boot once the
+    // enclave exists.
+    let cursor_keys = CursorKeys::empty();
+
     // Provider (pure API client — no storage access)
-    let integration = Arc::new(PlaidIntegration::new(
-        Arc::clone(&client),
-        config.clone(),
-        Arc::clone(&metrics),
-    ));
+    let integration = Arc::new(
+        PlaidIntegration::new(Arc::clone(&client), config.clone(), Arc::clone(&metrics))
+            .with_cursor_keys(cursor_keys.clone()),
+    );
 
     info!(
         commitment_retention_days = config.commitment.retention_days,
@@ -385,6 +397,7 @@ async fn main() {
             client,
             metrics,
             upstream_ca_pem,
+            cursor_keys,
         },
     )
     .await;

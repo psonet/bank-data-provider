@@ -265,7 +265,8 @@ There is no way to open an old cache with this build; `seal_with_measurement
 ### 1.4 First check with the CLI
 
 ```sh
-cli --addr host:8080 transaction load --consent C --account A --start -7d --end now
+cli --addr host:8080 transaction load --consent C --account A \
+  --start 2026-09-09 --end 2026-09-10 --worldwide-day 20260909 --settlement-currency EUR
 ```
 
 The `--- Verification ---` block prints one line per check: per-change
@@ -1828,10 +1829,11 @@ settle_sig    = Ed25519( DST ‖ 0x12 ‖ ctx ‖ rm_digest ‖ commitment_root 
                          ‖ currency ‖ units ‖ atto ‖ worldwide_day ‖ count ‖ f_fold )
 ```
 
-The settlement's `count` is the sum of the seals' counts, `f_fold` the sum
-of their folds (in the BN254 field), and `worldwide_day` the latest of
-their days; L2 checks the seals add up to them and settles the context
-once, by `settlement_id`. The enclave signs only when no pool is missing
+The settlement's `count` is the sum of the seals' counts and `f_fold` the
+sum of their folds (in the BN254 field); `worldwide_day` is the day the
+request named (`ListTransactionsRequest.worldwide_day`, RFC-0019, §9.7) —
+no seal carries a day. L2 checks the seals add up to the totals and
+settles the context once, by `settlement_id`. The enclave signs only when no pool is missing
 for a reason a retry could fix (§9.2). `rm_digest` (the manifest the
 enclave booted with) is not on the wire: every verifier supplies its own,
 so a settlement by the same enclave key booted under another manifest
@@ -1844,18 +1846,20 @@ committee's handle under, as the fingerprint service delivered it
 `settle_sig`: L2 verifies every handle itself, under the key its epoch
 directory holds.
 
-`fs_epoch` is the committee's **signing epoch at certification time** — it
-selects the key the certificate is verified under. It is not the epoch of
-the claim pool the batch accumulated in, and nothing you operate reads it
-as one.
+Each pool is certified under the attestation key of **its own epoch**,
+`PK_att(pool_epoch)` (RFC-0019), not the epoch live when it was sealed, so
+`pool_epoch` names both the pool and the key the certificate verifies
+under. A certificate the service answers for any other epoch is refused
+(`handle_invalid`). A pool past the service's retention has no key and
+cannot be sealed.
 
-Beside the key, every seal carries the signing epoch's **directory entry**
+Beside the key, every seal carries the pool epoch's **directory entry**
 (`epoch_entry_canonical`, `epoch_entry_sig_prev`): the fingerprint
 service's canonical statement that `fs_group_key` is the committee's
-attestation key for `fs_epoch`, signed by the epoch before it. The enclave
-checks the entry is consistent and names exactly the key *and* the tag it
-verified the handle under, and refuses the seal otherwise
-(`epoch_entry_invalid` on `prover_seals`). The tag is half that statement:
+attestation key for `pool_epoch`, signed by the epoch before it. The
+enclave checks the entry is consistent, is for `pool_epoch`, and names
+exactly the key *and* the tag it verified the handle under, and refuses the
+seal otherwise (`epoch_entry_invalid` on `prover_seals`). The tag is half that statement:
 the registry verifies the next epoch's signature under the tag the entry
 stores, so an entry naming another one describes a key nobody can re-check
 this seal under. The previous committee's signature is L2's to verify,
@@ -1872,8 +1876,8 @@ Every seal states two things about the batch's contents, beside the money:
 | `f_fold` | the 32-byte fold of exactly those fingerprints under the same context — the one aggregate anyone can recompute from the records and compare |
 
 They are the two aggregates the fingerprint service checked against the
-claims it finalized for the cursor, and since the v3 handle
-(`"bdp-fs-handle-v3"`) the committee **signs them**. So a certificate is a
+claims it finalized for the cursor, and the committee **signs them** in the
+handle (`"bdp-fs-handle-v4"`, beside the pool epoch). So a certificate is a
 statement about *this* batch and cannot be re-used over a batch of another
 size or another set of fingerprints; a certificate that arrives naming
 different ones is refused as `handle_invalid` and nothing is sealed. They
@@ -1964,8 +1968,8 @@ Every claimed batch of every sync ends in exactly one
 | `unavailable` | no certificate within `fingerprint.seal_attempts` proposals, for reasons a later sync can fix: the service timed out, was unreachable or answered with a transient status, or recorded the attempt without certifying it. **The enclave signs no settlement and the sync fails with `UNAVAILABLE`**, and the consumer's retry of the same cursor proposes again |
 | `committee_error` | the service refused the proposal; no retry changes that, so the sync completes and this pool carries no seal. The log carries its reason |
 | `invalid_amount` | a record's `atto` is not below 10^18, or the total does not fit a `u64`; the enclave certifies no total it did not compute exactly |
-| `handle_invalid` | a certificate arrived that does not verify under the key and tag it came with — a broken or dishonest service |
-| `epoch_entry_invalid` | the directory entry delivered with the certificate is not a consistent entry for the epoch and key the handle verified under — a broken or dishonest service |
+| `handle_invalid` | a certificate arrived that does not verify under the key and tag it came with, or that is for another epoch than the pool — a broken or dishonest service, or one still signing the v3 handle |
+| `epoch_entry_invalid` | the directory entry delivered with the certificate is not a consistent entry for the pool's epoch and the key and tag the handle verified under — a broken or dishonest service |
 
 Two `committee_error` reasons are worth telling apart in the log, because
 the fixes are different:
@@ -1987,22 +1991,12 @@ the fixes are different:
   context. The records themselves are unaffected: they were claimed
   before the seal was proposed and stay claimed.
 
-The day a certificate carries (`worldwide_day`) is checked too, softly.
-It is a `YYYYMMDD` calendar date, and day `D` is the ~50 hours during
-which that date exists somewhere on Earth, `[(D−1) 10:00Z, (D+1) 12:00Z)`
-— from UTC+14 to UTC−12. A day that is not a date, or whose span does not
-meet `[the earliest settlement in the batch, now + future_skew_secs]`,
-**is still signed into the seal as the committee stated it**; the log
-reads `batch sealed under a day that cannot date it: worldwide day … is
-not a YYYYMMDD date` or `… cannot date this batch: span [a, b) does not
-meet […]`, and `prover_seal_day_mismatches_total{reason}` counts it
-(`not_a_date`, `out_of_span`). Alert on that counter: a steady rate is a
-service or clock fault (check the committee's day and this host's clock),
-not something the enclave decides for you — which day a batch is offered
-under is the committee's and L2's, and a provider that delivers records
-days late does not trip it (its settlement opens the window). Until the
-fingerprint service exports `YYYYMMDD` days (PL-406), the genesis-relative
-index it sends counts as `not_a_date` on every seal.
+A certificate carries **no day** (RFC-0019): the committee states only
+facts about the batch. The day the settlement is offered under is the one
+the request named, checked by the enclave (§9.7). A fingerprint service
+that still signs the v3 handle (which carried a day) produces certificates
+the enclave refuses as `handle_invalid`: the service, L2 and the provider
+change over together.
 
 **A seal is retried inside the sync.** Each pool gets up to
 `fingerprint.seal_attempts` proposals (default 3, at least 1), with pauses
@@ -2018,10 +2012,12 @@ pauses, pools one after another — so the consumer's deadline for a sync has
 to allow for that.
 
 **More than five pools fail the sync.** One settlement carries at most
-five seals. The eligibility window (records settled under 22 days ago)
-keeps a sync to five weekly pools, so a sync that needs more is a fault —
-a changed window or calendar — and fails with an internal error rather
-than settle without some of its pools.
+five seals. The service claims into a pool only while its epoch is within
+retention (the epoch and the three after it), and nothing settled after the
+request's end is claimed, so a sync claims into at most the current weekly
+pool, the three before it and, at an epoch boundary, the next. A sync that
+needs more is a fault — a changed calendar — and fails with an internal
+error rather than settle without some of its pools.
 
 **A re-run of a failed sync is a new attempt.** The seal id derives from
 the context, the account's commitment sequence, the pool and the pool's
@@ -2048,12 +2044,15 @@ Nothing to configure either. The settlement is verified under the
 stream's enclave key with the manifest digest the verifier recomputes and
 the commitment's root and sequence, after checking what L2 checks of the
 seals: each `seal_id` rederives from the seal's own contents, the pools
-ascend, and the counts, folds and days add up to the settlement's totals.
-Each seal prints its pool, the key it names and the tag it was used with:
+ascend, and the counts and folds add up to the settlement's totals. The
+settlement's day must be the day the command requested (`--worldwide-day`):
+any other is a provider defect, reported as `the settlement is for day …,
+the request named …`. Each seal prints its pool, the key it names and the
+tag it was used with:
 
 ```text
-  Seal #1:        pool 5, committee key 8f2c1a04… dst BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_ (epoch 7)
-  Seal #2:        pool 6, committee key 8f2c1a04… dst BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_ (epoch 7)
+  Seal #1:        pool 5, committee key 8f2c1a04… dst BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_
+  Seal #2:        pool 6, committee key 3b9d07e2… dst BDP-FS-HANDLE-V1-BLS12381G1_XMD:SHA-256_SSWU_RO_
   Settlement:     3 claimed record(s) in 2 pool(s), 1234 units of 978 on day 20260924, ctx c7c7… ✓
   Seals:          2/2 settled under the enclave key ✓
 ```
@@ -2073,17 +2072,11 @@ tick is only for a stream whose every seal is settled by a settlement that
 verified, `✗` means one failed, and with `--require-production` anything
 but the tick is a rejection.
 
-A seal's `worldwide_day` is the committee's statement, carried through by
-the enclave as received (§9.2): the enclave checks it against the batch's
-settlement window and reports a mismatch on its own metrics, but does not
-edit or refuse it, so a verifier reads the day as the committee's dating
-of the batch, not the enclave's.
-
 What this establishes is exactly: *this measured enclave certified this
 total, over this many distinct fingerprints with this fold, for this
-context, sealed in these pools against these committee keys*. Whether that key is
-the deduplication committee's key for the seal's `fs_epoch` is not a
-question the stream answers, and not one a registry file at each consumer
+context and the day the request named, sealed in these pools against these
+committee keys*. Whether that key is the deduplication committee's key for
+the seal's `pool_epoch` is not a question the stream answers, and not one a registry file at each consumer
 could keep current. L2 answers it, against the committee's on-chain epoch
 directory, and additionally settles each context once and
 checks the posting window; the transaction itself is signed with the attester
@@ -2092,15 +2085,17 @@ key.
 ### 9.4 Rotating or retiring a committee key
 
 A rotation is the committee's business and reaches the BDP only through
-the seals it signs: the next handle simply comes back under the new key
-and epoch, the enclave verifies it under what it was handed, and the seal
-discloses that key. No configuration changes, no manifest digest moves, no
+the seals it signs: a pool of the new epoch is certified under the new
+key, a pool of an earlier epoch still under its own epoch's key, the
+enclave verifies each under what it was handed, and the seal discloses
+that key. No configuration changes, no manifest digest moves, no
 registration is re-signed, and verifiers have nothing to update.
 
 Settlements already made over seals under a retired key keep verifying:
 each seal names the key it was made under, and there is no way to
 invalidate a signature the enclave already made. Whether a settlement against a retired key is
-still *accepted* is L2's decision, taken against the epoch directory.
+still *accepted* is L2's decision: it refuses a unit whose pool epoch is
+past retention by its own clock (`PoolEpochRetired`, RFC-0019).
 
 ### 9.5 Before the deployment is registered
 
@@ -2147,13 +2142,14 @@ authenticate.
 
 ### 9.6 Advancing the committee's epoch chain on L2
 
-L2 verifies a seal's committee key against the `FsEpochRegistry`: the
+L2 verifies a seal's committee key against the `FsEpochRegistry` entry of
+the seal's `pool_epoch`: the
 fingerprint service's per-epoch attestation keys, each epoch signed by the
 key of the epoch before it, appended in order by `advance(SignedEpoch[])`
 from the registry's head. Epoch 0 is the admin's to install (`anchor`);
 every epoch after it can be appended by anyone who holds the chain — bar
 the first append after an admin `truncate`, which the contract reserves for
-its admin — and a seal certified under an epoch above the registry's head
+its admin — and a seal whose pool epoch is above the registry's head
 cannot settle until someone does. The CLI assembles the chain from the two
 places it lives — the head from the node (`fsEpoch_head`), the entries from
 the fingerprint service (`GetEpoch`) — and sends it:
@@ -2231,6 +2227,58 @@ admin `truncate`, which it reserves for its admin and refuses with
 admits — `advance` rides the same `SubmitSpendingUnit` bit as the
 enclave-registry verbs (§4.3). A revert is decoded to its
 `IFsEpochRegistry` error name.
+
+### 9.7 The settlement day (RFC-0019)
+
+Every `ListTransactions` names the worldwide day it settles under
+(`worldwide_day`, `YYYYMMDD`), and the settlement signs exactly that day.
+The provider checks the request against it before anything is fetched:
+
+| Check | Refused as |
+|---|---|
+| `worldwide_day` is a calendar date | `INVALID_ARGUMENT` (`InvalidRequestError`) |
+| `end_timestamp` is `(D+1) 00:00` in some UTC offset from −12:00 to +14:00, so in `[D 10:00Z, (D+1) 12:00Z]` | `INVALID_ARGUMENT` (`InvalidRequestError`) |
+| a first sync's `start_timestamp` is `end_timestamp − 24h` | `INVALID_ARGUMENT` (`InvalidRequestError`) |
+| the cursor carries an earlier day than `worldwide_day` | `INVALID_ARGUMENT` (`WorldwideDayNotAfterCursorError`: `consent_id`, `cursor_day`, `requested_day`), not retryable |
+| `end_timestamp` is at most `tee.sync_day.end_timestamp_tolerance_secs` (default 3600) after the enclave's clock | `FAILED_PRECONDITION` (`DayNotEndedError`: `worldwide_day`, `end_timestamp`, `provider_time`), retryable once the day has ended |
+
+The tolerance reads the host's clock and is a sanity check: a host that
+sets the clock ahead lets a day through before it ends, and records settled
+later that day then move to the next day's unit.
+
+**Every cursor carries the day of the sync that issued it**, under a MAC
+key the enclave derives (`derive_key("bdp-cursor-mac-v1")`, installed at
+boot beside the store envelope keys; the boot logs `Sync cursor key
+installed (RFC-0019)`). A day retried from the same cursor passes as often
+as needed; a cursor saved after day D's sync refuses D, so a cursor chain
+settles at most one sync per day. The key survives a restart exactly as the
+enclave key does (§9.5): a new enclave key means new cursor keys, and every
+cursor issued before it is refused (`cursor integrity check failed`), so
+submitters start their chains again with a first sync. A cursor that does
+not decode or verify under the enclave's key is `INVALID_ARGUMENT`
+(`InvalidRequestError`; the provider logs `Invalid cursor: …`); there is no
+other cursor format.
+
+```hocon
+tee {
+  sync_day {
+    end_timestamp_tolerance_secs = 3600   # default
+  }
+}
+```
+
+**Nothing settled after `end_timestamp` is claimed.** Such a record is
+delivered with `FINGERPRINT_SKIP_REASON_FUTURE_DATED` where it is delivered
+at all, and the adapter keeps it for the next day's sync. How old a record
+may be is the fingerprint service's rule, applied per record by its
+consensus clock: a record whose key epoch is past the service's retention
+comes back `FINGERPRINT_SKIP_REASON_SETTLED_TOO_LONG_AGO` and the rest of
+its page is claimed. The provider does not filter by age itself. A record
+the service refuses as in a key epoch ahead of its own fails the sync with
+`UNAVAILABLE` (logged `the fingerprint service refused records as in a key
+epoch ahead of its own`, counted as
+`fingerprint_pages_total{outcome="refused_epoch_ahead"}`): the service's
+applied time lags, and the retry claims the record once it catches up.
 
 ## 10. What a verifier trusts (RFC-0016)
 
@@ -2625,10 +2673,11 @@ commitment {
 | Retention policy refused (startup failure) | `Invalid \`consent.retention\` config (RFC-0014): consent.retention.terminal_days must be at least 1`; the janitor's own backstop is `consent retention janitor not started: invalid policy` |
 | Batch sealing | `batch sealing: seal proposals are signed by the enclave and sent once the deployment is registered (RFC-0015) attester=… seal_attempts=…` |
 | Upstream pinned | `Upstream CA pinned (RFC-0016) pins=… jurisdiction=…`, or `no <provider>.upstream_ca_file configured: …` |
-| Seal | `Batch seal signed … fs_epoch=… worldwide_day=…`; refused: `batch not sealed … error=committee: …` (an enclave the service does not hold: `enclave rejected: …`); unregistered: `batch not sealed … error=… the deployment is not registered …` |
+| Seal | `Batch settlement signed … pools=… worldwide_day=…`; refused: `batch not sealed … error=committee: …` (an enclave the service does not hold: `enclave rejected: …`); unregistered: `batch not sealed … error=… the deployment is not registered …` |
 | Page not sent | `page not sent: the enclave does not sign it; failing the request so it can be retried` (unregistered, or registered under another attester; section 9.5) |
 | Seal outcomes (metric) | `prover_seals_total{outcome}` — one per claimed batch: `sealed`, `unavailable` (the sync failed for a retry), `invalid_amount`, `handle_invalid`, `epoch_entry_invalid`, `committee_error` (RFC-0015) |
-| Seal day mismatch (metric, alert on it) | `prover_seal_day_mismatches_total{reason}` — `not_a_date`, `out_of_span`: the committee's `worldwide_day` cannot date the batch; the seal is still made (section 9.2). Log: `batch sealed under a day that cannot date it: …` |
+| Fingerprint service behind (RFC-0019, §9.7) | `the fingerprint service refused records as in a key epoch ahead of its own; failing the request so it can be retried` (the sync fails with `UNAVAILABLE`; `fingerprint_pages_total{outcome="refused_epoch_ahead"}`) |
+| Settlement day refused (RFC-0019, §9.7) | gRPC `INVALID_ARGUMENT`: `worldwide_day … is not a YYYYMMDD calendar date`, `end_timestamp … does not end local day …`, `a first sync reads one day: …` (`InvalidRequestError`), `the cursor of consent … was issued by the sync of worldwide day …` (`WorldwideDayNotAfterCursorError`); gRPC `FAILED_PRECONDITION`: `worldwide_day … has not ended: …` (`DayNotEndedError`) |
 | Host-provisioned chain refused (startup failure) | `the host-provisioned chain does not verify for this report` (`UnverifiedChain`; the fetched chain fails the same way with `the fetched chain …`) |
 | Heartbeat started | `instance heartbeat started (RFC-0012)` with the instance id |
 | Quarantined (clone) | `instance record written by another holder of this instance id: a clone or a restored snapshot is running; QUARANTINED (restart one of the two)` |

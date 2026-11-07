@@ -146,12 +146,20 @@ transactions_refresh`; pass `--product ""` to disable product filtering),
 Compact binary format mirroring the Yapily cursor:
 
 ```text
-base58( scope_hash_8bytes || plaid_cursor_utf8 || hmac_tag_16bytes )
+base58( scope_hash_8bytes || worldwide_day_4bytes || plaid_cursor_utf8 || hmac_tag_16bytes )
 ```
 
-- **scope_hash** (u64 LE): `DefaultHasher(consent_id || "|" || account_id)`
-- **plaid_cursor**: raw Plaid `/transactions/sync` cursor as UTF-8
-- **hmac_tag**: truncated HMAC-SHA256 (16 bytes) for tamper detection
+- **scope_hash** (u64 LE): HMAC-SHA256 of `consent_id || "|" || account_id`,
+  truncated to 8 bytes
+- **worldwide_day** (u32 LE): the `YYYYMMDD` day of the sync that issued the
+  cursor; a request must name a later one (RFC-0019 B3)
+- **plaid_cursor**: raw Plaid `/transactions/sync` cursor as UTF-8; empty
+  for the beginning of the changelog. A first sync that held back everything
+  it read before Plaid gave it a cursor writes its start bound here instead
+  (`0x00 || start_secs (i64 LE) || start_nanos (u32 LE)`), and the next sync
+  filters by it
+- **hmac_tag**: truncated HMAC-SHA256 (16 bytes) under the cursor key the
+  enclave derives at boot
 
 Full consent_id/account_id strings are NOT stored in the cursor — only
 their hash. Scope validation recomputes the hash at the call site.

@@ -38,10 +38,12 @@ impl BatchInfo for YapilyBatchInfo {
     fn try_from_after(after: After) -> Result<Self, DomainError> {
         let (oldest_mutable_transaction, previous_sequence) = match after {
             After::Cursor(ref cursor) => {
-                let cursor =
-                    CursorState::decode(cursor).map_err(|e| DomainError::InvalidCursor {
-                        message: format!("{}", e),
-                    })?;
+                // Read, not yet authenticated: the integration decodes the
+                // same cursor under the enclave-held key, and checks its day,
+                // before anything is fetched.
+                let cursor = CursorState::peek(cursor).map_err(|e| DomainError::InvalidCursor {
+                    message: format!("{}", e),
+                })?;
 
                 let start = match cursor.oldest_mutable_tx {
                     None => cursor.end_timestamp,
@@ -106,11 +108,23 @@ mod tests {
         TransactionIntegration,
     };
     use bdp_metrics::Metrics;
-    use bdp_sync_adapter::cursor::YapilyCursor as CursorState;
-    use chrono::{TimeZone, Utc};
+    use bdp_sync_adapter::cursor::{CursorKeys, YapilyCursor as CursorState};
+    use chrono::{DateTime, TimeZone, Utc};
     use serde_json::json;
     use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// The cursor key every test integration issues and reads cursors under.
+    fn test_keys() -> CursorKeys {
+        CursorKeys::installed([0x5C; 32])
+    }
+
+    /// The day a cursor of a sync ending at `end` carries: the UTC day that
+    /// ends there.
+    fn day_ending(end: DateTime<Utc>) -> u32 {
+        u32::try_from(bdp_core::integration::worldwide_day::utc_day_ending_at(end))
+            .expect("a YYYYMMDD day")
+    }
 
     /// Helper to build a YapilyIntegration pointed at the mock server.
     ///
@@ -129,6 +143,7 @@ mod tests {
             metrics,
             BankIdentifierScheme::Dbc,
             false,
+            test_keys(),
         )
     }
 
@@ -280,8 +295,9 @@ mod tests {
             Some(pending_tx_date),
             end_timestamp,
             1,
+            day_ending(end_timestamp),
         );
-        let cursor = cursor_state.encode();
+        let cursor = cursor_state.encode(&test_keys()).unwrap();
 
         let after = After::Cursor(cursor);
         let batch_info = YapilyBatchInfo::try_from_after(after).unwrap();
@@ -298,9 +314,15 @@ mod tests {
             .single()
             .unwrap();
 
-        let cursor_state =
-            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp, 1);
-        let cursor = cursor_state.encode();
+        let cursor_state = CursorState::new_from_consent(
+            consent_id,
+            account_id,
+            None,
+            end_timestamp,
+            1,
+            day_ending(end_timestamp),
+        );
+        let cursor = cursor_state.encode(&test_keys()).unwrap();
 
         let after = After::Cursor(cursor);
         let batch_info = YapilyBatchInfo::try_from_after(after).unwrap();
@@ -327,8 +349,14 @@ mod tests {
             .single()
             .unwrap();
 
-        let cursor_state =
-            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp, 1);
+        let cursor_state = CursorState::new_from_consent(
+            consent_id,
+            account_id,
+            None,
+            end_timestamp,
+            1,
+            day_ending(end_timestamp),
+        );
 
         assert!(cursor_state.validate_scope(consent_id, account_id));
         assert!(!cursor_state.validate_scope(consent_id, wrong_account_id));
@@ -386,6 +414,9 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(
+                        end_timestamp,
+                    ),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -416,7 +447,7 @@ mod tests {
 
         match batch.state {
             BatchLoadingState::Finished(cursor) => {
-                let decoded = CursorState::decode(&cursor).unwrap();
+                let decoded = CursorState::decode(&cursor, &test_keys()).unwrap();
                 assert!(decoded.validate_scope(consent_id, account_id));
             }
             BatchLoadingState::HasMore(_) => panic!("Expected Finished, got HasMore"),
@@ -487,6 +518,9 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(
+                        end_timestamp,
+                    ),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -513,6 +547,9 @@ mod tests {
                 LoadingOptions {
                     batch_info: next_batch_info,
                     end_timestamp,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(
+                        end_timestamp,
+                    ),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -525,7 +562,7 @@ mod tests {
         assert_eq!(batch.transactions[0].id, "tx-3");
         match batch.state {
             BatchLoadingState::Finished(cursor) => {
-                let decoded = CursorState::decode(&cursor).unwrap();
+                let decoded = CursorState::decode(&cursor, &test_keys()).unwrap();
                 assert!(decoded.validate_scope(consent_id, account_id));
             }
             BatchLoadingState::HasMore(_) => panic!("Expected Finished, got HasMore"),
@@ -589,6 +626,9 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(
+                        end_timestamp,
+                    ),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -615,6 +655,9 @@ mod tests {
                 LoadingOptions {
                     batch_info: next_batch_info,
                     end_timestamp,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(
+                        end_timestamp,
+                    ),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -653,6 +696,9 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(
+                        end_timestamp,
+                    ),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -664,7 +710,7 @@ mod tests {
         assert_eq!(batch.transactions.len(), 0);
         match batch.state {
             BatchLoadingState::Finished(cursor) => {
-                let decoded = CursorState::decode(&cursor).unwrap();
+                let decoded = CursorState::decode(&cursor, &test_keys()).unwrap();
                 assert!(decoded.validate_scope(consent_id, account_id));
                 assert!(decoded.oldest_mutable_tx.is_none());
             }
@@ -754,6 +800,9 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(
+                        end_timestamp,
+                    ),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -801,6 +850,9 @@ mod tests {
                 LoadingOptions {
                     batch_info: next_batch_info,
                     end_timestamp,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(
+                        end_timestamp,
+                    ),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -811,7 +863,7 @@ mod tests {
 
         match batch.state {
             BatchLoadingState::Finished(cursor) => {
-                let decoded = CursorState::decode(&cursor).unwrap();
+                let decoded = CursorState::decode(&cursor, &test_keys()).unwrap();
                 // Oldest mutable across both pages is tx-2 (Jan 15):
                 //   tx-1 Immutable, tx-2 PENDING (Jan 15), tx-3 no-flag (Jan 16),
                 //   tx-4 Mutable (Jan 17), tx-5 Immutable
@@ -836,9 +888,15 @@ mod tests {
             .unwrap();
 
         // Create a cursor as if from a previous sync
-        let cursor_state =
-            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp, 1);
-        let cursor = cursor_state.encode();
+        let cursor_state = CursorState::new_from_consent(
+            consent_id,
+            account_id,
+            None,
+            end_timestamp,
+            1,
+            day_ending(end_timestamp),
+        );
+        let cursor = cursor_state.encode(&test_keys()).unwrap();
 
         let response = make_api_response(
             vec![make_api_transaction(
@@ -871,6 +929,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp: new_end,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(new_end),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -894,9 +953,15 @@ mod tests {
             .unwrap();
 
         // Create cursor scoped to account-456
-        let cursor_state =
-            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp, 1);
-        let cursor = cursor_state.encode();
+        let cursor_state = CursorState::new_from_consent(
+            consent_id,
+            account_id,
+            None,
+            end_timestamp,
+            1,
+            day_ending(end_timestamp),
+        );
+        let cursor = cursor_state.encode(&test_keys()).unwrap();
 
         let provider = mock_integration(&server);
 
@@ -912,6 +977,9 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(
+                        end_timestamp,
+                    ),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -966,6 +1034,9 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(
+                        end_timestamp,
+                    ),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -1034,6 +1105,9 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(
+                        end_timestamp,
+                    ),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -1091,6 +1165,9 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(
+                        end_timestamp,
+                    ),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -1200,6 +1277,7 @@ mod tests {
             metrics,
             BankIdentifierScheme::Dbc,
             false,
+            test_keys(),
         )
     }
 
@@ -1260,6 +1338,9 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(
+                        end_timestamp,
+                    ),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -1285,7 +1366,7 @@ mod tests {
         // Cursor should only track the PENDING txn as oldest mutable
         match batch.state {
             BatchLoadingState::Finished(cursor) => {
-                let decoded = CursorState::decode(&cursor).unwrap();
+                let decoded = CursorState::decode(&cursor, &test_keys()).unwrap();
                 let expected = Utc
                     .with_ymd_and_hms(2024, 1, 15, 10, 0, 0)
                     .single()
@@ -1334,6 +1415,9 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(
+                        end_timestamp,
+                    ),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -1350,7 +1434,7 @@ mod tests {
         // No mutable transactions → oldest_mutable_tx should be None
         match batch.state {
             BatchLoadingState::Finished(cursor) => {
-                let decoded = CursorState::decode(&cursor).unwrap();
+                let decoded = CursorState::decode(&cursor, &test_keys()).unwrap();
                 assert_eq!(decoded.oldest_mutable_tx, None);
             }
             _ => panic!("Expected Finished"),
@@ -1397,6 +1481,9 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(
+                        end_timestamp,
+                    ),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -1452,6 +1539,9 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(
+                        end_timestamp,
+                    ),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -1584,6 +1674,9 @@ mod tests {
                     LoadingOptions {
                         batch_info: current_batch_info,
                         end_timestamp,
+                        worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(
+                            end_timestamp,
+                        ),
                         settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                         processing_version: ProcessingVersion::default(),
                         bank_identifier: None,
@@ -1609,7 +1702,7 @@ mod tests {
                     current_batch_info = next;
                 }
                 BatchLoadingState::Finished(cursor) => {
-                    let decoded = CursorState::decode(&cursor).unwrap();
+                    let decoded = CursorState::decode(&cursor, &test_keys()).unwrap();
                     assert!(decoded.validate_scope(consent_id, account_id));
                     break;
                 }
@@ -1677,6 +1770,9 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(
+                        end_timestamp,
+                    ),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -1689,10 +1785,11 @@ mod tests {
             BatchLoadingState::Finished(c) => c,
             _ => panic!("Expected Finished"),
         };
-        let decoded_1 = CursorState::decode(&cursor_1).unwrap();
+        let decoded_1 = CursorState::decode(&cursor_1, &test_keys()).unwrap();
         assert_eq!(decoded_1.sequence, 1, "first sync must produce sequence 1");
 
         // ── Sync 2: resume from cursor_1 (same end_timestamp, same data) ──
+        // A sync from a cursor names a later day than the cursor's (RFC-0019).
         let batch_info = YapilyBatchInfo::try_from_after(After::Cursor(cursor_1.clone())).unwrap();
         assert_eq!(batch_info.previous_sequence, 1);
 
@@ -1704,6 +1801,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    worldwide_day: 20_240_201,
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -1716,7 +1814,7 @@ mod tests {
             BatchLoadingState::Finished(c) => c,
             _ => panic!("Expected Finished"),
         };
-        let decoded_2 = CursorState::decode(&cursor_2).unwrap();
+        let decoded_2 = CursorState::decode(&cursor_2, &test_keys()).unwrap();
         assert_eq!(decoded_2.sequence, 2, "second sync must produce sequence 2");
 
         // ── Sync 3: resume from cursor_2 ────────────────────────────────
@@ -1731,6 +1829,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp,
+                    worldwide_day: 20_240_202,
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -1743,7 +1842,7 @@ mod tests {
             BatchLoadingState::Finished(c) => c,
             _ => panic!("Expected Finished"),
         };
-        let decoded_3 = CursorState::decode(&cursor_3).unwrap();
+        let decoded_3 = CursorState::decode(&cursor_3, &test_keys()).unwrap();
         assert_eq!(decoded_3.sequence, 3, "third sync must produce sequence 3");
 
         // Core assertion: all three cursors must be distinct even though
@@ -1767,8 +1866,16 @@ mod tests {
             .unwrap();
 
         // Create a cursor with sequence=5 to simulate a previous sync history
-        let prev_cursor =
-            CursorState::new_from_consent(consent_id, account_id, None, end_timestamp, 5).encode();
+        let prev_cursor = CursorState::new_from_consent(
+            consent_id,
+            account_id,
+            None,
+            end_timestamp,
+            5,
+            day_ending(end_timestamp),
+        )
+        .encode(&test_keys())
+        .unwrap();
 
         // Page 1: has more
         let page1 = make_api_response(
@@ -1822,6 +1929,7 @@ mod tests {
                 LoadingOptions {
                     batch_info,
                     end_timestamp: new_end,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(new_end),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -1850,6 +1958,7 @@ mod tests {
                 LoadingOptions {
                     batch_info: next_batch_info,
                     end_timestamp: new_end,
+                    worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(new_end),
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
@@ -1860,7 +1969,7 @@ mod tests {
 
         match batch.state {
             BatchLoadingState::Finished(cursor) => {
-                let decoded = CursorState::decode(&cursor).unwrap();
+                let decoded = CursorState::decode(&cursor, &test_keys()).unwrap();
                 assert_eq!(
                     decoded.sequence, 6,
                     "final cursor must increment sequence from 5 to 6"
@@ -1868,5 +1977,64 @@ mod tests {
             }
             _ => panic!("Expected Finished"),
         }
+    }
+
+    /// RFC-0019 B3: a cursor issued by the sync of day D refuses a request
+    /// for D or any earlier day, before any call to Yapily.
+    #[tokio::test]
+    async fn test_load_batch_refuses_a_day_at_or_before_the_cursors() {
+        let server = MockServer::start().await;
+        let provider = mock_integration(&server);
+        let end_timestamp = Utc.with_ymd_and_hms(2026, 9, 11, 0, 0, 0).single().unwrap();
+        let cursor = CursorState::new_from_consent(
+            "consent-123",
+            "account-456",
+            None,
+            end_timestamp,
+            1,
+            20_260_910,
+        )
+        .encode(&test_keys())
+        .unwrap();
+
+        for day in [20_260_910, 20_260_909] {
+            let batch_info =
+                YapilyBatchInfo::try_from_after(After::Cursor(cursor.clone())).unwrap();
+            let err = provider
+                .load_batch(
+                    "consent-123",
+                    "account-456",
+                    "consent-123",
+                    LoadingOptions {
+                        batch_info,
+                        end_timestamp,
+                        worldwide_day: day,
+                        settlement_currency: bdp_core::integration::types::Currency::UsDollar,
+                        processing_version: ProcessingVersion::default(),
+                        bank_identifier: None,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DomainError::WorldwideDayNotAfterCursor {
+                        cursor_day: 20_260_910,
+                        requested_day,
+                        ..
+                    } if u64::from(requested_day) == day
+                ),
+                "{day}: {err}"
+            );
+        }
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "nothing is fetched before the cursor is checked"
+        );
     }
 }

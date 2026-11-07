@@ -5,9 +5,9 @@
 //! certifies each claim pool separately, so a sync whose records settled
 //! across a key-epoch boundary carries several seals. It settles **once**:
 //! [`settle`] sums the seals into the batch's totals, signs them under tag
-//! `0x12` (`bdp_seal_codec::settlement`), and L2 checks the seals it is
-//! handed add up to what the enclave signed before it records the context
-//! as settled.
+//! `0x12` (`bdp_seal_codec::settlement`) with the worldwide day the request
+//! named (RFC-0019), and L2 checks the seals it is handed add up to what
+//! the enclave signed before it records the context as settled.
 //!
 //! **No partial batch is ever signed.** [`settle`] takes every seal attempt
 //! of the sync and refuses while any of them failed in a way a later sync
@@ -87,7 +87,9 @@ impl std::error::Error for SettleError {}
 /// `attempts` is **every** seal attempt of the sync, one per claimed pool,
 /// failed ones included: the check that no pool is missing for a reason a
 /// retry could fix needs all of them. `commitment_root` and `sequence` are
-/// the enclosing commitment's.
+/// the enclosing commitment's; `worldwide_day` is the day the request named,
+/// which the gRPC layer checked the request's window against and the
+/// adapter the cursor (RFC-0019), and which the settlement signs as is.
 ///
 /// `Ok(None)` when no pool was sealed: there is nothing to settle, and the
 /// sync is delivered without a settlement.
@@ -103,6 +105,7 @@ pub fn settle<E: EnclaveOperations + ?Sized>(
     attempts: Vec<SealAttempt>,
     commitment_root: &[u8],
     sequence: u64,
+    worldwide_day: u64,
 ) -> Result<Option<Settled>, SettleError> {
     if attempts.len() > MAX_SEALS {
         return Err(SettleError::TooManyPools(attempts.len()));
@@ -136,7 +139,7 @@ pub fn settle<E: EnclaveOperations + ?Sized>(
         currency,
         units: totals.units,
         atto: totals.atto,
-        worldwide_day: totals.worldwide_day,
+        worldwide_day,
         count: totals.count,
         f_fold: &totals.f_fold,
     };
@@ -149,7 +152,7 @@ pub fn settle<E: EnclaveOperations + ?Sized>(
         currency,
         units: totals.units,
         atto: totals.atto,
-        worldwide_day: totals.worldwide_day,
+        worldwide_day,
         count: totals.count,
         f_fold: totals.f_fold,
         settle_sig,
@@ -168,27 +171,24 @@ pub fn settle<E: EnclaveOperations + ?Sized>(
             count: input.count,
             f_fold: input.f_fold,
             pool_epoch: input.pool_epoch,
-            fs_epoch: input.fs_epoch,
             // The seal discloses the committee key and tag the enclave
             // verified the handle under (RFC-0015). `verify_handle` refused
             // a non-ASCII tag, so the tag is exactly these bytes as text.
             handle_dst: String::from_utf8_lossy(&input.handle_dst).into_owned(),
             fs_group_key: input.fs_group_key,
             epoch_entry: input.epoch_entry,
-            worldwide_day: input.worldwide_day,
         })
         .collect();
     Ok(Some(Settled { seals, settlement }))
 }
 
 /// The batch totals over its seals: the sums of the counts, the folds and
-/// the amounts, and the latest day.
+/// the amounts.
 struct Totals {
     count: u64,
     f_fold: [u8; 32],
     units: u64,
     atto: u64,
-    worldwide_day: u64,
 }
 
 impl Totals {
@@ -200,7 +200,6 @@ impl Totals {
             f_fold: sum_folds(inputs.iter().map(|i| &i.f_fold)),
             units: 0,
             atto: 0,
-            worldwide_day: 0,
         };
         for input in inputs {
             if input.context != *context {
@@ -227,7 +226,6 @@ impl Totals {
                 .and_then(|u| u.checked_add(atto / ATTO))
                 .ok_or_else(overflow)?;
             totals.atto = atto % ATTO;
-            totals.worldwide_day = totals.worldwide_day.max(input.worldwide_day);
         }
         Ok(totals)
     }
@@ -245,8 +243,11 @@ mod tests {
     const ROOT: [u8; 48] = [0x11; 48];
     const SEQUENCE: u64 = 4;
 
-    /// A pool sealed with `count` records worth `units`, dated `day`.
-    fn sealed(pool_epoch: u32, count: u64, units: u64, day: u64) -> SealAttempt {
+    /// The day every test settlement is requested for.
+    const DAY: u64 = 20_260_924;
+
+    /// A pool sealed with `count` records worth `units`.
+    fn sealed(pool_epoch: u32, count: u64, units: u64) -> SealAttempt {
         let f_fold = [pool_epoch as u8; 32];
         SealAttempt {
             ctx: CTX,
@@ -257,16 +258,13 @@ mod tests {
                 count,
                 f_fold,
                 pool_epoch,
-                fs_epoch: 9,
                 fs_group_key: vec![0xAA; 96],
                 handle_dst: b"DST".to_vec(),
                 epoch_entry: None,
                 currency: 826,
                 units,
                 atto: 600_000_000_000_000_000,
-                worldwide_day: day,
             }),
-            day_mismatch: None,
         }
     }
 
@@ -275,7 +273,6 @@ mod tests {
             ctx: CTX,
             pool_epoch,
             result: Err(error),
-            day_mismatch: None,
         }
     }
 
@@ -284,11 +281,11 @@ mod tests {
         let enclave = StandInEnclave::new([0x42; 32]);
         // Out of order on purpose: the seals come back ascending.
         let attempts = vec![
-            sealed(6, 1, 5, 20_260_924),
-            sealed(5, 2, 10, 20_260_917),
+            sealed(6, 1, 5),
+            sealed(5, 2, 10),
             failed(7, SealError::Committee("seal conflict".into())),
         ];
-        let Settled { seals, settlement } = settle(&enclave, attempts, &ROOT, SEQUENCE)
+        let Settled { seals, settlement } = settle(&enclave, attempts, &ROOT, SEQUENCE, DAY)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -299,7 +296,7 @@ mod tests {
         assert_eq!(settlement.context, CTX);
         assert_eq!(settlement.settlement_id, settlement_id(&CTX, SEQUENCE));
         assert_eq!(settlement.count, 3);
-        assert_eq!(settlement.worldwide_day, 20_260_924, "the latest day");
+        assert_eq!(settlement.worldwide_day, DAY, "the day the request named");
         assert_eq!(
             (settlement.currency, settlement.units, settlement.atto),
             (826, 16, 200_000_000_000_000_000),
@@ -314,7 +311,7 @@ mod tests {
             currency: 826,
             units: 16,
             atto: 200_000_000_000_000_000,
-            worldwide_day: 20_260_924,
+            worldwide_day: DAY,
             count: 3,
             f_fold: &settlement.f_fold,
         });
@@ -327,10 +324,10 @@ mod tests {
     fn test_a_pool_a_later_sync_can_still_seal_refuses_the_settlement() {
         let enclave = StandInEnclave::new([0x42; 32]);
         let attempts = vec![
-            sealed(5, 2, 10, 20_260_917),
+            sealed(5, 2, 10),
             failed(6, SealError::Unavailable("timed out".into())),
         ];
-        let err = settle(&enclave, attempts, &ROOT, SEQUENCE).unwrap_err();
+        let err = settle(&enclave, attempts, &ROOT, SEQUENCE, DAY).unwrap_err();
         assert!(err.is_retryable());
         assert!(
             matches!(err, SettleError::Unsealed { pool_epoch: 6, .. }),
@@ -341,9 +338,9 @@ mod tests {
     #[test]
     fn test_nothing_sealed_is_nothing_to_settle() {
         let enclave = StandInEnclave::new([0x42; 32]);
-        assert_eq!(settle(&enclave, Vec::new(), &ROOT, SEQUENCE), Ok(None));
+        assert_eq!(settle(&enclave, Vec::new(), &ROOT, SEQUENCE, DAY), Ok(None));
         let refused = vec![failed(5, SealError::Committee("refused".into()))];
-        assert_eq!(settle(&enclave, refused, &ROOT, SEQUENCE), Ok(None));
+        assert_eq!(settle(&enclave, refused, &ROOT, SEQUENCE, DAY), Ok(None));
     }
 
     /// More pools than L2 accepts fail the sync rather than settle some of
@@ -351,12 +348,12 @@ mod tests {
     #[test]
     fn test_more_pools_than_max_seals_fail_the_sync() {
         let enclave = StandInEnclave::new([0x42; 32]);
-        let pools = |n: u32| (0..n).map(|p| sealed(p, 1, 1, 20_260_917)).collect();
+        let pools = |n: u32| (0..n).map(|p| sealed(p, 1, 1)).collect();
         let max = u32::try_from(MAX_SEALS).unwrap();
-        assert!(settle(&enclave, pools(max), &ROOT, SEQUENCE)
+        assert!(settle(&enclave, pools(max), &ROOT, SEQUENCE, DAY)
             .unwrap()
             .is_some());
-        let err = settle(&enclave, pools(max + 1), &ROOT, SEQUENCE).unwrap_err();
+        let err = settle(&enclave, pools(max + 1), &ROOT, SEQUENCE, DAY).unwrap_err();
         assert_eq!(err, SettleError::TooManyPools(MAX_SEALS + 1));
         assert!(!err.is_retryable());
     }
@@ -364,27 +361,22 @@ mod tests {
     #[test]
     fn test_seals_of_two_batches_are_not_settled_together() {
         let enclave = StandInEnclave::new([0x42; 32]);
-        let mut other = sealed(6, 1, 1, 20_260_917);
+        let mut other = sealed(6, 1, 1);
         if let Ok(input) = &mut other.result {
             input.context = [0xC8; 32];
         }
-        let err = settle(
-            &enclave,
-            vec![sealed(5, 1, 1, 20_260_917), other],
-            &ROOT,
-            SEQUENCE,
-        )
-        .unwrap_err();
+        let err = settle(&enclave, vec![sealed(5, 1, 1), other], &ROOT, SEQUENCE, DAY).unwrap_err();
         assert!(matches!(err, SettleError::Inconsistent(_)), "{err}");
-        let mut overflow = sealed(6, u64::MAX, 1, 20_260_917);
+        let mut overflow = sealed(6, u64::MAX, 1);
         if let Ok(input) = &mut overflow.result {
             input.units = u64::MAX;
         }
         let err = settle(
             &enclave,
-            vec![sealed(5, 1, 1, 20_260_917), overflow],
+            vec![sealed(5, 1, 1), overflow],
             &ROOT,
             SEQUENCE,
+            DAY,
         )
         .unwrap_err();
         assert!(matches!(err, SettleError::Inconsistent(_)), "{err}");

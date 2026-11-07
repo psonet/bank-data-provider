@@ -28,13 +28,14 @@ use std::time::Duration as StdDuration;
 use bdp_fingerprint::net::pso::transaction_fingerprinting::common::v1::{
     DedupRejectedError, EnclaveRejectedError, Money as WireMoney,
 };
+use bdp_fingerprint::net::pso::transaction_fingerprinting::fingerprint::v2::compute_batch_fingerprint_response::item_fingerprint::ClaimRefusal;
 use bdp_fingerprint::net::pso::transaction_fingerprinting::fingerprint::v2::{
     compute_batch_fingerprint_response::ItemFingerprint, ComputeBatchFingerprintRequest,
     ComputeBatchFingerprintResponse, DedupStatus, Direction, Fingerprint, FingerprintService,
     FingerprintServiceServer, GetEpochRequest, GetEpochResponse, GetSealedBatchRequest,
     GetSealedBatchResponse, SealBatchRequest, SealBatchResponse, SealState,
 };
-use bdp_fingerprint::{FingerprintClient, FingerprintConfig, RecordFingerprint, Window};
+use bdp_fingerprint::{FingerprintClient, FingerprintConfig, RecordFingerprint};
 use bdp_integration::error::DomainError;
 use bdp_integration::transaction::{After, Transaction, TransactionChange, TransactionStatus};
 use bdp_integration::types::{Currency, Money};
@@ -153,6 +154,9 @@ struct FakeFs {
     /// Item ids the service records in the pool after the committee's
     /// epoch — a record that settled across an epoch boundary.
     late_items: HashSet<String>,
+    /// Item ids whose key epoch the service refuses, and how (RFC-0019): the
+    /// page's other items are claimed as usual.
+    refused_items: HashMap<String, ClaimRefusal>,
     /// A fingerprint the service records as this cursor's that the caller
     /// never saw — a divergence between the two views of the batch.
     phantom_claim: Option<[u8; 32]>,
@@ -181,6 +185,7 @@ impl Default for FakeFs {
             )])),
             pool: Arc::default(),
             late_items: HashSet::new(),
+            refused_items: HashMap::new(),
             phantom_claim: None,
             sealed: Arc::default(),
             proposals: Arc::default(),
@@ -249,6 +254,17 @@ impl FakeFs {
         }
     }
 
+    /// Refuse these items' key epochs, per item (RFC-0019).
+    fn with_refused_items(self, refused: &[(&str, ClaimRefusal)]) -> Self {
+        Self {
+            refused_items: refused
+                .iter()
+                .map(|(id, refusal)| (id.to_string(), *refusal))
+                .collect(),
+            ..self
+        }
+    }
+
     /// The pool an item is recorded in.
     fn pool_of(&self, item_id: &str) -> u32 {
         if self.late_items.contains(item_id) {
@@ -269,9 +285,11 @@ impl FakeFs {
     /// The certificate for a finalized seal, as both seal paths return it.
     ///
     /// The committee signs the batch's contents with everything else (handle
-    /// message v3): `count` and `f_fold` are the ones the service checked
+    /// message v4): `count` and `f_fold` are the ones the service checked
     /// against its own finalized claims, so the certificate is a statement
-    /// about *this* batch and cannot be read as covering another.
+    /// about *this* batch and cannot be read as covering another. It signs
+    /// under the pool's own epoch's key (RFC-0019): the stand-in holds one
+    /// key and names the pool's epoch.
     fn certificate(
         &self,
         ctx: &[u8; 32],
@@ -279,9 +297,9 @@ impl FakeFs {
         id: &[u8; 32],
         count: u64,
         f_fold: &[u8; 32],
+        pool_epoch: u32,
     ) -> SealBatchResponse {
-        let epoch = self.committee.epoch;
-        let day = self.committee.worldwide_day;
+        let epoch = pool_epoch;
         let (count, f_fold) = match self.mode {
             SealMode::CertifyAnotherCount => (count + 1, *f_fold),
             SealMode::CertifyAnotherFold => (count, [0x99; 32]),
@@ -294,23 +312,22 @@ impl FakeFs {
         let handle_sig = if self.mode == SealMode::NoCertificate || uncertified {
             Bytes::new()
         } else {
-            Bytes::from(self.committee.sign(&handle_message(
-                attester, ctx, id, count, &f_fold, epoch, day,
-            )))
+            Bytes::from(
+                self.committee
+                    .sign(&handle_message(attester, ctx, id, count, &f_fold, epoch)),
+            )
         };
         SealBatchResponse {
             sealed: true,
             applied_height: 12,
-            fs_epoch: epoch,
-            worldwide_day: day,
             group_key: Bytes::from(self.committee.group_key()),
             dst: FastStr::from(
                 String::from_utf8(self.committee.dst.clone()).expect("an ASCII tag"),
             ),
             handle_sig,
-            // The signing epoch's directory entry travels with every
+            // The pool epoch's directory entry travels with every
             // certificate, as the service delivers it.
-            epoch_entry: Some((&self.committee.epoch_entry()).into()),
+            epoch_entry: Some((&self.committee.epoch_entry_for(epoch)).into()),
             _unknown_fields: Default::default(),
         }
     }
@@ -438,6 +455,18 @@ impl FingerprintService for FakeFs {
                 let mut f = [0u8; 32];
                 f[0] = u8::try_from(item.item_id.len()).unwrap_or(u8::MAX);
                 f[1] = item.item_id.as_bytes().last().copied().unwrap_or(0);
+                // A refused epoch refuses its own items only: no
+                // fingerprint, no verdict, the epoch that refused.
+                if let Some(refusal) = self.refused_items.get(item.item_id.as_str()) {
+                    return ItemFingerprint {
+                        item_id: item.item_id.clone(),
+                        fingerprint: None,
+                        dedup_status: DedupStatus::DEDUP_STATUS_UNSPECIFIED,
+                        winning_context: Default::default(),
+                        fs_epoch: self.pool_of(&item.item_id),
+                        refusal: *refusal,
+                    };
+                }
                 ItemFingerprint {
                     item_id: item.item_id.clone(),
                     fingerprint: Some(Fingerprint {
@@ -448,6 +477,7 @@ impl FingerprintService for FakeFs {
                     dedup_status: self.verdict,
                     winning_context: Default::default(),
                     fs_epoch: self.pool_of(&item.item_id),
+                    refusal: Default::default(),
                 }
             })
             .collect();
@@ -544,7 +574,8 @@ impl FingerprintService for FakeFs {
                 ));
             }
             if attempt.response.handle_sig.is_empty() {
-                attempt.response = self.certificate(&ctx, &attester, &id, req.count, &f_fold);
+                attempt.response =
+                    self.certificate(&ctx, &attester, &id, req.count, &f_fold, req.fs_epoch);
                 self.sealed
                     .lock()
                     .expect("lock poisoned")
@@ -580,7 +611,7 @@ impl FingerprintService for FakeFs {
             ));
         }
 
-        let response = self.certificate(&ctx, &attester, &id, req.count, &f_fold);
+        let response = self.certificate(&ctx, &attester, &id, req.count, &f_fold, req.fs_epoch);
         self.sealed
             .lock()
             .expect("lock poisoned")
@@ -634,8 +665,6 @@ impl FingerprintService for FakeFs {
             count: attempt.count,
             applied_height: record.applied_height,
             f_fold: Bytes::from(attempt.f_fold.to_vec()),
-            fs_epoch: record.fs_epoch,
-            worldwide_day: record.worldwide_day,
             group_key: record.group_key,
             dst: record.dst,
             handle_sig: record.handle_sig,
@@ -786,6 +815,9 @@ fn spending(id: &str) -> TransactionChange {
     ))
 }
 
+/// The day every sealed sync of these tests requests.
+const DAY: u64 = 20_260_910;
+
 fn options() -> LoadingOptions<FingerprintBatchInfo<TestBatchInfo>> {
     LoadingOptions {
         batch_info: FingerprintBatchInfo {
@@ -793,6 +825,7 @@ fn options() -> LoadingOptions<FingerprintBatchInfo<TestBatchInfo>> {
             inner: TestBatchInfo,
         },
         end_timestamp: Utc::now(),
+        worldwide_day: bdp_integration::worldwide_day::utc_day_ending_at(Utc::now()),
         settlement_currency: Currency::Euro,
         processing_version: Default::default(),
         bank_identifier: None,
@@ -803,14 +836,19 @@ async fn run_with(
     verdict: DedupStatus,
     pages: Vec<Vec<TransactionChange>>,
 ) -> (FakeFs, Vec<Result<[u8; 32], NotFingerprinted>>) {
-    let fake = FakeFs::new(verdict);
+    run_against(FakeFs::new(verdict), pages).await
+}
+
+async fn run_against(
+    fake: FakeFs,
+    pages: Vec<Vec<TransactionChange>>,
+) -> (FakeFs, Vec<Result<[u8; 32], NotFingerprinted>>) {
     let client = Arc::new(serve(fake.clone()).await);
     let inner = Arc::new(MockInner::with_pages(pages));
     let stage = TransactionSyncFingerprinter::new(
         inner,
         client,
         signer(&enclave()),
-        Window::default(),
         Arc::new(Metrics::new()),
     );
 
@@ -867,6 +905,70 @@ async fn a_record_another_sra_claimed_first_arrives_without_one() {
         fingerprints[0],
         Err(NotFingerprinted::ClaimedElsewhere),
         "another party holds this record; settling it would double-settle",
+    );
+}
+
+/// RFC-0019: the service judges a page one key epoch at a time, and an epoch
+/// past its retention refuses its own items only. The page is served; the
+/// refused records say why under the reason a consumer already acts on, and
+/// the rest are claimed.
+#[tokio::test]
+async fn an_expired_epoch_refuses_its_own_items_and_the_page_is_claimed() {
+    let fake = FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST)
+        .with_refused_items(&[("t2", ClaimRefusal::CLAIM_REFUSAL_EPOCH_EXPIRED)]);
+    let (fake, fingerprints) = run_against(fake, vec![vec![spending("t1"), spending("t2")]]).await;
+    assert!(
+        fingerprints[0].is_ok(),
+        "the served epoch's item is claimed"
+    );
+    assert_eq!(fingerprints[1], Err(NotFingerprinted::SettledTooLongAgo));
+    assert_eq!(
+        fake.seen.lock().expect("lock poisoned").len(),
+        1,
+        "one call: nothing was filtered out ahead of the service"
+    );
+}
+
+/// RFC-0019: a record sent inside the window can be ahead of the service's
+/// epochs only while the service's applied time lags. Served unclaimed, it
+/// would be spent once the cursor moved past it, so the request fails as
+/// unavailable for a retry, which reaches the submitter as `UNAVAILABLE`.
+#[tokio::test]
+async fn an_epoch_ahead_fails_the_request_for_a_retry() {
+    let fake = FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST)
+        .with_refused_items(&[("t2", ClaimRefusal::CLAIM_REFUSAL_EPOCH_AHEAD)]);
+    let client = Arc::new(serve(fake.clone()).await);
+    let metrics = Arc::new(Metrics::new());
+    let stage = TransactionSyncFingerprinter::new(
+        Arc::new(MockInner::with_pages(vec![vec![
+            spending("t1"),
+            spending("t2"),
+        ]])),
+        client,
+        signer(&enclave()),
+        Arc::clone(&metrics),
+    );
+
+    let result = stage
+        .load_changes("consent-1", "account-1", "token", options())
+        .await;
+    assert!(
+        matches!(result, Err(DomainError::TemporarilyUnavailable { .. })),
+        "a record ahead of the service's epochs must not be served unclaimed"
+    );
+    assert_eq!(
+        fake.seen.lock().expect("lock poisoned").len(),
+        1,
+        "the page was sent and answered"
+    );
+    assert_eq!(
+        metrics
+            .fingerprint_pages_total
+            .get_or_create(&OutcomeLabel {
+                outcome: "refused_epoch_ahead".to_string(),
+            })
+            .get(),
+        1,
     );
 }
 
@@ -930,6 +1032,7 @@ async fn drive(stage: &TransactionSyncFingerprinter<MockInner>) -> usize {
                 options = LoadingOptions {
                     batch_info: next,
                     end_timestamp: Utc::now(),
+                    worldwide_day: bdp_integration::worldwide_day::utc_day_ending_at(Utc::now()),
                     settlement_currency: bdp_integration::types::Currency::UsDollar,
                     processing_version: Default::default(),
                     bank_identifier: None,
@@ -957,7 +1060,6 @@ async fn every_page_of_a_batch_claims_under_one_context() {
         inner,
         client,
         signer(&enclave()),
-        Window::default(),
         Arc::new(Metrics::new()),
     );
 
@@ -989,7 +1091,6 @@ async fn a_retried_batch_claims_under_the_same_context() {
         inner,
         client,
         signer(&enclave()),
-        Window::default(),
         Arc::new(Metrics::new()),
     );
 
@@ -1207,7 +1308,6 @@ async fn try_sealed_sync_of(
         inner,
         Arc::clone(&client),
         signer.clone(),
-        Window::default(),
         Arc::clone(&metrics),
     ));
     // What the binary installs, with the default three proposals per pool
@@ -1216,11 +1316,7 @@ async fn try_sealed_sync_of(
         Arc::new(FingerprintSealer::new(client, attester, 3).with_first_pause(StdDuration::ZERO));
     let prover =
         TransactionSyncProver::new(fingerprinter, Arc::clone(&enclave), Arc::clone(&metrics))
-            .with_seal_source(Arc::new(CommitteeSealSource::new(
-                sealer,
-                signer,
-                Window::default().future_skew_secs,
-            )));
+            .with_seal_source(Arc::new(CommitteeSealSource::new(sealer, signer)));
 
     let batch = prover
         .load_changes(
@@ -1233,6 +1329,7 @@ async fn try_sealed_sync_of(
                     inner: TestBatchInfo,
                 },
                 end_timestamp: Utc::now(),
+                worldwide_day: DAY,
                 settlement_currency,
                 processing_version: Default::default(),
                 bank_identifier: None,
@@ -1317,8 +1414,7 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
     let seal = &summary.seals[0];
     let settlement = summary.settlement.as_ref().expect("a sealed sync settles");
     assert_eq!(settlement.context, ctx);
-    assert_eq!(seal.fs_epoch, fake.committee.epoch);
-    assert_eq!(seal.worldwide_day, fake.committee.worldwide_day);
+    assert_eq!(seal.pool_epoch, fake.committee.epoch);
     assert_eq!(
         seal.fs_group_key,
         fake.committee.group_key(),
@@ -1332,7 +1428,7 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
     assert_eq!(
         seal.epoch_entry,
         Some(fake.committee.epoch_entry().signed()),
-        "and the signing epoch's entry, checked to name that key",
+        "and the pool epoch's entry, checked to name that key",
     );
     assert_eq!(
         (seal.count, seal.f_fold),
@@ -1345,13 +1441,13 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
         "the certified total is the sum over the records the batch won",
     );
     assert_eq!(
-        (
-            settlement.count,
-            settlement.f_fold,
-            settlement.worldwide_day
-        ),
-        (seal.count, seal.f_fold, seal.worldwide_day),
+        (settlement.count, settlement.f_fold),
+        (seal.count, seal.f_fold),
         "one pool: the batch totals are the seal's",
+    );
+    assert_eq!(
+        settlement.worldwide_day, DAY,
+        "the settlement signs the day the request named (RFC-0019)",
     );
 
     let signature = <[u8; 64]>::try_from(settlement.settle_sig.as_slice()).expect("Ed25519");
@@ -1377,14 +1473,13 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
     // fields: the same bytes the enclave checked the threshold signature
     // over, which is what makes `count` and `f_fold` on the seal the
     // committee's statement rather than the provider's.
-    assert!(
-        bdp_sync_prover::verify_handle(&bdp_sync_prover::CommitteeHandle {
+    assert!(bdp_sync_prover::verify_handle(
+        &bdp_sync_prover::CommitteeHandle {
             attester,
             ctx,
             seal_id: seal.seal_id.clone(),
             count: seal.count,
             f_fold: seal.f_fold,
-            fs_epoch: seal.fs_epoch,
             group_key: seal.fs_group_key.clone(),
             dst: seal.handle_dst.clone().into_bytes(),
             signature: fake.committee.sign(&handle_message(
@@ -1393,14 +1488,13 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
                 &seal.seal_id,
                 seal.count,
                 &seal.f_fold,
-                seal.fs_epoch,
-                seal.worldwide_day,
+                seal.pool_epoch,
             )),
-            worldwide_day: seal.worldwide_day,
             epoch_entry: None,
-        })
-        .is_ok()
-    );
+        },
+        seal.pool_epoch
+    )
+    .is_ok());
 
     assert_eq!(seals_counted(&metrics, "sealed"), 1);
 }
@@ -1843,7 +1937,7 @@ async fn a_lost_seal_answer_is_recovered_by_reading_the_finalized_record() {
         .seals
         .first()
         .expect("the certificate was recovered");
-    assert_eq!(seal.fs_epoch, fake.committee.epoch);
+    assert_eq!(seal.pool_epoch, fake.committee.epoch);
     assert_eq!(seal.fs_group_key, fake.committee.group_key());
 
     let settlement = summary.settlement.as_ref().expect("settled");

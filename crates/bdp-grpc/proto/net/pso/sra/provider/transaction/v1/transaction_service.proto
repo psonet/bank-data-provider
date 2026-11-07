@@ -21,6 +21,18 @@ service TransactionService {
   // Returns a stream of transactions followed by a final cursor message.
   // The stream may also terminate with a gRPC error status if an error occurs
   // during pagination.
+  //
+  // RFC-0019: a request names the worldwide day it settles under, and its
+  // window must be that day in one UTC offset: a window that is not is
+  // INVALID_ARGUMENT (InvalidRequestError). A cursor must carry an earlier
+  // day than the request names: one that does not is INVALID_ARGUMENT
+  // (WorldwideDayNotAfterCursorError), not retryable. A request whose
+  // `end_timestamp` lies more than the provider's tolerance after its own
+  // clock names a day that has not ended: FAILED_PRECONDITION
+  // (DayNotEndedError), retryable once the day has ended. A record the
+  // fingerprint service refuses as settled in a key epoch it does not serve
+  // yet fails the request with UNAVAILABLE: retrying from the same cursor
+  // claims it once the service has caught up.
   rpc ListTransactions(ListTransactionsRequest) returns (stream ListTransactionsResponseItem) {
     option (net.pso.common.v1.method_errors) = {
       errors: [
@@ -37,8 +49,16 @@ service TransactionService {
           error_type: "net.pso.sra.provider.common.v1.BankIdentifierUnavailableError"
         },
         {
+          grpc_code: GRPC_STATUS_CODE_FAILED_PRECONDITION
+          error_type: "net.pso.sra.provider.common.v1.DayNotEndedError"
+        },
+        {
           grpc_code: GRPC_STATUS_CODE_INVALID_ARGUMENT
           error_type: "net.pso.sra.provider.common.v1.InvalidRequestError"
+        },
+        {
+          grpc_code: GRPC_STATUS_CODE_INVALID_ARGUMENT
+          error_type: "net.pso.sra.provider.common.v1.WorldwideDayNotAfterCursorError"
         },
         {
           grpc_code: GRPC_STATUS_CODE_UNAUTHENTICATED
@@ -83,6 +103,28 @@ message ListTransactionsRequest {
   // consumer that changes a consent's settlement currency needs no
   // provider-side migration.
   net.pso.common.v1.Currency settlement_currency = 6;
+
+  // REQUIRED. The worldwide day (YYYYMMDD, e.g. 20260910) this sync settles
+  // under (RFC-0019). The provider signs it into `BatchSettlement.worldwide_day`
+  // and checks the request against it, each failure INVALID_ARGUMENT:
+  //
+  // - it is a calendar date (InvalidRequestError);
+  // - `end_timestamp` is `(D+1) 00:00` in some UTC offset between -12:00 and
+  //   +14:00, so it lies in `[D 10:00Z, (D+1) 12:00Z]`: the window is local
+  //   day D (InvalidRequestError);
+  // - a first sync (`start_timestamp`) reads exactly that day:
+  //   `start_timestamp == end_timestamp - 24h` (InvalidRequestError);
+  // - a `cursor` carries the day of the sync that issued it, and this day is
+  //   later (WorldwideDayNotAfterCursorError). A day retried from the same
+  //   cursor passes as often as needed; a cursor saved after day D's sync
+  //   refuses D.
+  //
+  // An `end_timestamp` more than the provider's configured tolerance (one
+  // hour by default) after its own clock is FAILED_PRECONDITION
+  // (DayNotEndedError): the day has not ended. Nothing settled after
+  // `end_timestamp` is claimed: such a record is FUTURE_DATED and comes again
+  // with the next day's sync.
+  uint64 worldwide_day = 7;
 }
 
 // Final commitment message sent after all changes in a sync session.
@@ -249,7 +291,8 @@ message ReferenceEvidence {
 //
 // The committee's handle signature is not carried: the submitter takes it
 // from the fingerprint service and hands it to L2, which verifies it under
-// the key its epoch directory holds for `fs_epoch`.
+// the key its epoch directory holds for `pool_epoch` (RFC-0019: each pool is
+// certified under its own epoch's attestation key).
 message BatchSeal {
   // Removed by RFC-0015: `deployment_id` (1) is the SyncCommitment's
   // `enclave_public_key` and `deployment_registration`; `handle_signature`
@@ -260,8 +303,12 @@ message BatchSeal {
   // names. Moved to `BatchSettlement` when a sync came to settle once over
   // all its pools: `certified_total` (5) is the batch's, `settle_sig` (7)
   // signs the batch, and `context` (9) is shared by every seal of the sync.
-  reserved 1, 3, 4, 5, 7, 9;
-  reserved "deployment_id", "handle_signature", "submission_private_key", "certified_total", "settle_sig", "context";
+  // Removed by RFC-0019: `worldwide_day` (6), since the committee dates no
+  // seal and the settlement's day is the one the request named, and
+  // `fs_epoch` (8), since `pool_epoch` now names both the pool and the epoch
+  // whose key certified it.
+  reserved 1, 3, 4, 5, 6, 7, 8, 9;
+  reserved "deployment_id", "handle_signature", "submission_private_key", "certified_total", "worldwide_day", "settle_sig", "fs_epoch", "context";
 
   // Identifies this attempt at the pool. Derived in the enclave as
   //
@@ -279,31 +326,24 @@ message BatchSeal {
   // sync each pool has exactly one id it accepts.
   bytes seal_id = 2;
 
-  // The settlement day the committee dated this pool's batch to.
-  uint64 worldwide_day = 6;
-
-  // Which of the committee's signing epochs certified this pool — the epoch
-  // of the key the handle signature was made under, established at
-  // certification time, not the epoch of the claim pool the batch was
-  // accumulated in. It selects the key L2 verifies the handle under.
-  uint32 fs_epoch = 8;
-
   // The claim pool this seal certifies: the key epoch its records were
   // claimed under, the same value every record it covers carries in
   // `TransactionChange.claim_pool_epoch`. A consumer groups the sync's
   // fingerprinted records by that field and finds each group's seal here;
-  // `count` and `f_fold` are over exactly that group. Distinct from
-  // `fs_epoch`, the epoch that signed: a batch of an earlier pool is
-  // certified under the epoch live when it was sealed.
+  // `count` and `f_fold` are over exactly that group. It is also the epoch
+  // whose committee key certified the pool (RFC-0019): the committee signs
+  // a pool's handle with `PK_att(pool_epoch)`, and L2 verifies it under the
+  // key its epoch directory holds for `pool_epoch`.
   uint32 pool_epoch = 16;
 
   // The committee key and hash-to-curve tag the enclave verified the
   // committee's handle under, as the fingerprint service delivered them
   // with the seal (BLS12-381 G2 compressed, and an RFC 9380 domain
-  // separation tag). The provider configures no committee: it verifies
-  // under what it was handed and says so here. Whether the key is the
-  // committee's real key for `fs_epoch` is not a question this stream
-  // answers: L2 checks the handle against the committee's epoch directory.
+  // separation tag): `PK_att(pool_epoch)`. The provider configures no
+  // committee: it verifies under what it was handed and says so here.
+  // Whether the key is the committee's real key for `pool_epoch` is not a
+  // question this stream answers: L2 checks the handle against the
+  // committee's epoch directory.
   bytes fs_group_key = 10;
   string handle_dst = 11;
 
@@ -319,12 +359,13 @@ message BatchSeal {
   uint64 count = 12;
   bytes f_fold = 13;
 
-  // The signing epoch's directory entry, as the fingerprint service delivered
+  // The pool epoch's directory entry, as the fingerprint service delivered
   // it with the certificate: the canonical statement that `fs_group_key` IS
-  // the committee's attestation key for `fs_epoch`, and the previous epoch's
-  // committee signature over it. Both empty when the service delivered none.
+  // the committee's attestation key for `pool_epoch`, and the previous
+  // epoch's committee signature over it. Both empty when the service
+  // delivered none.
   //
-  //   epoch_entry_canonical = u8(1) || u32be(fs_epoch) || pk_att(256)
+  //   epoch_entry_canonical = u8(1) || u32be(pool_epoch) || pk_att(256)
   //                           || u8(len(dst)) || dst || u32be(start_wwd)
   //                           || members_hash(32) || prev_hash(32)
   //   digest                = keccak256(epoch_entry_canonical)
@@ -332,12 +373,13 @@ message BatchSeal {
   // `pk_att` is `fs_group_key` in the EIP-2537 G2 layout (`x.c0 || x.c1 ||
   // y.c0 || y.c1`, each limb 16 zero bytes then the 48-byte big-endian field
   // element); `epoch_entry_sig_prev` is BLS12-381 G1 in the EIP-2537 layout
-  // (128 bytes), the epoch `fs_epoch - 1` committee's threshold signature
+  // (128 bytes), the epoch `pool_epoch - 1` committee's threshold signature
   // over `digest`, hashed to G1 under that epoch's `dst`; empty for epoch 0.
   //
   // The enclave checked, before it settled the seal, that the bytes parse to an
-  // entry for `fs_epoch`, that `pk_att` is exactly `fs_group_key`, and that
-  // the fields the service echoed beside them agree. It did NOT verify
+  // entry for `pool_epoch`, that `pk_att` is exactly `fs_group_key` and its
+  // `dst` exactly `handle_dst`, and that the fields the service echoed beside
+  // them agree. It did NOT verify
   // `epoch_entry_sig_prev`, and neither field is signed by the enclave: the
   // statement's authenticity is the previous committee's signature, which
   // the L2 `FsEpochRegistry` verifies (`advance(SignedEpoch[])`, one
@@ -348,7 +390,7 @@ message BatchSeal {
   // received; the enclave's check is fail-fast for a broken service, not a
   // binding a verifier can lean on.
   //
-  // A submitter that finds the seal's `fs_epoch` above the registry's head
+  // A submitter that finds the seal's `pool_epoch` above the registry's head
   // has here what `advance` needs for this epoch, and asks the service
   // (`GetEpoch`) for the ones between.
   bytes epoch_entry_canonical = 14;
@@ -381,7 +423,11 @@ message BatchSettlement {
   // mismatch is caught before anything is submitted.
   net.pso.common.v1.Money certified_total = 3;
 
-  // The latest `worldwide_day` of the seals.
+  // The worldwide day (YYYYMMDD) the request named (RFC-0019):
+  // `ListTransactionsRequest.worldwide_day`, checked by the enclave against
+  // the request's window and cursor. No seal carries a day. A submitter
+  // treats a settlement whose day differs from the one it requested as a
+  // provider defect.
   uint64 worldwide_day = 4;
 
   // The sum of the seals' `count`.

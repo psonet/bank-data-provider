@@ -40,6 +40,7 @@ use bdp_core::integration::transaction::{
     TransactionStatus as DomainTransactionStatus,
 };
 use bdp_core::integration::types::{Currency as DomainCurrency, Money as DomainMoney};
+use bdp_core::integration::worldwide_day;
 use bdp_core::integration::TransactionSyncIntegration;
 use bdp_core::{consent::ConsentOperations, integration::transaction::After as DAfter};
 use bdp_exchange_rate::ExchangeRateSource;
@@ -54,7 +55,7 @@ use bdp_sync_prover::{
     EnclaveOperations, ReferenceEvidence, TeePlatform, TransactionSyncProver,
     MANIFEST_SCHEMA_VERSION,
 };
-use chrono::{MappedLocalTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, MappedLocalTime, TimeZone, Utc};
 use tracing::{info, warn};
 use volo_grpc::codegen::{mpsc, ReceiverStream};
 use volo_grpc::{BoxStream, Request, Response, Status};
@@ -81,6 +82,11 @@ type SyncPipeline<B, SS, T, HS, X, E> = TransactionSyncProver<
 type WrappedOrchestrator<C, B, SS, T, HS, X, E> =
     Arc<TransactionSyncOrchestrator<C, SyncPipeline<B, SS, T, HS, X, E>>>;
 
+/// How far a request's `end_timestamp` may lie after this provider's clock
+/// (RFC-0019 B5) when the deployment configures nothing else: one hour, for
+/// a submitter that starts a day shortly before the last time zone ends it.
+pub const DEFAULT_END_TIMESTAMP_TOLERANCE_SECS: u32 = 3_600;
+
 pub struct TransactionGrpcApi<C, B, SS, T, HS, X, E>
 where
     T: SyncCommitment + SyncCommitmentState,
@@ -89,6 +95,9 @@ where
     orchestrator: WrappedOrchestrator<C, B, SS, T, HS, X, E>,
     /// RFC-0012: set by the instance heartbeat; syncs are refused while set.
     quarantine: Quarantine,
+    /// RFC-0019 B5: how far `end_timestamp` may lie after this provider's
+    /// clock.
+    end_tolerance: Duration,
 }
 
 impl<C, B, SS, T, HS, X, E> TransactionGrpcApi<C, B, SS, T, HS, X, E>
@@ -100,6 +109,7 @@ where
         Self {
             orchestrator,
             quarantine: Quarantine::new(),
+            end_tolerance: Duration::seconds(i64::from(DEFAULT_END_TIMESTAMP_TOLERANCE_SECS)),
         }
     }
 
@@ -108,6 +118,83 @@ where
         self.quarantine = quarantine;
         self
     }
+
+    /// Refuse a request whose `end_timestamp` lies more than `secs` after
+    /// this provider's clock (RFC-0019 B5; the default is
+    /// [`DEFAULT_END_TIMESTAMP_TOLERANCE_SECS`]).
+    pub fn with_end_timestamp_tolerance_secs(mut self, secs: u32) -> Self {
+        self.end_tolerance = Duration::seconds(i64::from(secs));
+        self
+    }
+}
+
+/// Check a request's window against the day it names (RFC-0019 B1, B2, B5).
+///
+/// - **B1.** `worldwide_day` is a `YYYYMMDD` calendar date.
+/// - **B2.** `end_timestamp` is `(D+1) 00:00` in some UTC offset between
+///   −12:00 and +14:00, so it lies in `[D 10:00Z, (D+1) 12:00Z]`, and a first
+///   sync's start is exactly 24 hours before it: the window is local day D.
+/// - **B5.** `end_timestamp` is not more than `tolerance` after `now`: a day
+///   that has not ended is refused. `now` is the host's clock, so this is a
+///   sanity check only; nothing else rests on it.
+///
+/// The cursor's day (B3) is the adapter's to check: only it can read and
+/// authenticate its cursor.
+///
+/// # Errors
+///
+/// `INVALID_ARGUMENT` (`InvalidRequestError`) for B1 and B2,
+/// `FAILED_PRECONDITION` (`DayNotEndedError`, retryable) for B5.
+#[expect(
+    clippy::result_large_err,
+    reason = "volo_grpc::Status is the transport's own error type; \
+              boxing it here would only unbox at the `?`"
+)]
+fn check_day_window(
+    day: u64,
+    after: &DAfter,
+    end_timestamp: DateTime<Utc>,
+    now: DateTime<Utc>,
+    tolerance: Duration,
+) -> Result<(), Status> {
+    if day == 0 {
+        return Err(error::invalid_request("worldwide_day is required"));
+    }
+    let Some((first_end, last_end)) = worldwide_day::local_day_ends(day) else {
+        return Err(error::invalid_request(format!(
+            "worldwide_day {day} is not a YYYYMMDD calendar date"
+        )));
+    };
+    if end_timestamp < first_end || end_timestamp > last_end {
+        return Err(error::invalid_request(format!(
+            "end_timestamp {} does not end local day {day} in any UTC offset from -12:00 to \
+             +14:00: it must lie in [{}, {}]",
+            end_timestamp.to_rfc3339(),
+            first_end.to_rfc3339(),
+            last_end.to_rfc3339(),
+        )));
+    }
+    if let DAfter::StartDate(start) = after {
+        if *start != end_timestamp - Duration::hours(24) {
+            return Err(error::invalid_request(format!(
+                "a first sync reads one day: start_timestamp must be end_timestamp - 24h ({}), \
+                 not {}",
+                (end_timestamp - Duration::hours(24)).to_rfc3339(),
+                start.to_rfc3339(),
+            )));
+        }
+    }
+    if end_timestamp > now + tolerance {
+        // B1 passed: a calendar date fits a `u32`.
+        let worldwide_day = u32::try_from(day).unwrap_or(u32::MAX);
+        return Err(error::domain_error_to_status(DomainError::DayNotEnded {
+            worldwide_day,
+            end_timestamp,
+            provider_time: now,
+            tolerance_secs: tolerance.num_seconds(),
+        }));
+    }
+    Ok(())
 }
 
 /// Convert the reason a record carries no fingerprint onto the wire.
@@ -343,6 +430,16 @@ where
 
         let settlement_currency = settlement_currency_of(req.settlement_currency.inner())?;
 
+        // RFC-0019: the request names the day it settles under, and its
+        // window must be that day; the adapter checks the cursor's day.
+        check_day_window(
+            req.worldwide_day,
+            &after,
+            end_timestamp,
+            Utc::now(),
+            self.end_tolerance,
+        )?;
+
         let load = self
             .orchestrator
             .load_transactions(
@@ -350,6 +447,7 @@ where
                 account_id,
                 after,
                 end_timestamp,
+                req.worldwide_day,
                 settlement_currency,
             )
             .await
@@ -541,8 +639,8 @@ where
                             .iter()
                             .map(|seal| ProtoBatchSeal {
                                 seal_id: seal.seal_id.clone().into(),
-                                worldwide_day: seal.worldwide_day,
-                                fs_epoch: seal.fs_epoch,
+                                // RFC-0019: the claim pool, and the epoch whose
+                                // committee key certified it.
                                 pool_epoch: seal.pool_epoch,
                                 // RFC-0015: the committee key and tag the
                                 // enclave verified the handle under, as the
@@ -553,9 +651,9 @@ where
                                 // certified it.
                                 count: seal.count,
                                 f_fold: seal.f_fold.to_vec().into(),
-                                // The signing epoch's directory entry, as
-                                // the enclave checked it; empty when the
-                                // service delivered none.
+                                // The pool epoch's directory entry, as the
+                                // enclave checked it; empty when the service
+                                // delivered none.
                                 epoch_entry_canonical: seal
                                     .epoch_entry
                                     .as_ref()
@@ -739,8 +837,114 @@ fn proto_reference_evidence(evidence: &ReferenceEvidence) -> ProtoReferenceEvide
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::result_large_err,
+    reason = "the checks under test return volo_grpc::Status, the transport's own error type"
+)]
 mod tests {
     use super::*;
+    use crate::error::ProtoTypeUrl;
+    use crate::net::pso::sra::provider::common::v1::{DayNotEndedError, InvalidRequestError};
+    use pilota::pb::Message;
+
+    fn at(rfc3339: &str) -> DateTime<Utc> {
+        rfc3339.parse().expect("a valid instant")
+    }
+
+    const DAY: u64 = 20_260_910;
+
+    /// A cursor sync of `DAY` in UTC, checked at `now`.
+    fn check_at(end: &str, now: &str) -> Result<(), Status> {
+        check_day_window(
+            DAY,
+            &DAfter::Cursor("c".into()),
+            at(end),
+            at(now),
+            Duration::hours(1),
+        )
+    }
+
+    #[test]
+    fn a_window_that_is_local_day_d_in_any_offset_passes() {
+        // UTC+14 finishes the day first, UTC−12 last, UTC in between.
+        for end in [
+            "2026-09-10T10:00:00Z",
+            "2026-09-11T00:00:00Z",
+            "2026-09-11T05:45:00Z",
+            "2026-09-11T12:00:00Z",
+        ] {
+            assert!(check_at(end, "2026-09-12T00:00:00Z").is_ok(), "{end}");
+        }
+    }
+
+    #[test]
+    fn a_window_that_is_not_day_d_is_an_invalid_argument() {
+        for end in ["2026-09-10T09:59:59Z", "2026-09-11T12:00:01Z"] {
+            let status = check_at(end, "2026-09-12T00:00:00Z").expect_err(end);
+            assert_eq!(status.code(), volo_grpc::Code::InvalidArgument, "{end}");
+        }
+        for day in [0, 20_331, 20_260_931] {
+            let status = check_day_window(
+                day,
+                &DAfter::Cursor("c".into()),
+                at("2026-09-11T00:00:00Z"),
+                at("2026-09-12T00:00:00Z"),
+                Duration::hours(1),
+            )
+            .expect_err("not a day");
+            assert_eq!(status.code(), volo_grpc::Code::InvalidArgument, "{day}");
+        }
+    }
+
+    #[test]
+    fn a_first_sync_reads_exactly_one_day() {
+        let end = at("2026-09-11T00:00:00Z");
+        let now = at("2026-09-12T00:00:00Z");
+        let first = |start: &str| {
+            check_day_window(
+                DAY,
+                &DAfter::StartDate(at(start)),
+                end,
+                now,
+                Duration::hours(1),
+            )
+        };
+        assert!(first("2026-09-10T00:00:00Z").is_ok());
+        for start in ["2026-08-11T00:00:00Z", "2026-09-10T00:00:01Z"] {
+            let status = first(start).expect_err(start);
+            assert_eq!(status.code(), volo_grpc::Code::InvalidArgument, "{start}");
+        }
+    }
+
+    #[test]
+    fn a_day_that_has_not_ended_is_a_failed_precondition() {
+        let end = "2026-09-11T00:00:00Z";
+        // Within the tolerance of the provider's clock: a submitter starting
+        // the day shortly before the last zone ends it.
+        assert!(check_at(end, "2026-09-10T23:00:00Z").is_ok());
+        let status = check_at(end, "2026-09-10T22:59:59Z").expect_err("not ended");
+        assert_eq!(status.code(), volo_grpc::Code::FailedPrecondition);
+        let any = error::status_detail(&status).expect("a typed detail");
+        assert_eq!(any.type_url, DayNotEndedError::type_url());
+        let detail = DayNotEndedError::decode(Bytes::from(any.value)).expect("detail decodes");
+        assert_eq!(detail.worldwide_day, 20_260_910);
+        assert_eq!(
+            detail.end_timestamp.map(|t| t.seconds),
+            Some(at(end).timestamp())
+        );
+        assert_eq!(
+            detail.provider_time.map(|t| t.seconds),
+            Some(at("2026-09-10T22:59:59Z").timestamp())
+        );
+    }
+
+    /// B2 stays a generic request error: only B3 and B5 are typed.
+    #[test]
+    fn a_window_that_is_not_day_d_carries_an_invalid_request_detail() {
+        let status = check_at("2026-09-11T12:00:01Z", "2026-09-12T00:00:00Z").expect_err("not D");
+        let any = error::status_detail(&status).expect("a typed detail");
+        assert_eq!(any.type_url, InvalidRequestError::type_url());
+    }
 
     #[test]
     fn a_request_must_name_a_known_settlement_currency() {

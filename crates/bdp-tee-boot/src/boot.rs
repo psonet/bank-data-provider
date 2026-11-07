@@ -3,8 +3,9 @@
 //! [`boot_tee`] is what the four server binaries used to spell out by hand,
 //! each in its own copy: build the committee sealer (RFC-0015), build the
 //! enclave the `tee` section selects (RFC-0008, RFC-0009), serve the key to
-//! attested peers, install the store envelope keys (RFC-0010, RFC-0014),
-//! disclose the identity request and install the operator's registration
+//! attested peers, install the store envelope keys (RFC-0010, RFC-0014) and
+//! the sync cursors' MAC key (RFC-0019), disclose the identity request and
+//! install the operator's registration
 //! (design §10.3). What comes back is what a binary needs to assemble its
 //! prover: the enclave, the registration slot, the request signer the
 //! fingerprint stage and the seal source sign with, and the seal source.
@@ -17,6 +18,7 @@ use bdp_metrics::Metrics;
 use bdp_reference_rate::{ChainStore, CheckedExchangeRateSource, ReferenceRates};
 use bdp_store::wiring::NS_CONSENT_RECORDS;
 use bdp_store::{EnvelopeRuntime, SealStrategy, StoreKek, STORE_EPOCH_WRAP_LABEL, STORE_KEK_LABEL};
+use bdp_sync_adapter::cursor::{CursorKeys, CURSOR_MAC_LABEL};
 use bdp_sync_commitment_verkle::{install_srs_from_spec, SrsSpec};
 use bdp_sync_exchange_rate::TransactionSyncExchangeRate;
 use bdp_sync_fingerprint::{FingerprintSealer, TransactionSyncFingerprinter};
@@ -34,7 +36,8 @@ use crate::{
 
 /// What [`boot_tee`] produced.
 pub struct TeeBoot {
-    /// The enclave, IDENTITY report taken, envelope keys installed.
+    /// The enclave, IDENTITY report taken, envelope and cursor keys
+    /// installed.
     pub enclave: Arc<Box<dyn EnclaveOperations>>,
     /// The operator's registration of this enclave, installed when
     /// configured.
@@ -224,10 +227,18 @@ pub type BootedProver<B> = TransactionSyncProver<
 /// seal proposals are signed by the enclave, which is why the fingerprint
 /// stage is assembled after [`boot_tee`] has built it.
 ///
+/// `cursor_keys` is the slot the provider's integration issues and reads its
+/// sync cursors under (RFC-0019 B3); [`boot_tee`] installs the key.
+///
 /// Startup boundary: every failure here stops the process with an
 /// operator-facing message rather than serving under a state the operator
 /// did not ask for.
 #[allow(clippy::panic)] // startup boundary: a TEE that will not boot must stop the process
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the boot every provider binary shares: each input is a distinct piece of \
+              that binary's wiring"
+)]
 pub async fn boot_prover<B>(
     manifest: ProviderManifest,
     tee: &TeeConfig,
@@ -235,6 +246,7 @@ pub async fn boot_prover<B>(
     settlement: SettlementInputs<'_>,
     srs: &SrsSpec,
     envelope: &EnvelopeRuntime,
+    cursor_keys: &CursorKeys,
     inner: Arc<B>,
     metrics: Arc<Metrics>,
 ) -> Arc<BootedProver<B>> {
@@ -287,13 +299,6 @@ pub async fn boot_prover<B>(
         FingerprintClient::new(fingerprint)
             .expect("Failed to build fingerprint client from `fingerprint` config"),
     );
-    if fingerprint.exceeds_safe_age_window() {
-        warn!(
-            max_settlement_age_days = fingerprint.max_settlement_age_days,
-            "fingerprint.max_settlement_age_days exceeds the service's guaranteed window; \
-             pages containing a record settled late in an epoch will be rejected whole",
-        );
-    }
     let srs_digest = install_srs_from_spec(srs)
         .await
         .expect("Failed to install the KZG SRS from `commitment.srs`");
@@ -327,6 +332,7 @@ pub async fn boot_prover<B>(
         Arc::clone(&fingerprint_client),
         runtime_manifest,
         envelope,
+        cursor_keys,
     )
     .await
     .unwrap_or_else(|e| panic!("TEE boot failed: {e}"));
@@ -336,7 +342,6 @@ pub async fn boot_prover<B>(
         converter,
         fingerprint_client,
         boot.signer.clone(),
-        fingerprint.window(),
         Arc::clone(&metrics),
     ));
     Arc::new(boot.prover(fingerprinter, metrics))
@@ -350,7 +355,9 @@ pub async fn boot_prover<B>(
 /// `manifest`, the key-distribution listener for a clustered SEV-SNP member,
 /// the store envelope keys derived from the enclave secret and installed
 /// into `envelope` (the deployment key and the epoch wrap key; the epoch
-/// rows are loaded and today's created), the identity request for `cli
+/// rows are loaded and today's created), the sync cursors' MAC key derived
+/// the same way and installed into `cursor_keys` (RFC-0019 B3), the
+/// identity request for `cli
 /// attester sign`, and the configured registration, which must certify
 /// this exact enclave.
 pub async fn boot_tee(
@@ -359,6 +366,7 @@ pub async fn boot_tee(
     fingerprint_client: Arc<FingerprintClient>,
     manifest: RuntimeManifest,
     envelope: &EnvelopeRuntime,
+    cursor_keys: &CursorKeys,
 ) -> Result<TeeBoot, BootError> {
     let sealer = committee_sealer(fingerprint, fingerprint_client)?;
 
@@ -375,6 +383,7 @@ pub async fn boot_tee(
     let ops: &dyn EnclaveOperations = &**enclave;
 
     install_store_envelope(tee, &enclave, envelope).await?;
+    install_cursor_key(ops, cursor_keys)?;
 
     // The identity request an operator signs with `attester sign` (design
     // §10.3 step 3): everything the registration must cover.
@@ -438,11 +447,7 @@ pub async fn boot_tee(
     Ok(TeeBoot {
         enclave,
         registration,
-        seal_source: Arc::new(CommitteeSealSource::new(
-            sealer,
-            signer.clone(),
-            fingerprint.window().future_skew_secs,
-        )),
+        seal_source: Arc::new(CommitteeSealSource::new(sealer, signer.clone())),
         signer,
     })
 }
@@ -471,6 +476,25 @@ fn committee_sealer(
         fingerprint.attester,
         fingerprint.seal_attempts,
     )))
+}
+
+/// RFC-0019 B3: every sync cursor carries the day of the sync that issued
+/// it, under a MAC key derived from the enclave secret at the RFC-0010
+/// derivation point, so the submitter can neither forge nor alter one.
+/// Installed before the first request, like the envelope keys; the
+/// integrations were built with the empty slot.
+fn install_cursor_key(
+    enclave: &dyn EnclaveOperations,
+    cursor_keys: &CursorKeys,
+) -> Result<(), BootError> {
+    let key = enclave
+        .derive_key(CURSOR_MAC_LABEL)
+        .map_err(|e| BootError::CursorKey(e.to_string()))?;
+    cursor_keys
+        .install(key)
+        .map_err(|e| BootError::CursorKey(e.to_string()))?;
+    info!("Sync cursor key installed (RFC-0019)");
+    Ok(())
 }
 
 /// RFC-0010 / RFC-0014: the store's envelope keys are derived from the
@@ -512,4 +536,66 @@ async fn install_store_envelope(
         "Store envelope enabled (RFC-0010, RFC-0014)",
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use bdp_tee_local::{LocalEnclave, SealingKey};
+
+    fn enclave() -> LocalEnclave {
+        LocalEnclave::new(
+            SealingKey::new([0x5E; 32]),
+            RuntimeManifest {
+                provider: "test".into(),
+                build_profile: BuildProfile::Release,
+                effective_base_url: "https://example.test".into(),
+                provider_environment: "production".into(),
+                bank_identifier_scheme: "bic".into(),
+                credential_id: "cred".into(),
+                sealing_key_is_zero: false,
+                peer_measurements: Vec::new(),
+                srs_digest: [0u8; 32],
+                jurisdiction: String::new(),
+                upstream_pins: Vec::new(),
+                exchange_rate_endpoint: String::new(),
+                exchange_rate_pins: Vec::new(),
+                reference_sources: Vec::new(),
+                max_deviation_bps: 500,
+                reference_mode: ReferenceMode::Warn,
+                lookback_days: 10,
+            },
+        )
+        .expect("a non-zero sealing key")
+    }
+
+    /// RFC-0019 B3: boot fills the integrations' empty slot with the key
+    /// the enclave derives under `CURSOR_MAC_LABEL`; the slot takes one key
+    /// only.
+    #[test]
+    fn test_the_cursor_key_is_the_enclaves_and_installed_once() {
+        let enclave = enclave();
+        let derived = enclave.derive_key(CURSOR_MAC_LABEL).expect("derives");
+        let slot = CursorKeys::empty();
+        install_cursor_key(&enclave, &slot).expect("installs");
+
+        let expected = CursorKeys::installed(derived);
+        assert_eq!(
+            slot.tag(b"domain:", b"data").expect("installed"),
+            expected.tag(b"domain:", b"data").expect("installed")
+        );
+        assert_ne!(
+            slot.tag(b"domain:", b"data").expect("installed"),
+            CursorKeys::installed([0x5E; 32])
+                .tag(b"domain:", b"data")
+                .expect("installed"),
+            "the derived key, not the sealing key"
+        );
+
+        assert!(matches!(
+            install_cursor_key(&enclave, &slot),
+            Err(BootError::CursorKey(_))
+        ));
+    }
 }

@@ -12,12 +12,15 @@
 //!     ([`NotConsumption`](NotFingerprinted::NotConsumption),
 //!     [`Cancelled`](NotFingerprinted::Cancelled),
 //!     [`ZeroAmount`](NotFingerprinted::ZeroAmount),
-//!     [`NotSettleable`](NotFingerprinted::NotSettleable)), or it cannot be
-//!     sent without costing the whole page its fingerprints (the window and
-//!     currency checks). The service rejects a claim batch *whole*, so one
-//!     unsendable record must never reach it.
+//!     [`NotSettleable`](NotFingerprinted::NotSettleable)), it is not this
+//!     sync's to claim (not settled, or settled after the request's end), or
+//!     no party can fingerprint it consistently (the currency check).
 //!   - **After the call** — the network answered, and its answer was not a
-//!     claim for this batch.
+//!     claim for this batch: another party holds the record, or the service
+//!     refused the record's key epoch as past its retention (RFC-0019),
+//!     which it does per record while claiming the rest of the page. A
+//!     refusal of an epoch *ahead* of the service's is not a reason a record
+//!     goes unclaimed: it fails the request ([`fails_the_request`]).
 //!
 //! A record filtered before the call is one no party should claim, so filtering
 //! it is not a loss: it leaves the record free of a claim that would never
@@ -26,8 +29,7 @@
 use chrono::{DateTime, Utc};
 
 use bdp_fingerprint::eligibility::Ineligible;
-use bdp_fingerprint::eligibility::Window;
-use bdp_fingerprint::{DedupVerdict, FingerprintRequestItem, Unsendable};
+use bdp_fingerprint::{ClaimRefusal, DedupVerdict, FingerprintRequestItem, Unsendable};
 use bdp_integration::transaction::{Transaction, TransactionStatus};
 use bdp_integration::types::Money;
 use bdp_sync_exchange_rate::{NotConverted, Settlement};
@@ -62,12 +64,16 @@ pub enum NotFingerprinted {
     /// posted is not settled even where its provider already stamps a date on
     /// it. Resolves once the provider posts the record.
     NotSettled,
-    /// Dated further ahead than the permitted clock skew. Resolves once local
-    /// time reaches it.
+    /// Settled after the request's `end_timestamp` (RFC-0019 B4). Resolves
+    /// through a later day's sync, which the adapter keeps the record for.
+    /// Decided before the call only: a record the service refuses as in an
+    /// epoch ahead of its own fails the request instead
+    /// ([`fails_the_request`]).
     FutureDated,
-    /// Settled longer ago than the deduplication window allows. The epoch key
-    /// is destroyed, so this record's fingerprint is not computable by anyone,
-    /// ever — no later delivery recovers it.
+    /// The service refused the record's key epoch as past its retention
+    /// (`CLAIM_REFUSAL_EPOCH_EXPIRED`). The epoch key is destroyed, so this
+    /// record's fingerprint is not computable by anyone, ever — no later
+    /// delivery recovers it.
     SettledTooLongAgo,
     /// The currency is not one the deduplication network knows, so no party
     /// can fingerprint the record consistently.
@@ -127,7 +133,11 @@ impl NotFingerprinted {
         match verdict {
             claimed if claimed.is_claimed() => None,
             DedupVerdict::Duplicate => Some(Self::ClaimedElsewhere),
-            // `NotRun`, or a verdict this build does not know. The service gave
+            // The service's per-record rule, by its consensus clock (RFC-0019).
+            DedupVerdict::Refused(ClaimRefusal::EpochExpired) => Some(Self::SettledTooLongAgo),
+            // `NotRun`, a refusal or a verdict this build does not know — or
+            // an epoch ahead, which the stage fails the request on before it
+            // reads any record's outcome (`fails_the_request`). The service gave
             // no usable answer, which is not the same as another party holding
             // the record — reporting it as though it were would tell a consumer
             // something about other participants that never happened.
@@ -140,7 +150,6 @@ impl From<Ineligible> for NotFingerprinted {
     fn from(reason: Ineligible) -> Self {
         match reason {
             Ineligible::NotSettled => Self::NotSettled,
-            Ineligible::TooOld { .. } => Self::SettledTooLongAgo,
             Ineligible::FutureDated { .. } => Self::FutureDated,
         }
     }
@@ -153,6 +162,22 @@ impl From<Unsendable> for NotFingerprinted {
             Unsendable::UnsupportedCurrency { .. } => Self::UnsupportedCurrency,
         }
     }
+}
+
+/// Whether a verdict fails the whole request instead of leaving its record
+/// unclaimed: the service refused the record's key epoch as ahead of its own
+/// (`CLAIM_REFUSAL_EPOCH_AHEAD`, RFC-0019).
+///
+/// No record this stage sends can be ahead of a service that is keeping
+/// time: none settled after the request's end is sent (B4), that end lies at
+/// most the provider's tolerance past its clock (B5), and the service is
+/// dealt the next epoch's key `rollover_lead_days` before that epoch opens.
+/// So the refusal says the service's applied time lags by about a week, not
+/// that the record is early. Leaving the record unclaimed would let the
+/// cursor move past it and lose it for good; failing the request retryably
+/// keeps it for the retry, which claims it once the service catches up.
+pub(crate) fn fails_the_request(verdict: DedupVerdict) -> bool {
+    matches!(verdict, DedupVerdict::Refused(ClaimRefusal::EpochAhead))
 }
 
 /// A record ready to be claimed: what the service is sent, and the amount
@@ -170,15 +195,12 @@ pub struct ClaimRequest {
 ///
 /// `settlement` is the exchange-rate stage's verdict on the record
 /// (RFC-0017): only a record with a settlement amount is claimed, and that
-/// amount is what the claim carries. `now` is supplied by the caller so a whole page is judged
-/// against a single instant: the settlement window is time-dependent, and a
-/// page evaluated across a day boundary would otherwise apply two different
-/// cut-offs.
+/// amount is what the claim carries. `end_timestamp` is the request's: a
+/// record settled after it is not claimed (RFC-0019 B4).
 pub fn request_for(
     record: Option<&Transaction>,
     settlement: Result<&Settlement, NotConverted>,
-    now: DateTime<Utc>,
-    window: Window,
+    end_timestamp: DateTime<Utc>,
 ) -> Result<ClaimRequest, NotFingerprinted> {
     let tx = record.ok_or(NotFingerprinted::NoRecord)?;
 
@@ -216,14 +238,13 @@ pub fn request_for(
         tx.amount.base,
         tx.amount.atto,
         tx.settlement_date,
-        now,
-        window,
+        end_timestamp,
     )
     .map_err(NotFingerprinted::from)?;
 
     // Last, so the more specific reasons above keep their identity — a
-    // record settled too long ago has no fingerprint whatever its amount,
-    // and that is what a consumer should hear. A record belongs in a
+    // record settled after the request's end has no fingerprint whatever its
+    // amount, and that is what a consumer should hear. A record belongs in a
     // settlement batch only when it was settled: one the stage below left
     // without an amount is not claimed. `NoRecord` and `NotConsumption`
     // were turned away above under this stage's own names.
@@ -295,8 +316,7 @@ mod tests {
     fn a_removal_has_no_record_to_claim() {
         let now = Utc::now();
         assert_eq!(
-            request_for(None, settled(), now, Window::default())
-                .expect_err("a removal has no record"),
+            request_for(None, settled(), now).expect_err("a removal has no record"),
             NotFingerprinted::NoRecord
         );
     }
@@ -311,7 +331,7 @@ mod tests {
         );
 
         assert_eq!(
-            request_for(Some(&record), settled(), now, Window::default()).expect_err("cancelled"),
+            request_for(Some(&record), settled(), now).expect_err("cancelled"),
             NotFingerprinted::Cancelled
         );
     }
@@ -326,8 +346,7 @@ mod tests {
         );
 
         assert_eq!(
-            request_for(Some(&record), settled(), now, Window::default())
-                .expect_err("nothing to settle"),
+            request_for(Some(&record), settled(), now).expect_err("nothing to settle"),
             NotFingerprinted::ZeroAmount
         );
     }
@@ -341,7 +360,7 @@ mod tests {
             Some(now - Duration::days(1)),
         );
 
-        assert!(request_for(Some(&record), settled(), now, Window::default()).is_ok());
+        assert!(request_for(Some(&record), settled(), now).is_ok());
     }
 
     #[test]
@@ -357,8 +376,7 @@ mod tests {
         );
 
         assert_eq!(
-            request_for(Some(&pending), settled(), now, Window::default())
-                .expect_err("not posted yet"),
+            request_for(Some(&pending), settled(), now).expect_err("not posted yet"),
             NotFingerprinted::NotSettled,
             "claiming a record before it posts strands it: posting does not change \
              the fingerprint, so the delivery that posts it loses first-claim to \
@@ -372,7 +390,7 @@ mod tests {
             money(12, 0),
             Some(now - Duration::days(1)),
         );
-        assert!(request_for(Some(&posted), settled(), now, Window::default()).is_ok());
+        assert!(request_for(Some(&posted), settled(), now).is_ok());
     }
 
     #[test]
@@ -388,8 +406,7 @@ mod tests {
         );
 
         assert_eq!(
-            request_for(Some(&unknown), settled(), now, Window::default())
-                .expect_err("not known to be posted"),
+            request_for(Some(&unknown), settled(), now).expect_err("not known to be posted"),
             NotFingerprinted::NotSettled
         );
     }
@@ -403,8 +420,7 @@ mod tests {
             Some(now - Duration::days(1)),
         );
 
-        let request =
-            request_for(Some(&record), settled(), now, Window::default()).expect("claimable");
+        let request = request_for(Some(&record), settled(), now).expect("claimable");
         assert_eq!(request.item.item_id(), "tx-1");
     }
 
@@ -419,21 +435,28 @@ mod tests {
             None,
         );
         assert_eq!(
-            request_for(Some(&undated), settled(), now, Window::default())
-                .expect_err("no settlement date"),
+            request_for(Some(&undated), settled(), now).expect_err("no settlement date"),
             NotFingerprinted::NotSettled
         );
 
+        let later = tx(
+            TransactionStatus::TransactionStatusPosted,
+            money(12, 0),
+            Some(now + Duration::seconds(1)),
+        );
+        assert_eq!(
+            request_for(Some(&later), settled(), now).expect_err("after the request's end"),
+            NotFingerprinted::FutureDated
+        );
+
+        // Age is the service's per-record rule (RFC-0019): an old record is
+        // sent, and the service refuses its epoch if it is past retention.
         let ancient = tx(
             TransactionStatus::TransactionStatusPosted,
             money(12, 0),
             Some(now - Duration::days(400)),
         );
-        assert_eq!(
-            request_for(Some(&ancient), settled(), now, Window::default())
-                .expect_err("outside the window"),
-            NotFingerprinted::SettledTooLongAgo
-        );
+        assert!(request_for(Some(&ancient), settled(), now).is_ok());
     }
 
     #[test]
@@ -466,6 +489,36 @@ mod tests {
         assert_eq!(
             NotFingerprinted::from_verdict(DedupVerdict::Duplicate),
             Some(NotFingerprinted::ClaimedElsewhere)
+        );
+    }
+
+    /// RFC-0019: the service's per-record refusal of an expired epoch
+    /// arrives under the reason a consumer already acts on, and is no claim.
+    /// An epoch ahead is no reason a record goes unclaimed: it fails the
+    /// request, and nothing else does.
+    #[test]
+    fn a_refused_epoch_is_named_for_what_it_means() {
+        assert_eq!(
+            NotFingerprinted::from_verdict(DedupVerdict::Refused(ClaimRefusal::EpochExpired)),
+            Some(NotFingerprinted::SettledTooLongAgo)
+        );
+        assert!(fails_the_request(DedupVerdict::Refused(
+            ClaimRefusal::EpochAhead
+        )));
+        for verdict in [
+            DedupVerdict::First,
+            DedupVerdict::Idempotent,
+            DedupVerdict::Duplicate,
+            DedupVerdict::NotRun,
+            DedupVerdict::Refused(ClaimRefusal::EpochExpired),
+            DedupVerdict::Refused(ClaimRefusal::Unknown(9)),
+            DedupVerdict::Unknown(42),
+        ] {
+            assert!(!fails_the_request(verdict), "{verdict:?}");
+        }
+        assert_eq!(
+            NotFingerprinted::from_verdict(DedupVerdict::Refused(ClaimRefusal::Unknown(9))),
+            Some(NotFingerprinted::ServiceError)
         );
     }
 
@@ -515,8 +568,7 @@ mod tests {
             NotConverted::NoQuoteInstant,
         ] {
             assert_eq!(
-                request_for(Some(&record), Err(reason), now, Window::default())
-                    .expect_err("no amount, no claim"),
+                request_for(Some(&record), Err(reason), now).expect_err("no amount, no claim"),
                 NotFingerprinted::NotSettleable,
                 "{reason:?}"
             );
@@ -535,8 +587,7 @@ mod tests {
             Some(now - Duration::days(1)),
         );
         let settled = settled_in(Currency::UsDollar);
-        let request =
-            request_for(Some(&record), Ok(&settled), now, Window::default()).expect("claimable");
+        let request = request_for(Some(&record), Ok(&settled), now).expect("claimable");
         assert_eq!(request.amount, settled.amount);
         assert_eq!(request.amount.currency, Currency::UsDollar);
     }
@@ -547,20 +598,15 @@ mod tests {
     #[test]
     fn a_more_specific_reason_wins_over_not_settleable() {
         let now = Utc::now();
-        let ancient = tx(
+        let later = tx(
             TransactionStatus::TransactionStatusPosted,
             money(12, 0),
-            Some(now - Duration::days(400)),
+            Some(now + Duration::days(1)),
         );
         assert_eq!(
-            request_for(
-                Some(&ancient),
-                Err(NotConverted::RateUnchecked),
-                now,
-                Window::default()
-            )
-            .expect_err("outside the window"),
-            NotFingerprinted::SettledTooLongAgo
+            request_for(Some(&later), Err(NotConverted::RateUnchecked), now)
+                .expect_err("after the request's end"),
+            NotFingerprinted::FutureDated
         );
         let non_consumption = Transaction::new(
             "tx-2".to_string(),
@@ -577,8 +623,7 @@ mod tests {
             request_for(
                 Some(&non_consumption),
                 Err(NotConverted::NotConsumption),
-                now,
-                Window::default()
+                now
             )
             .expect_err("not consumption"),
             NotFingerprinted::NotConsumption

@@ -28,7 +28,7 @@ pub use boot::{
     boot_prover, boot_tee, upstream_pins, BootedProver, BootedRateSource, ProviderManifest,
     SettlementInputs, TeeBoot,
 };
-pub use config::{TeeConfig, TeeConfigError, TeePlatformKind};
+pub use config::{SyncDayConfig, TeeConfig, TeeConfigError, TeePlatformKind};
 
 /// Why the TEE did not boot. Every variant is a startup failure: the
 /// binary stops rather than serving under a state it did not ask for.
@@ -60,6 +60,10 @@ pub enum BootError {
     /// A store envelope key could not be derived.
     #[error("failed to derive the store envelope keys from the enclave: {0}")]
     EnvelopeKey(#[source] EnclaveError),
+    /// RFC-0019: the sync cursors' MAC key could not be derived, or was
+    /// installed already.
+    #[error("failed to install the sync cursor key from the enclave: {0}")]
+    CursorKey(String),
     /// The store envelope could not be activated (keys installed, epoch
     /// rows loaded).
     #[error("failed to activate the store envelope (tee.store_envelope): {0}")]

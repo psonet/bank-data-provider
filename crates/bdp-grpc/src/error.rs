@@ -20,11 +20,13 @@
 //! );
 //! ```
 
+use crate::google::protobuf::Timestamp;
 use crate::net::pso::common::v1::OperationError;
 use crate::net::pso::sra::provider::common::v1::{
     file_descriptor_proto_errors, BankIdentifierUnavailableError, ConsentFeatureNotSupportedError,
-    ConsentNotFoundError, InvalidConsentStatus, InvalidRequestError, OperationNotSupportedError,
-    PendingConsentExists, ReauthorizationRequired,
+    ConsentNotFoundError, DayNotEndedError, InvalidConsentStatus, InvalidRequestError,
+    OperationNotSupportedError, PendingConsentExists, ReauthorizationRequired,
+    WorldwideDayNotAfterCursorError,
 };
 use bdp_core::integration::error::DomainError;
 use pilota::pb::descriptor::DescriptorProto;
@@ -70,6 +72,15 @@ fn declared_grpc_code(descriptor: &DescriptorProto) -> Option<Code> {
         .filter(|code| !matches!(code, Code::Ok | Code::Unknown))
 }
 
+/// An instant as a `google.protobuf.Timestamp`.
+fn timestamp_of(at: chrono::DateTime<chrono::Utc>) -> Timestamp {
+    Timestamp {
+        seconds: at.timestamp(),
+        nanos: i32::try_from(at.timestamp_subsec_nanos()).unwrap_or_default(),
+        _unknown_fields: Default::default(),
+    }
+}
+
 pub fn domain_error_to_status(err: DomainError) -> Status {
     match err {
         DomainError::PendingConsentExists {
@@ -113,6 +124,36 @@ pub fn domain_error_to_status(err: DomainError) -> Status {
             };
             build_status_typed(&message, &detail)
         }
+        // RFC-0019 B3: not retryable; the cursor holder moves on to a later
+        // day.
+        DomainError::WorldwideDayNotAfterCursor {
+            ref consent_id,
+            cursor_day,
+            requested_day,
+        } => build_status_typed(
+            &err.to_string(),
+            &WorldwideDayNotAfterCursorError {
+                consent_id: FastStr::from(consent_id.clone()),
+                cursor_day,
+                requested_day,
+                ..Default::default()
+            },
+        ),
+        // RFC-0019 B5: retryable once the day has ended.
+        DomainError::DayNotEnded {
+            worldwide_day,
+            end_timestamp,
+            provider_time,
+            ..
+        } => build_status_typed(
+            &err.to_string(),
+            &DayNotEndedError {
+                worldwide_day,
+                end_timestamp: Some(timestamp_of(end_timestamp)),
+                provider_time: Some(timestamp_of(provider_time)),
+                ..Default::default()
+            },
+        ),
         DomainError::NotSupported { message } => {
             let detail = OperationNotSupportedError {
                 message: FastStr::from(message.clone()),
@@ -264,6 +305,11 @@ impl_typed_error!(
     file_descriptor_proto_errors
 );
 impl_typed_error!(BankIdentifierUnavailableError, file_descriptor_proto_errors);
+impl_typed_error!(
+    WorldwideDayNotAfterCursorError,
+    file_descriptor_proto_errors
+);
+impl_typed_error!(DayNotEndedError, file_descriptor_proto_errors);
 
 /// Builds a `volo_grpc::Status` whose `grpc-status-details-bin` trailer is a
 /// `google.rpc.Status` carrying the typed error detail as its one
@@ -436,6 +482,55 @@ mod tests {
             BankIdentifierUnavailableError::grpc_code(),
             Code::FailedPrecondition
         );
+        assert_eq!(
+            WorldwideDayNotAfterCursorError::grpc_code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(DayNotEndedError::grpc_code(), Code::FailedPrecondition);
+    }
+
+    /// RFC-0019 B3: the submitter reads the refusal from the typed detail,
+    /// with both days, rather than from the message.
+    #[test]
+    fn a_day_not_after_the_cursor_is_a_typed_invalid_argument() {
+        let status = domain_error_to_status(DomainError::WorldwideDayNotAfterCursor {
+            consent_id: "consent-1".into(),
+            cursor_day: 20_260_910,
+            requested_day: 20_260_909,
+        });
+        assert_eq!(status.code(), Code::InvalidArgument);
+
+        let any = status_detail(&status).expect("status carries a typed detail");
+        assert_eq!(any.type_url, WorldwideDayNotAfterCursorError::type_url());
+        let detail = WorldwideDayNotAfterCursorError::decode(Bytes::from(any.value))
+            .expect("detail decodes");
+        assert_eq!(detail.consent_id, "consent-1");
+        assert_eq!(detail.cursor_day, 20_260_910);
+        assert_eq!(detail.requested_day, 20_260_909);
+    }
+
+    /// RFC-0019 B5: a day that has not ended is a typed precondition, with
+    /// the two instants it was judged on.
+    #[test]
+    fn a_day_not_ended_is_a_typed_failed_precondition() {
+        let end = chrono::DateTime::from_timestamp(1_789_084_800, 0).expect("an instant");
+        let now = chrono::DateTime::from_timestamp(1_789_077_600, 5).expect("an instant");
+        let status = domain_error_to_status(DomainError::DayNotEnded {
+            worldwide_day: 20_260_910,
+            end_timestamp: end,
+            provider_time: now,
+            tolerance_secs: 3_600,
+        });
+        assert_eq!(status.code(), Code::FailedPrecondition);
+
+        let any = status_detail(&status).expect("status carries a typed detail");
+        assert_eq!(any.type_url, DayNotEndedError::type_url());
+        let detail = DayNotEndedError::decode(Bytes::from(any.value)).expect("detail decodes");
+        assert_eq!(detail.worldwide_day, 20_260_910);
+        let end_ts = detail.end_timestamp.expect("end_timestamp");
+        assert_eq!((end_ts.seconds, end_ts.nanos), (1_789_084_800, 0));
+        let now_ts = detail.provider_time.expect("provider_time");
+        assert_eq!((now_ts.seconds, now_ts.nanos), (1_789_077_600, 5));
     }
 
     #[test]

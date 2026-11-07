@@ -1,97 +1,158 @@
 //! Compact binary cursor encoding for Plaid transaction sync.
 //!
 //! The cursor carries the Plaid `/transactions/sync` cursor as an opaque
-//! byte string with a scope hash for consent/account binding and a
-//! truncated HMAC-SHA256 tag for tamper detection.
+//! byte string with a scope hash for consent/account binding, the worldwide
+//! day of the sync that issued it, and a truncated HMAC-SHA256 tag under the
+//! enclave-held cursor key.
 //!
 //! ## Wire format
 //!
 //! ```text
-//! base58( scope_hash_8bytes || plaid_cursor_utf8_bytes || hmac_tag_16bytes )
+//! base58( scope_hash_8bytes || worldwide_day_4bytes || plaid_cursor_utf8_bytes || hmac_tag_16bytes )
 //! ```
 //!
 //! - `scope_hash` (u64 LE, 8 bytes): hash of `consent_id || "|" || account_id`
-//! - `plaid_cursor` (variable bytes): raw Plaid sync cursor as UTF-8
-//! - `hmac_tag` (16 bytes): truncated HMAC-SHA256 over the data portion
+//! - `worldwide_day` (u32 LE, 4 bytes): the `YYYYMMDD` day of the sync that
+//!   issued the cursor (RFC-0019 B3)
+//! - `plaid_cursor` (variable bytes): raw Plaid sync cursor as UTF-8; empty
+//!   means "from the beginning of the changelog". In place of an empty one,
+//!   a cursor may carry a start bound instead: `0x00 || start_secs (i64 LE)
+//!   || start_nanos (u32 LE)`. A Plaid cursor never starts with a NUL byte.
+//! - `hmac_tag` (16 bytes): truncated HMAC-SHA256 over the data portion,
+//!   under the key the enclave derives (`bdp_sync_adapter::cursor::CursorKeys`)
 //!
-//! This mirrors the compact binary format used by the Yapily cursor
-//! (`bdp-yapily::cursor`), avoiding JSON serialization overhead and
-//! double-encoding.
+//! The start bound is the `start_timestamp` of the first sync that issued
+//! the cursor before Plaid gave it any cursor: one whose first page held only
+//! changes settled after its end (RFC-0019 B4). The next sync reads the
+//! changelog from its beginning, as that first sync did, so it filters by
+//! the same lower bound.
+//!
+//! A request must name a later day than its cursor carries, so a cursor
+//! chain settles at most one sync per day; the tag is what keeps the
+//! submitter from writing another day into it.
 
+use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use bdp_integration::error::DomainError;
+use bdp_sync_adapter::cursor::{ensure_later_day, CursorKeys, TAG_SIZE};
 
 type HmacSha256 = Hmac<Sha256>;
 
 /// Length of the scope hash in bytes (u64 LE).
 const SCOPE_HASH_SIZE: usize = 8;
 
-/// Length of the truncated HMAC tag in bytes.
-const HMAC_TAG_SIZE: usize = 16;
+/// Length of the worldwide day in bytes (u32 LE).
+const DAY_SIZE: usize = 4;
 
-/// Minimum cursor byte length: scope_hash + at least 1 byte cursor + HMAC.
-const MIN_CURSOR_BYTES: usize = SCOPE_HASH_SIZE + 1 + HMAC_TAG_SIZE;
+/// Minimum cursor byte length: scope_hash + day + HMAC (the Plaid cursor
+/// may be empty).
+const MIN_CURSOR_BYTES: usize = SCOPE_HASH_SIZE + DAY_SIZE + TAG_SIZE;
 
-/// Static HMAC key for cursor signing.
-///
-/// In a production system this would be derived from the TEE sealing key.
-/// For now, a static key is sufficient since cursor tampering only risks
-/// a scope validation error (defense-in-depth).
-const CURSOR_HMAC_KEY: &[u8] = b"plaid-cursor-integrity-key-v1";
+/// Marks a payload that carries a start bound in place of a Plaid cursor.
+const START_BOUND_MARKER: u8 = 0x00;
 
-/// Compact cursor state carrying the Plaid sync cursor and a scope hash.
+/// Length of a start-bound payload: marker + seconds (i64 LE) + nanoseconds
+/// (u32 LE).
+const START_BOUND_SIZE: usize = 1 + 8 + 4;
+
+/// This provider's label under the enclave-held cursor key.
+const CURSOR_DOMAIN: &[u8] = b"bdp-plaid-cursor:";
+
+/// The key the scope hash is computed under. Public: it is in the source,
+/// and a hash needs no secret.
+const SCOPE_HASH_KEY: &[u8] = b"plaid-cursor-integrity-key-v1";
+
+/// Compact cursor state carrying the Plaid sync cursor, a scope hash and the
+/// day of the sync that issued it.
 ///
 /// Unlike the JSON-based predecessor, this struct does not store the full
 /// consent_id/account_id strings — only their hash. The full strings are
 /// validated via [`validate_scope`](Self::validate_scope) at the call site.
 #[derive(Debug, Clone)]
 pub(crate) struct PlaidCursorState {
-    /// The Plaid `/transactions/sync` cursor (opaque string).
+    /// The Plaid `/transactions/sync` cursor (opaque string); empty for the
+    /// beginning of the changelog.
     pub plaid_cursor: String,
     /// Hash of `consent_id || "|" || account_id`.
     pub scope_hash: u64,
+    /// The `YYYYMMDD` day of the sync that issued the cursor.
+    pub worldwide_day: u32,
+    /// The lower bound a sync from the beginning of the changelog filters by,
+    /// carried only with an empty `plaid_cursor` (see the module docs).
+    pub start_bound: Option<DateTime<Utc>>,
 }
 
 impl PlaidCursorState {
     /// Create a new cursor state from consent and account identifiers.
-    pub fn new_from_consent(plaid_cursor: String, consent_id: &str, account_id: &str) -> Self {
+    pub fn new_from_consent(
+        plaid_cursor: String,
+        consent_id: &str,
+        account_id: &str,
+        worldwide_day: u32,
+    ) -> Self {
         Self {
             plaid_cursor,
             scope_hash: compute_scope_hash(consent_id, account_id),
+            worldwide_day,
+            start_bound: None,
         }
     }
 
-    /// Encode the cursor state into a compact base58 string.
-    ///
-    /// Layout: `scope_hash (8) || plaid_cursor (N) || hmac_tag (16)`
-    pub fn encode(&self) -> String {
-        let cursor_bytes = self.plaid_cursor.as_bytes();
-        let data_size = SCOPE_HASH_SIZE + cursor_bytes.len();
-
-        let mut buf = Vec::with_capacity(data_size + HMAC_TAG_SIZE);
-        buf.extend_from_slice(&self.scope_hash.to_le_bytes());
-        buf.extend_from_slice(cursor_bytes);
-
-        let mut mac =
-            HmacSha256::new_from_slice(CURSOR_HMAC_KEY).expect("HMAC key length is valid");
-        mac.update(&buf[..data_size]);
-        let tag = mac.finalize().into_bytes();
-        buf.extend_from_slice(&tag[..HMAC_TAG_SIZE]);
-
-        b58::encode(&buf)
+    /// A cursor that resumes from the beginning of the changelog and filters
+    /// by `start`: issued by a first sync that holds back everything it read
+    /// before Plaid gave it a cursor.
+    pub fn from_start(
+        start: DateTime<Utc>,
+        consent_id: &str,
+        account_id: &str,
+        worldwide_day: u32,
+    ) -> Self {
+        Self {
+            start_bound: Some(start),
+            ..Self::new_from_consent(String::new(), consent_id, account_id, worldwide_day)
+        }
     }
 
-    /// Decode and verify a base58-encoded cursor string.
+    /// The Plaid cursor to resume from, or `None` for the beginning.
+    pub fn resume_from(&self) -> Option<String> {
+        Some(self.plaid_cursor.clone()).filter(|c| !c.is_empty())
+    }
+
+    /// Encode the cursor state into a compact base58 string, tagged under the
+    /// enclave-held key.
     ///
-    /// Returns an error if the encoding is invalid, the HMAC tag does
-    /// not verify, or the embedded cursor is not valid UTF-8.
-    pub fn decode(encoded: &str) -> Result<Self, DomainError> {
+    /// Layout: `scope_hash (8) || worldwide_day (4) || plaid_cursor (N) || hmac_tag (16)`,
+    /// with the start bound in place of an empty `plaid_cursor` when it has
+    /// one.
+    pub fn encode(&self, keys: &CursorKeys) -> Result<String, DomainError> {
+        let cursor_bytes = self.plaid_cursor.as_bytes();
+        let mut buf = Vec::with_capacity(MIN_CURSOR_BYTES + cursor_bytes.len());
+        buf.extend_from_slice(&self.scope_hash.to_le_bytes());
+        buf.extend_from_slice(&self.worldwide_day.to_le_bytes());
+        match self.start_bound {
+            Some(start) if cursor_bytes.is_empty() => {
+                buf.push(START_BOUND_MARKER);
+                buf.extend_from_slice(&start.timestamp().to_le_bytes());
+                buf.extend_from_slice(&start.timestamp_subsec_nanos().to_le_bytes());
+            }
+            _ => buf.extend_from_slice(cursor_bytes),
+        }
+        let tag = keys.tag(CURSOR_DOMAIN, &buf)?;
+        buf.extend_from_slice(&tag);
+        Ok(b58::encode(&buf))
+    }
+
+    /// Decode and authenticate a base58-encoded cursor string tagged under
+    /// the enclave-held key.
+    ///
+    /// Returns an error if the encoding is invalid, the cursor is too short,
+    /// the tag does not verify, or the embedded cursor is not valid UTF-8.
+    pub fn decode(encoded: &str, keys: &CursorKeys) -> Result<Self, DomainError> {
         let bytes = b58::decode(encoded).map_err(|_| DomainError::InvalidCursor {
             message: "cursor is not valid base58".into(),
         })?;
-
         if bytes.len() < MIN_CURSOR_BYTES {
             return Err(DomainError::InvalidCursor {
                 message: format!(
@@ -101,39 +162,50 @@ impl PlaidCursorState {
                 ),
             });
         }
+        let data_end = bytes.len() - TAG_SIZE;
+        keys.verify(CURSOR_DOMAIN, &bytes[..data_end], &bytes[data_end..])?;
+        Self::parse(&bytes[..data_end])
+    }
 
-        let data_end = bytes.len() - HMAC_TAG_SIZE;
-
-        // Verify HMAC before extracting any data
-        let mut mac =
-            HmacSha256::new_from_slice(CURSOR_HMAC_KEY).expect("HMAC key length is valid");
-        mac.update(&bytes[..data_end]);
-        let computed_tag = mac.finalize().into_bytes();
-
-        if computed_tag[..HMAC_TAG_SIZE] != bytes[data_end..] {
-            return Err(DomainError::InvalidCursor {
-                message: "cursor HMAC verification failed".into(),
-            });
-        }
-
-        // Extract scope hash (first 8 bytes)
+    fn parse(data: &[u8]) -> Result<Self, DomainError> {
         let scope_hash = u64::from_le_bytes(
-            bytes[..SCOPE_HASH_SIZE]
+            data[..SCOPE_HASH_SIZE]
                 .try_into()
                 .expect("slice is exactly 8 bytes"),
         );
-
-        // Extract plaid cursor (middle bytes, between scope_hash and HMAC)
+        let worldwide_day = u32::from_le_bytes(
+            data[SCOPE_HASH_SIZE..SCOPE_HASH_SIZE + DAY_SIZE]
+                .try_into()
+                .expect("slice is exactly 4 bytes"),
+        );
+        let payload = &data[SCOPE_HASH_SIZE + DAY_SIZE..];
+        if payload.first() == Some(&START_BOUND_MARKER) {
+            let start = (payload.len() == START_BOUND_SIZE)
+                .then(|| {
+                    let secs = i64::from_le_bytes(payload[1..9].try_into().expect("8 bytes"));
+                    let nanos = u32::from_le_bytes(payload[9..13].try_into().expect("4 bytes"));
+                    DateTime::from_timestamp(secs, nanos)
+                })
+                .flatten()
+                .ok_or_else(|| DomainError::InvalidCursor {
+                    message: "cursor start bound is malformed".into(),
+                })?;
+            return Ok(Self {
+                plaid_cursor: String::new(),
+                scope_hash,
+                worldwide_day,
+                start_bound: Some(start),
+            });
+        }
         let plaid_cursor =
-            std::str::from_utf8(&bytes[SCOPE_HASH_SIZE..data_end]).map_err(|_| {
-                DomainError::InvalidCursor {
-                    message: "cursor payload is not valid UTF-8".into(),
-                }
+            std::str::from_utf8(payload).map_err(|_| DomainError::InvalidCursor {
+                message: "cursor payload is not valid UTF-8".into(),
             })?;
-
         Ok(Self {
             plaid_cursor: plaid_cursor.to_string(),
             scope_hash,
+            worldwide_day,
+            start_bound: None,
         })
     }
 
@@ -141,15 +213,22 @@ impl PlaidCursorState {
     pub fn validate_scope(&self, consent_id: &str, account_id: &str) -> bool {
         self.scope_hash == compute_scope_hash(consent_id, account_id)
     }
+
+    /// Refuse a request of `consent_id` whose day is not later than this
+    /// cursor's (RFC-0019 B3).
+    pub fn ensure_before(&self, consent_id: &str, request_day: u64) -> Result<(), DomainError> {
+        ensure_later_day(consent_id, self.worldwide_day, request_day)
+    }
 }
 
 /// Compute a deterministic scope hash from consent_id and account_id.
 ///
-/// Uses HMAC-SHA256 (keyed on [`CURSOR_HMAC_KEY`]) truncated to `u64`
+/// Uses HMAC-SHA256 (keyed on [`SCOPE_HASH_KEY`]) truncated to `u64`
 /// for determinism across process restarts. A separator byte prevents
-/// collisions between `("ab", "cd")` and `("a", "bcd")`.
+/// collisions between `("ab", "cd")` and `("a", "bcd")`. A hash, not an
+/// integrity tag: its key may be public.
 pub(crate) fn compute_scope_hash(consent_id: &str, account_id: &str) -> u64 {
-    let mut mac = HmacSha256::new_from_slice(CURSOR_HMAC_KEY).expect("HMAC key length is valid");
+    let mut mac = HmacSha256::new_from_slice(SCOPE_HASH_KEY).expect("HMAC key length is valid");
     mac.update(consent_id.as_bytes());
     mac.update(b"|");
     mac.update(account_id.as_bytes());
@@ -159,9 +238,17 @@ pub(crate) fn compute_scope_hash(consent_id: &str, account_id: &str) -> u64 {
     ])
 }
 
+/// The key every test cursor is issued and read under.
+#[cfg(test)]
+pub(crate) fn test_keys() -> CursorKeys {
+    CursorKeys::installed([0x5C; 32])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DAY: u32 = 20_260_910;
 
     #[test]
     fn test_encode_decode_roundtrip() {
@@ -169,22 +256,47 @@ mod tests {
             "CAESJXdFWHpHN0o0YkFIMzR4SnlCQnF6Zm5sUERiNW1LNmlQNEI=".into(),
             "consent-123",
             "account-456",
+            DAY,
         );
 
-        let encoded = state.encode();
-        let decoded = PlaidCursorState::decode(&encoded).unwrap();
+        let encoded = state.encode(&test_keys()).unwrap();
+        let decoded = PlaidCursorState::decode(&encoded, &test_keys()).unwrap();
 
         assert_eq!(decoded.plaid_cursor, state.plaid_cursor);
         assert_eq!(decoded.scope_hash, state.scope_hash);
+        assert_eq!(decoded.worldwide_day, DAY);
         assert!(decoded.validate_scope("consent-123", "account-456"));
     }
 
     #[test]
-    fn test_encode_is_deterministic() {
-        let state = PlaidCursorState::new_from_consent("cursor-x".into(), "consent-1", "account-2");
+    fn test_an_empty_plaid_cursor_resumes_from_the_beginning() {
+        let state = PlaidCursorState::new_from_consent(String::new(), "c-1", "a-1", DAY);
+        let decoded =
+            PlaidCursorState::decode(&state.encode(&test_keys()).unwrap(), &test_keys()).unwrap();
+        assert_eq!(decoded.resume_from(), None);
+        assert_eq!(decoded.worldwide_day, DAY);
+        assert_eq!(decoded.start_bound, None);
+    }
 
-        let a = state.encode();
-        let b = state.encode();
+    #[test]
+    fn test_a_start_bound_travels_in_place_of_an_empty_plaid_cursor() {
+        let start = DateTime::from_timestamp(1_789_000_000, 123_456_789).unwrap();
+        let state = PlaidCursorState::from_start(start, "c-1", "a-1", DAY);
+        let decoded =
+            PlaidCursorState::decode(&state.encode(&test_keys()).unwrap(), &test_keys()).unwrap();
+        assert_eq!(decoded.resume_from(), None);
+        assert_eq!(decoded.start_bound, Some(start));
+        assert_eq!(decoded.worldwide_day, DAY);
+        assert!(decoded.validate_scope("c-1", "a-1"));
+    }
+
+    #[test]
+    fn test_encode_is_deterministic() {
+        let state =
+            PlaidCursorState::new_from_consent("cursor-x".into(), "consent-1", "account-2", DAY);
+
+        let a = state.encode(&test_keys()).unwrap();
+        let b = state.encode(&test_keys()).unwrap();
         assert_eq!(a, b);
     }
 
@@ -196,9 +308,10 @@ mod tests {
             plaid_cursor.into(),
             "15549173-460b-434c-ae50-2198ba23cd9a",
             "NKjeBxg47wTRmnyzKKd3s41WVq6wD9Cy1PbJD",
+            DAY,
         );
 
-        let encoded = state.encode();
+        let encoded = state.encode(&test_keys()).unwrap();
         // Should be significantly smaller than the old JSON-based format (~367 chars)
         assert!(
             encoded.len() < 250,
@@ -209,46 +322,91 @@ mod tests {
 
     #[test]
     fn test_decode_tampered_payload_fails() {
-        let state = PlaidCursorState::new_from_consent("cursor-x".into(), "consent-1", "account-2");
-        let encoded = state.encode();
+        let state =
+            PlaidCursorState::new_from_consent("cursor-x".into(), "consent-1", "account-2", DAY);
+        let encoded = state.encode(&test_keys()).unwrap();
 
-        // Tamper with the encoded string (flip a character)
-        let mut chars: Vec<char> = encoded.chars().collect();
-        // Flip a character in the middle (away from base58 encoding edges)
-        let mid = chars.len() / 2;
-        chars[mid] = if chars[mid] == 'A' { 'B' } else { 'A' };
-        let tampered: String = chars.into_iter().collect();
+        // Tamper with the day, and with the Plaid cursor.
+        for byte in [9, 14] {
+            let mut bytes = b58::decode(&encoded).unwrap();
+            bytes[byte] ^= 0x01;
+            assert!(PlaidCursorState::decode(&b58::encode(&bytes), &test_keys()).is_err());
+        }
+    }
 
-        assert!(PlaidCursorState::decode(&tampered).is_err());
+    #[test]
+    fn test_another_key_verifies_nothing() {
+        let state =
+            PlaidCursorState::new_from_consent("cursor-x".into(), "consent-1", "account-2", DAY);
+        let encoded = state.encode(&test_keys()).unwrap();
+        let other = CursorKeys::installed([0x5D; 32]);
+        assert!(PlaidCursorState::decode(&encoded, &other).is_err());
+        assert!(matches!(
+            PlaidCursorState::new_from_consent("c".into(), "c-1", "a-1", DAY)
+                .encode(&CursorKeys::empty()),
+            Err(DomainError::Internal { .. })
+        ));
     }
 
     #[test]
     fn test_decode_invalid_encoding_fails() {
         // Not valid base58
-        assert!(PlaidCursorState::decode("!!!invalid!!!").is_err());
+        assert!(PlaidCursorState::decode("!!!invalid!!!", &test_keys()).is_err());
         // Empty string
-        assert!(PlaidCursorState::decode("").is_err());
+        assert!(PlaidCursorState::decode("", &test_keys()).is_err());
         // Too short (valid base58 but fewer than MIN_CURSOR_BYTES)
-        assert!(PlaidCursorState::decode("1111").is_err());
+        assert!(PlaidCursorState::decode("1111", &test_keys()).is_err());
+    }
+
+    /// A cursor tagged under anything but the enclave-held key, such as
+    /// one carrying no day under a key compiled into the source, is an
+    /// invalid cursor: there is no other format to fall back to.
+    #[test]
+    fn test_a_cursor_not_tagged_under_the_enclave_key_is_invalid() {
+        let mut buf = compute_scope_hash("c-1", "a-2").to_le_bytes().to_vec();
+        buf.extend_from_slice(b"plaid-cursor-abc");
+        let mut mac = HmacSha256::new_from_slice(SCOPE_HASH_KEY).expect("valid key");
+        mac.update(&buf);
+        buf.extend_from_slice(&mac.finalize().into_bytes()[..TAG_SIZE]);
+        let err = PlaidCursorState::decode(&b58::encode(&buf), &test_keys())
+            .expect_err("not this enclave's tag");
+        assert!(matches!(err, DomainError::InvalidCursor { .. }), "{err}");
+    }
+
+    #[test]
+    fn test_a_request_must_name_a_later_day() {
+        let state = PlaidCursorState::new_from_consent("c".into(), "c-1", "a-1", DAY);
+        assert!(state.ensure_before("c-1", u64::from(DAY) + 1).is_ok());
+        assert!(matches!(
+            state.ensure_before("c-1", u64::from(DAY)),
+            Err(DomainError::WorldwideDayNotAfterCursor {
+                cursor_day: DAY,
+                requested_day: DAY,
+                ..
+            })
+        ));
     }
 
     #[test]
     fn test_validate_scope_correct() {
-        let state = PlaidCursorState::new_from_consent("cursor".into(), "consent-1", "account-2");
+        let state =
+            PlaidCursorState::new_from_consent("cursor".into(), "consent-1", "account-2", DAY);
 
         assert!(state.validate_scope("consent-1", "account-2"));
     }
 
     #[test]
     fn test_validate_scope_wrong_consent() {
-        let state = PlaidCursorState::new_from_consent("cursor".into(), "consent-1", "account-2");
+        let state =
+            PlaidCursorState::new_from_consent("cursor".into(), "consent-1", "account-2", DAY);
 
         assert!(!state.validate_scope("consent-wrong", "account-2"));
     }
 
     #[test]
     fn test_validate_scope_wrong_account() {
-        let state = PlaidCursorState::new_from_consent("cursor".into(), "consent-1", "account-2");
+        let state =
+            PlaidCursorState::new_from_consent("cursor".into(), "consent-1", "account-2", DAY);
 
         assert!(!state.validate_scope("consent-1", "account-wrong"));
     }

@@ -145,10 +145,6 @@ pub struct Metrics {
     /// `unavailable` (the sync failed for a retry), `invalid_amount`,
     /// `handle_invalid`, `epoch_entry_invalid`, `committee_error`.
     pub prover_seals_total: Family<OutcomeLabel, Counter>,
-    /// Seals whose committee-stated `worldwide_day` cannot date the batch
-    /// (RFC-0015): `not_a_date`, `out_of_span`. The seal is still made; this
-    /// is the alerting signal.
-    pub prover_seal_day_mismatches_total: Family<ReasonLabel, Counter>,
     /// Attester signatures asked of a remote signer, by outcome: `ok`, or
     /// `error` for a request that produced no usable signature.
     pub attester_signer_requests_total: Family<OutcomeLabel, Counter>,
@@ -159,14 +155,16 @@ pub struct Metrics {
     // ── Fingerprint Stage ───────────────────────────────────────────────
     /// Page-level fingerprinting outcomes: `ok`, or the failure's label.
     ///
-    /// A failure costs the page its fingerprints but never the sync, so a
-    /// non-zero rate here is a coverage signal rather than an availability one.
+    /// A retryable failure, or a record refused as in a key epoch ahead of
+    /// the service's (`refused_epoch_ahead`, RFC-0019), fails the sync for a
+    /// retry; any other failure costs the page its fingerprints but not the
+    /// sync.
     pub fingerprint_pages_total: Family<OutcomeLabel, Counter>,
     /// Per-record fingerprinting outcomes: `delivered`, or why not.
     ///
     /// The `delivered` share against the total is the fingerprint-coverage
-    /// ratio. It is expected to be *low* during a first historical sync, where
-    /// most records are older than the fingerprint window.
+    /// ratio. `too_old` is a record the service refused as settled in a key
+    /// epoch it has already erased (`CLAIM_REFUSAL_EPOCH_EXPIRED`, RFC-0019).
     ///
     /// This is also where the reasons a record carried no fingerprint stay
     /// distinguishable — the wire does not distinguish them. `duplicate` in
@@ -178,10 +176,13 @@ pub struct Metrics {
     pub fingerprint_records_total: Family<OutcomeLabel, Counter>,
     /// Per-page fingerprint-service call time (seconds)
     pub fingerprint_call_duration_seconds: Histogram,
-    /// Deduplication verdicts the service reported (first/duplicate/idempotent).
+    /// Per-record verdicts the service reported: `first`, `duplicate`,
+    /// `idempotent`, `not_run`, `unknown`, or a refusal
+    /// (`refused_epoch_expired`, `refused_epoch_ahead`, `refused_unknown`).
     ///
-    /// Observed only — the deduplication plane is not authoritative yet, so
-    /// nothing branches on these.
+    /// Counted before the stage acts on them: a `refused_epoch_ahead`
+    /// verdict fails the sync for a retry (RFC-0019); every other verdict
+    /// decides only what its own record carries.
     pub fingerprint_dedup_verdicts_total: Family<OutcomeLabel, Counter>,
 
     // ── Exchange-Rate Stage ─────────────────────────────────────────────
@@ -362,13 +363,6 @@ impl Metrics {
             "prover_seals",
             "Batch seal outcomes per claimed batch (RFC-0015)",
             prover_seals_total.clone(),
-        );
-
-        let prover_seal_day_mismatches_total = Family::<ReasonLabel, Counter>::default();
-        registry.register(
-            "prover_seal_day_mismatches",
-            "Seals whose committee-stated worldwide_day cannot date the batch (RFC-0015)",
-            prover_seal_day_mismatches_total.clone(),
         );
 
         let attester_signer_requests_total = Family::<OutcomeLabel, Counter>::default();
@@ -671,7 +665,6 @@ impl Metrics {
             prover_signature_duration_seconds,
             prover_attestations_total,
             prover_seals_total,
-            prover_seal_day_mismatches_total,
             attester_signer_requests_total,
             attester_signer_duration_seconds,
             prover_attestation_duration_seconds,

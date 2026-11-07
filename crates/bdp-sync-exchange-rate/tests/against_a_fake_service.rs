@@ -136,6 +136,7 @@ fn first_page(quote: Currency) -> LoadingOptions<ConversionBatchInfo<TestBatchIn
         batch_info: ConversionBatchInfo::try_from_after(After::StartDate(at(0, 0)))
             .expect("fresh session"),
         end_timestamp: Utc::now(),
+        worldwide_day: bdp_integration::worldwide_day::utc_day_ending_at(Utc::now()),
         settlement_currency: quote,
         processing_version: Default::default(),
         bank_identifier: None,
@@ -152,6 +153,7 @@ fn next_page(
     LoadingOptions {
         batch_info,
         end_timestamp: Utc::now(),
+        worldwide_day: bdp_integration::worldwide_day::utc_day_ending_at(Utc::now()),
         settlement_currency: quote,
         processing_version: Default::default(),
         bank_identifier: None,

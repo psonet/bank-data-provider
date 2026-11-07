@@ -4,6 +4,8 @@
 //! `TransactionSyncOrchestrator`) return `Result<T, DomainError>`. The gRPC
 //! wrapper layer maps `DomainError` variants to typed gRPC error details.
 
+use chrono::{DateTime, Utc};
+
 use crate::consent::ConsentStatus;
 
 /// Domain-level error shared across consent, account, and transaction services.
@@ -39,6 +41,36 @@ pub enum DomainError {
     /// The request parameters are invalid.
     #[error("{message}")]
     InvalidRequest { message: String },
+
+    /// The request's `worldwide_day` is not after the day its cursor was
+    /// issued for (RFC-0019 B3): a cursor chain settles at most one sync per
+    /// day. Days are `YYYYMMDD`. Retrying the same request cannot succeed,
+    /// so this maps to gRPC `INVALID_ARGUMENT`.
+    #[error(
+        "the cursor of consent {consent_id} was issued by the sync of worldwide day \
+         {cursor_day}; a request from it must name a later day than {cursor_day}, \
+         not {requested_day}"
+    )]
+    WorldwideDayNotAfterCursor {
+        consent_id: String,
+        cursor_day: u32,
+        requested_day: u32,
+    },
+
+    /// The request's `end_timestamp` lies more than the provider's tolerance
+    /// after its own clock (RFC-0019 B5): the day it names has not ended.
+    /// The same request succeeds once it has, so this maps to gRPC
+    /// `FAILED_PRECONDITION` and is retryable.
+    #[error(
+        "worldwide_day {worldwide_day} has not ended: end_timestamp {end_timestamp} is more \
+         than {tolerance_secs}s after this provider's clock ({provider_time})"
+    )]
+    DayNotEnded {
+        worldwide_day: u32,
+        end_timestamp: DateTime<Utc>,
+        provider_time: DateTime<Utc>,
+        tolerance_secs: i64,
+    },
 
     /// The user must re-authorize the consent at the institution.
     ///
@@ -196,6 +228,17 @@ mod tests {
             },
             DomainError::InvalidRequest {
                 message: "bad".into(),
+            },
+            DomainError::WorldwideDayNotAfterCursor {
+                consent_id: "c".into(),
+                cursor_day: 20_260_910,
+                requested_day: 20_260_910,
+            },
+            DomainError::DayNotEnded {
+                worldwide_day: 20_260_910,
+                end_timestamp: DateTime::UNIX_EPOCH,
+                provider_time: DateTime::UNIX_EPOCH,
+                tolerance_secs: 3_600,
             },
             DomainError::ReauthorizationRequired {
                 consent_id: "c".into(),

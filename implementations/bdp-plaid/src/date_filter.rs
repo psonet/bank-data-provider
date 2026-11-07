@@ -41,8 +41,23 @@
 //! 4. Return the filtered in-range changes with the re-call cursor as the
 //!    outgoing cursor (`Finished` state).
 //!
-//! If there are no more pages (last page), no re-call is needed — the cursor
-//! is already at the end of the changelog.
+//! The last page is no exception: a post-end change there is held back the
+//! same way, so the next day's sync reads it (RFC-0019 B4: nothing settled
+//! after the request's end is claimed, and the adapter keeps it for the next
+//! sync). Only a page with no post-end change leaves the cursor at the end
+//! of what it read.
+//!
+//! A page whose changes are all after the end needs no re-call: the cursor
+//! stays where the page started. On a first sync that is the beginning of
+//! the changelog, before Plaid has given any cursor, so the cursor issued
+//! carries the first sync's `start_date` instead, and the next sync, which
+//! reads the changelog from the beginning again, filters by it.
+//!
+//! # The cursor carries the day (RFC-0019 B3)
+//!
+//! The outgoing cursor carries the worldwide day the request named, under
+//! the enclave-held cursor key, and an incoming cursor is authenticated and
+//! required to carry an earlier day before anything is fetched.
 //!
 //! # `Removed` pass-through
 //!
@@ -65,6 +80,7 @@ use bdp_integration::transaction::{After, Cursor, Transaction, TransactionChange
 use bdp_integration::{
     BatchInfo, BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration,
 };
+use bdp_sync_adapter::cursor::{cursor_day, CursorKeys};
 
 use crate::client::PlaidClient;
 use crate::cursor::{compute_scope_hash, PlaidCursorState};
@@ -85,9 +101,16 @@ pub struct FilterBatchInfo {
     pub plaid_cursor: Option<String>,
     /// Hash of `consent_id || "|" || account_id`. Zero for initial sync.
     pub scope_hash: u64,
-    /// Start date for filtering (only set during initial load via
-    /// `After::StartDate`; `None` for cursor-based incremental syncs).
+    /// Start date for filtering: set during initial load via
+    /// `After::StartDate`, and from a cursor that carries a start bound
+    /// because it still resumes from the beginning of the changelog; `None`
+    /// for other cursor-based incremental syncs.
     pub start_date: Option<DateTime<Utc>>,
+    /// The request's cursor, not yet authenticated: the batch state is built
+    /// before the filter, which holds the cursor key, sees the request. The
+    /// first page decodes it under that key, checks its scope and its day,
+    /// and fills `plaid_cursor`, `scope_hash` and `start_date` from it.
+    pub incoming_cursor: Option<String>,
 }
 
 impl BatchInfo for FilterBatchInfo {
@@ -97,15 +120,14 @@ impl BatchInfo for FilterBatchInfo {
                 plaid_cursor: None,
                 scope_hash: 0,
                 start_date: Some(date),
+                incoming_cursor: None,
             }),
-            After::Cursor(cursor) => {
-                let state = PlaidCursorState::decode(&cursor)?;
-                Ok(FilterBatchInfo {
-                    plaid_cursor: Some(state.plaid_cursor),
-                    scope_hash: state.scope_hash,
-                    start_date: None,
-                })
-            }
+            After::Cursor(cursor) => Ok(FilterBatchInfo {
+                plaid_cursor: None,
+                scope_hash: 0,
+                start_date: None,
+                incoming_cursor: Some(cursor),
+            }),
         }
     }
 }
@@ -122,12 +144,19 @@ impl BatchInfo for FilterBatchInfo {
 /// boundary.
 pub struct PlaidDateRangeFilter {
     client: Arc<PlaidClient>,
+    /// The enclave-held key the sync cursors are tagged under (RFC-0019 B3),
+    /// installed at boot.
+    cursor_keys: CursorKeys,
 }
 
 impl PlaidDateRangeFilter {
-    /// Create a new date-range filter wrapping the given Plaid client.
-    pub fn new(client: Arc<PlaidClient>) -> Self {
-        Self { client }
+    /// Create a new date-range filter wrapping the given Plaid client,
+    /// issuing and reading cursors under `cursor_keys`.
+    pub fn new(client: Arc<PlaidClient>, cursor_keys: CursorKeys) -> Self {
+        Self {
+            client,
+            cursor_keys,
+        }
     }
 }
 
@@ -146,13 +175,33 @@ impl TransactionSyncIntegration for PlaidDateRangeFilter {
         Output = Result<ChangeBatch<Self::Change, Self::BatchInfo, Self::Summary>, DomainError>,
     > + Send {
         let client = Arc::clone(&self.client);
+        let cursor_keys = self.cursor_keys.clone();
         let consent_id = consent_id.to_string();
         let account_id = account_id.to_string();
         let consent_token = consent_token.to_string();
 
         async move {
-            let batch_info = options.batch_info;
+            let mut batch_info = options.batch_info;
             let end_timestamp = options.end_timestamp;
+            let worldwide_day = options.worldwide_day;
+
+            // The request's cursor: one this enclave issued, for this
+            // consent and account, by the sync of an earlier day (RFC-0019
+            // B3). Checked before anything is fetched.
+            if let Some(incoming) = batch_info.incoming_cursor.take() {
+                let state = PlaidCursorState::decode(&incoming, &cursor_keys)?;
+                if !state.validate_scope(&consent_id, &account_id) {
+                    return Err(DomainError::InvalidCursor {
+                        message: "Cursor scope does not match request (consent_id/account_id)"
+                            .into(),
+                    });
+                }
+                state.ensure_before(&consent_id, worldwide_day)?;
+                batch_info.plaid_cursor = state.resume_from();
+                batch_info.scope_hash = state.scope_hash;
+                batch_info.start_date = state.start_bound;
+            }
+            let day = cursor_day(worldwide_day)?;
             let start_date = batch_info.start_date;
 
             // Validate cursor scope (same as PlaidIntegration)
@@ -245,42 +294,74 @@ impl TransactionSyncIntegration for PlaidDateRangeFilter {
                 "post_end_count ({post_end_count}) must not exceed raw_total ({raw_total})",
             );
 
-            // 3. Determine pagination state with re-call if needed
-            if post_end_count > 0 && sync_response.has_more {
-                // Re-call with reduced count to position cursor before
-                // post-end changes
-                // Safe: boundary_count is in [1, SYNC_PAGE_COUNT] which fits i32.
-                let boundary_count = i32::try_from(raw_total.saturating_sub(post_end_count).max(1))
-                    .expect("boundary count fits in i32 (bounded by SYNC_PAGE_COUNT)");
-
-                warn!(
-                    post_end_count,
-                    raw_total, boundary_count, "Date boundary hit, re-calling with reduced count",
-                );
-
-                let re_call = client
-                    .transactions_sync(
-                        &consent_token,
-                        batch_info.plaid_cursor.as_deref(),
-                        Some(boundary_count),
-                    )
-                    .await
-                    .map_err(|e| {
-                        if e.is_item_login_required() {
-                            DomainError::ReauthorizationRequired {
-                                consent_id: consent_id.clone(),
-                            }
-                        } else {
-                            plaid_to_domain(e)
+            // 3. Determine pagination state with re-call if needed. A post-end
+            //    change is held back on any page, the last one included: the
+            //    next day's sync reads it (RFC-0019 B4).
+            if post_end_count > 0 {
+                let boundary = raw_total.saturating_sub(post_end_count);
+                let state = if boundary == 0 {
+                    // Every change of the page is after the end: the cursor
+                    // stays where this page started.
+                    warn!(
+                        post_end_count,
+                        raw_total, "Date boundary at the page start, keeping the incoming cursor",
+                    );
+                    match (batch_info.plaid_cursor.clone(), start_date) {
+                        (Some(resume), _) => PlaidCursorState::new_from_consent(
+                            resume,
+                            &consent_id,
+                            &account_id,
+                            day,
+                        ),
+                        // The beginning of the changelog, before Plaid gave
+                        // this account any cursor: the next sync reads it
+                        // from there again, so it carries this sync's start
+                        // bound and filters as this one does.
+                        (None, Some(start)) => {
+                            PlaidCursorState::from_start(start, &consent_id, &account_id, day)
                         }
-                    })?;
+                        (None, None) => PlaidCursorState::new_from_consent(
+                            String::new(),
+                            &consent_id,
+                            &account_id,
+                            day,
+                        ),
+                    }
+                } else {
+                    // Re-call with reduced count to position cursor before
+                    // post-end changes
+                    // Safe: boundary is in [1, SYNC_PAGE_COUNT] which fits i32.
+                    let boundary_count = i32::try_from(boundary)
+                        .expect("boundary count fits in i32 (bounded by SYNC_PAGE_COUNT)");
 
-                let cursor = PlaidCursorState::new_from_consent(
-                    re_call.next_cursor,
-                    &consent_id,
-                    &account_id,
-                )
-                .encode();
+                    warn!(
+                        post_end_count,
+                        raw_total,
+                        boundary_count,
+                        "Date boundary hit, re-calling with reduced count",
+                    );
+
+                    let resume = client
+                        .transactions_sync(
+                            &consent_token,
+                            batch_info.plaid_cursor.as_deref(),
+                            Some(boundary_count),
+                        )
+                        .await
+                        .map_err(|e| {
+                            if e.is_item_login_required() {
+                                DomainError::ReauthorizationRequired {
+                                    consent_id: consent_id.clone(),
+                                }
+                            } else {
+                                plaid_to_domain(e)
+                            }
+                        })?
+                        .next_cursor;
+                    PlaidCursorState::new_from_consent(resume, &consent_id, &account_id, day)
+                };
+
+                let cursor = state.encode(&cursor_keys)?;
 
                 Ok(ChangeBatch {
                     changes,
@@ -294,6 +375,7 @@ impl TransactionSyncIntegration for PlaidDateRangeFilter {
                         plaid_cursor: Some(sync_response.next_cursor),
                         scope_hash: compute_scope_hash(&consent_id, &account_id),
                         start_date,
+                        incoming_cursor: None,
                     }),
                 })
             } else {
@@ -302,8 +384,9 @@ impl TransactionSyncIntegration for PlaidDateRangeFilter {
                     sync_response.next_cursor,
                     &consent_id,
                     &account_id,
+                    day,
                 )
-                .encode();
+                .encode(&cursor_keys)?;
 
                 Ok(ChangeBatch {
                     changes,
@@ -326,7 +409,8 @@ fn is_past_end(tx: &Transaction, end_timestamp: DateTime<Utc>) -> bool {
 /// Returns `true` if the transaction's settlement date is strictly
 /// before `start_date`. Transactions with no settlement date pass
 /// through (not filtered). Returns `false` when `start_date` is
-/// `None` (cursor-based incremental sync).
+/// `None` (a cursor-based incremental sync whose cursor carries no start
+/// bound).
 fn is_before_start(tx: &Transaction, start_date: Option<DateTime<Utc>>) -> bool {
     match start_date {
         Some(start) => tx.settlement_date.is_some_and(|d| d < start),
@@ -342,6 +426,7 @@ mod tests {
     use bdp_integration::types::{Currency, Money};
 
     use super::*;
+    use crate::cursor::test_keys;
 
     // -- Fixtures ---------------------------------------------------------
 
@@ -480,60 +565,297 @@ mod tests {
         assert!(info.plaid_cursor.is_none());
         assert_eq!(info.scope_hash, 0);
         assert_eq!(info.start_date, Some(start));
+        assert!(info.incoming_cursor.is_none());
     }
 
     #[test]
-    fn test_filter_batch_info_from_cursor_roundtrip() {
-        // Encode a PlaidCursorState, wrap it in After::Cursor, and verify
-        // that try_from_after decodes the plaid_cursor string correctly.
-        let plaid_cursor_value = "plaid-cursor-xyz-abc-123".to_string();
-        let state = PlaidCursorState::new_from_consent(
-            plaid_cursor_value.clone(),
+    fn test_filter_batch_info_holds_the_cursor_until_the_filter_checks_it() {
+        // The batch state is built before the filter, which holds the cursor
+        // key, sees the request: the cursor travels unread to the first page.
+        let encoded = PlaidCursorState::new_from_consent(
+            "plaid-cursor-xyz-abc-123".to_string(),
             "consent-1",
             "account-1",
-        );
-        let encoded = state.encode();
-        let after = After::Cursor(encoded);
+            20_260_910,
+        )
+        .encode(&test_keys())
+        .unwrap();
+        let info = FilterBatchInfo::try_from_after(After::Cursor(encoded.clone()))
+            .expect("Cursor is carried");
 
-        let info = FilterBatchInfo::try_from_after(after).expect("Cursor should decode");
-
-        assert_eq!(
-            info.plaid_cursor.as_deref(),
-            Some(plaid_cursor_value.as_str()),
-            "decoded plaid_cursor must match the original",
-        );
+        assert_eq!(info.incoming_cursor.as_deref(), Some(encoded.as_str()));
+        assert!(info.plaid_cursor.is_none());
         // Cursor-based incremental syncs carry no start_date.
         assert!(info.start_date.is_none());
-        // scope_hash must be non-zero (derived from consent+account).
-        assert_ne!(info.scope_hash, 0);
     }
 
-    #[test]
-    fn test_filter_batch_info_cursor_scope_hash_matches_consent() {
-        // The scope_hash embedded in the decoded FilterBatchInfo must equal
-        // compute_scope_hash for the same consent_id and account_id.
-        let state = PlaidCursorState::new_from_consent(
-            "some-plaid-cursor".to_string(),
-            "consent-abc",
-            "account-xyz",
+    fn options_from(after: After, day: u64) -> LoadingOptions<FilterBatchInfo> {
+        LoadingOptions {
+            batch_info: FilterBatchInfo::try_from_after(after).expect("batch info"),
+            end_timestamp: Utc::now(),
+            worldwide_day: day,
+            settlement_currency: bdp_integration::types::Currency::UsDollar,
+            processing_version: bdp_integration::processing_version::ProcessingVersion::current(),
+            bank_identifier: None,
+        }
+    }
+
+    /// RFC-0019 B3: a cursor that is not this enclave's, that names another
+    /// account, or that carries the request's day or a later one is refused
+    /// before any Plaid call — nothing listens at this address.
+    #[tokio::test]
+    async fn test_a_cursor_is_checked_before_anything_is_fetched() {
+        let filter = PlaidDateRangeFilter::new(
+            Arc::new(PlaidClient::new_without_auth("http://127.0.0.1:9")),
+            test_keys(),
         );
-        let encoded = state.encode();
-        let after = After::Cursor(encoded);
-
-        let info = FilterBatchInfo::try_from_after(after).expect("Cursor should decode");
-
-        let expected_hash = compute_scope_hash("consent-abc", "account-xyz");
-        assert_eq!(info.scope_hash, expected_hash);
+        let issued = |account: &str, day: u32| {
+            After::Cursor(
+                PlaidCursorState::new_from_consent("c".into(), "consent-1", account, day)
+                    .encode(&test_keys())
+                    .unwrap(),
+            )
+        };
+        for day in [20_260_910, 20_260_909] {
+            let err = filter
+                .load_changes(
+                    "consent-1",
+                    "acct-1",
+                    "token",
+                    options_from(issued("acct-1", 20_260_910), day),
+                )
+                .await
+                .expect_err("refused");
+            assert!(
+                matches!(
+                    err,
+                    DomainError::WorldwideDayNotAfterCursor {
+                        cursor_day: 20_260_910,
+                        requested_day,
+                        ..
+                    } if u64::from(requested_day) == day
+                ),
+                "{err}"
+            );
+        }
+        for (after, day) in [
+            (issued("acct-2", 20_260_909), 20_260_910),
+            (
+                After::Cursor("!!!not-valid-base58!!!".to_string()),
+                20_260_910,
+            ),
+        ] {
+            let err = filter
+                .load_changes("consent-1", "acct-1", "token", options_from(after, day))
+                .await
+                .expect_err("refused");
+            assert!(matches!(err, DomainError::InvalidCursor { .. }), "{err}");
+        }
     }
 
-    #[test]
-    fn test_filter_batch_info_invalid_cursor_returns_error() {
-        // An undecodable cursor must produce DomainError::InvalidCursor.
-        let after = After::Cursor("!!!not-valid-base58!!!".to_string());
-        let result = FilterBatchInfo::try_from_after(after);
+    /// A Plaid transaction as `/transactions/sync` returns it, dated `date`.
+    fn sync_tx(id: &str, date: &str) -> serde_json::Value {
+        serde_json::json!({
+            "account_id": "acct-1",
+            "account_owner": null,
+            "amount": 12.34,
+            "authorized_date": null,
+            "authorized_datetime": null,
+            "date": date,
+            "datetime": null,
+            "iso_currency_code": "USD",
+            "location": {
+                "address": null, "city": null, "country": null,
+                "lat": null, "lon": null, "postal_code": null,
+                "region": null, "store_number": null
+            },
+            "name": "Test Transaction",
+            "payment_channel": "other",
+            "payment_meta": {
+                "by_order_of": null, "payee": null, "payer": null,
+                "payment_method": null, "payment_processor": null,
+                "ppd_id": null, "reason": null, "reference_number": null
+            },
+            "pending": false,
+            "pending_transaction_id": null,
+            "transaction_id": id,
+            "unofficial_currency_code": null
+        })
+    }
 
-        assert!(result.is_err());
-        assert!(matches!(result, Err(DomainError::InvalidCursor { .. })));
+    /// RFC-0019 B4: a record settled after the request's end is held back
+    /// on the last page too. The cursor is positioned before it with a
+    /// re-call, so the next day's sync reads it, and the cursor carries the
+    /// request's day.
+    #[tokio::test]
+    async fn test_a_post_end_record_on_the_last_page_waits_for_the_next_sync() {
+        use serde_json::json;
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let body = |added: Vec<serde_json::Value>, next: &str| {
+            json!({
+                "accounts": [],
+                "added": added,
+                "modified": [],
+                "removed": [],
+                "next_cursor": next,
+                "has_more": false,
+                "request_id": "req-sync",
+                "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE"
+            })
+        };
+        // The re-call, positioned after the in-window record only.
+        Mock::given(method("POST"))
+            .and(path("/transactions/sync"))
+            .and(body_partial_json(json!({ "count": 1 })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body(
+                vec![sync_tx("in-window", "2026-09-10")],
+                "cursor-before-the-end",
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/transactions/sync"))
+            .and(body_partial_json(json!({ "count": SYNC_PAGE_COUNT })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body(
+                vec![
+                    sync_tx("in-window", "2026-09-10"),
+                    sync_tx("after-the-end", "2026-09-12"),
+                ],
+                "cursor-past-the-end",
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let filter = PlaidDateRangeFilter::new(
+            Arc::new(PlaidClient::new_without_auth(&server.uri())),
+            test_keys(),
+        );
+        let mut options = options_from(After::StartDate(date(2026, 9, 10)), 20_260_910);
+        options.end_timestamp = date(2026, 9, 11);
+        let batch = filter
+            .load_changes("consent-1", "acct-1", "access-token", options)
+            .await
+            .expect("sync must succeed");
+
+        assert_eq!(batch.changes.len(), 1, "only the in-window record");
+        let BatchLoadingState::Finished(cursor) = batch.state else {
+            panic!("the last page finishes the sync");
+        };
+        let state = PlaidCursorState::decode(&cursor, &test_keys()).expect("decodes");
+        assert_eq!(state.plaid_cursor, "cursor-before-the-end");
+        assert_eq!(state.worldwide_day, 20_260_910);
+    }
+
+    /// RFC-0019 B4 on a page whose changes are all after the end: nothing is
+    /// delivered and no re-call is made. On a first sync Plaid has given no
+    /// cursor yet, so the cursor issued resumes from the beginning of the
+    /// changelog and carries the first sync's start bound, which the next
+    /// sync filters by. A cursor sync keeps its incoming Plaid cursor.
+    #[tokio::test]
+    async fn test_a_page_entirely_after_the_end_keeps_where_it_started() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let page = |added: Vec<serde_json::Value>| {
+            json!({
+                "accounts": [],
+                "added": added,
+                "modified": [],
+                "removed": [],
+                "next_cursor": "cursor-past-the-end",
+                "has_more": false,
+                "request_id": "req-sync",
+                "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE"
+            })
+        };
+        let serve = |added: Vec<serde_json::Value>| async move {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/transactions/sync"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page(added)))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let filter = PlaidDateRangeFilter::new(
+                Arc::new(PlaidClient::new_without_auth(&server.uri())),
+                test_keys(),
+            );
+            (server, filter)
+        };
+        let finished = |batch: ChangeBatch<TransactionChange, FilterBatchInfo, Cursor>| {
+            let BatchLoadingState::Finished(cursor) = batch.state else {
+                panic!("the last page finishes the sync");
+            };
+            PlaidCursorState::decode(&cursor, &test_keys()).expect("decodes")
+        };
+        let start = date(2026, 9, 10);
+
+        // A first sync: the only change settled after the end.
+        let (_server, filter) = serve(vec![sync_tx("after-the-end", "2026-09-12")]).await;
+        let mut options = options_from(After::StartDate(start), 20_260_910);
+        options.end_timestamp = date(2026, 9, 11);
+        let batch = filter
+            .load_changes("consent-1", "acct-1", "access-token", options)
+            .await
+            .expect("sync must succeed");
+        assert!(batch.changes.is_empty());
+        let state = finished(batch);
+        assert_eq!(state.resume_from(), None);
+        assert_eq!(state.start_bound, Some(start));
+        assert_eq!(state.worldwide_day, 20_260_910);
+        let issued = state.encode(&test_keys()).unwrap();
+
+        // The next day's sync reads the changelog from its beginning again
+        // and leaves out what settled before the first sync's start.
+        let (_server, filter) = serve(vec![
+            sync_tx("before-the-start", "2026-09-01"),
+            sync_tx("after-the-end", "2026-09-12"),
+        ])
+        .await;
+        let mut options = options_from(After::Cursor(issued), 20_260_911);
+        options.end_timestamp = date(2026, 9, 13);
+        let batch = filter
+            .load_changes("consent-1", "acct-1", "access-token", options)
+            .await
+            .expect("sync must succeed");
+        let ids: Vec<_> = batch
+            .changes
+            .iter()
+            .map(|c| match c {
+                TransactionChange::Added(tx) => tx.id.clone(),
+                other => panic!("unexpected change {other:?}"),
+            })
+            .collect();
+        assert_eq!(ids, ["after-the-end"]);
+        assert_eq!(finished(batch).plaid_cursor, "cursor-past-the-end");
+
+        // A cursor sync keeps its incoming Plaid cursor.
+        let (_server, filter) = serve(vec![sync_tx("after-the-end", "2026-09-12")]).await;
+        let incoming = PlaidCursorState::new_from_consent(
+            "cursor-before-the-end".into(),
+            "consent-1",
+            "acct-1",
+            20_260_909,
+        )
+        .encode(&test_keys())
+        .unwrap();
+        let mut options = options_from(After::Cursor(incoming), 20_260_910);
+        options.end_timestamp = date(2026, 9, 11);
+        let batch = filter
+            .load_changes("consent-1", "acct-1", "access-token", options)
+            .await
+            .expect("sync must succeed");
+        assert!(batch.changes.is_empty());
+        let state = finished(batch);
+        assert_eq!(state.plaid_cursor, "cursor-before-the-end");
+        assert_eq!(state.start_bound, None);
+        assert_eq!(state.worldwide_day, 20_260_910);
     }
 
     /// The resolved bank identifier from `LoadingOptions` must be stamped on
@@ -590,8 +912,10 @@ mod tests {
             .mount(&server)
             .await;
 
-        let filter =
-            PlaidDateRangeFilter::new(Arc::new(PlaidClient::new_without_auth(&server.uri())));
+        let filter = PlaidDateRangeFilter::new(
+            Arc::new(PlaidClient::new_without_auth(&server.uri())),
+            test_keys(),
+        );
         let batch = filter
             .load_changes(
                 "consent-1",
@@ -602,8 +926,10 @@ mod tests {
                         plaid_cursor: None,
                         scope_hash: 0,
                         start_date: None,
+                        incoming_cursor: None,
                     },
                     end_timestamp: Utc::now(),
+                    worldwide_day: bdp_integration::worldwide_day::utc_day_ending_at(Utc::now()),
                     settlement_currency: bdp_integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::current(),
                     bank_identifier: Some(BankIdentifier::new(

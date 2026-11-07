@@ -62,6 +62,13 @@ pub struct DataBatch<BI: BatchInfo, S> {
 pub struct LoadingOptions<BI: BatchInfo> {
     pub batch_info: BI,
     pub end_timestamp: DateTime<Utc>,
+    /// The worldwide day (`YYYYMMDD`) the sync settles under (RFC-0019): the
+    /// request names it, and `end_timestamp` ends local day `worldwide_day`
+    /// in some UTC offset. A request constant like `end_timestamp`. The
+    /// adapters write it into the cursor they issue and refuse a cursor that
+    /// carries this day or a later one; the prover signs it into the
+    /// settlement.
+    pub worldwide_day: u64,
     /// The currency the caller settles the consent in (RFC-0017); every
     /// request names one. A request constant like `end_timestamp`: the
     /// same on every page of a sync, forwarded unchanged by every stage,

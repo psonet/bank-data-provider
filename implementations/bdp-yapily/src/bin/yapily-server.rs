@@ -18,6 +18,7 @@ use bdp_kv_store::{KvStore, NamespaceConfig};
 use bdp_metrics::{start_management_server_with_routes, verbosity_to_filter, Metrics};
 use bdp_reference_rate::{reference_certs_router, ChainStore, KvChainStore};
 use bdp_store::{open_stores_and_run, RunWithStores, SealedStores};
+use bdp_sync_adapter::cursor::CursorKeys;
 use bdp_sync_adapter::{TransactionSyncAdapter, TransactionSyncOrchestrator};
 use bdp_sync_commitment_verkle::commitment::TransactionSyncCommitment;
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
@@ -93,6 +94,7 @@ async fn run_server<S>(
     metrics: Arc<Metrics>,
     upstream_ca_pem: Option<Vec<u8>>,
     quarantine: Quarantine,
+    cursor_keys: CursorKeys,
 ) where
     S: KvStore + Clone + 'static,
 {
@@ -192,6 +194,7 @@ async fn run_server<S>(
         },
         &config.commitment.srs,
         &stores.envelope,
+        &cursor_keys,
         commitment,
         Arc::clone(&metrics),
     )
@@ -208,8 +211,9 @@ async fn run_server<S>(
     ));
 
     // GRPC API
-    let transaction_grpc =
-        TransactionGrpcApi::new(orchestrator).with_quarantine(quarantine.clone());
+    let transaction_grpc = TransactionGrpcApi::new(orchestrator)
+        .with_quarantine(quarantine.clone())
+        .with_end_timestamp_tolerance_secs(config.tee.sync_day.end_timestamp_tolerance_secs);
     let account_grpc = AccountServiceGrpcApi::new(account_service);
     let consent_grpc = ConsentServiceGrpcApi::new(consent_service);
 
@@ -280,6 +284,7 @@ struct RunYapily {
     metrics: Arc<Metrics>,
     upstream_ca_pem: Option<Vec<u8>>,
     quarantine: Quarantine,
+    cursor_keys: CursorKeys,
 }
 
 impl RunWithStores for RunYapily {
@@ -294,6 +299,7 @@ impl RunWithStores for RunYapily {
             self.metrics,
             self.upstream_ca_pem,
             self.quarantine,
+            self.cursor_keys,
         )
         .await;
     }
@@ -348,6 +354,9 @@ async fn main() {
     let metrics = Arc::new(Metrics::new());
 
     // Provider (pure API client — no storage access)
+    // RFC-0019: the sync cursors' MAC key, installed by the boot once the
+    // enclave exists.
+    let cursor_keys = CursorKeys::empty();
     let integration = Arc::new(YapilyIntegration::new(
         Arc::clone(&api_client),
         config.callback_url.clone(),
@@ -356,6 +365,7 @@ async fn main() {
         Arc::clone(&metrics),
         config.bank_identifier_scheme,
         config.fix_sandbox_iban_checksums,
+        cursor_keys.clone(),
     ));
 
     info!(
@@ -383,6 +393,7 @@ async fn main() {
             api_client,
             metrics,
             upstream_ca_pem,
+            cursor_keys,
         },
     )
     .await;

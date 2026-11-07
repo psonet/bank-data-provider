@@ -91,9 +91,15 @@
 //! page is served, and every record on it carries
 //! [`NotFingerprinted::ServiceError`](crate::claim::NotFingerprinted::ServiceError).
 //!
-//! Everything else about absence stays routine. Most of a first historical sync
-//! is not fingerprintable at all, because records settled outside the service's
-//! epoch window cannot be fingerprinted by anyone.
+//! Everything else about absence stays routine. A record whose key epoch the
+//! service no longer serves comes back refused, per record, as
+//! [`SettledTooLongAgo`](crate::claim::NotFingerprinted::SettledTooLongAgo),
+//! while the rest of its page is claimed (RFC-0019); a record settled after the
+//! request's end waits for a later day's sync as
+//! [`FutureDated`](crate::claim::NotFingerprinted::FutureDated). A record the
+//! service refuses as in an epoch *ahead* of its own is not routine: the
+//! service's time lags, and the request fails retryably like a page the
+//! service could not answer.
 //!
 //! # What a delivered fingerprint means
 //!

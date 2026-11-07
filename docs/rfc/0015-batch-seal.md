@@ -8,6 +8,14 @@
   rule at L2) and §4.0 ("settlement is a signature under the boot-attested
   key, no per-batch quote"); revises `docs/blind-batch-sealing-plan.md`
   §4–§6
+- **Revised by**: [RFC-0019](0019-settlement-day.md) — where the seal's
+  and the settlement's `worldwide_day` come from (the request names it; no
+  seal carries one), the handle message (v4: no day, the pool epoch), the
+  signing epoch (each pool is certified under its own epoch's key, so
+  neither the committee's seal responses nor `BatchSeal` carry `fs_epoch`
+  or `worldwide_day`), the provider's age filter (replaced by the service's
+  per-record refusal) and the adapters' cursor keys. Where this RFC and RFC-0019 differ on those
+  points, RFC-0019 holds.
 
 ## Problem Statement
 
@@ -590,7 +598,9 @@ batch of one context; it now settles once, over every pool it sealed.
   minutes ahead; with pages read at different moments a sync spans a
   little over 22 days, which touches at most five weekly pools. A sync that
   would need more fails rather than drop pools; `bdp-fingerprint` has a
-  test tying the window to the bound.
+  test tying the window to the bound. (RFC-0019 removes that window: the
+  bound now follows from the service's retention and epoch slack, and
+  `bdp-seal-codec` has the test tying them to it.)
 - **Wire.** `BatchSeal` keeps the per-pool facts (`seal_id`, `pool_epoch`,
   `fs_epoch`, `worldwide_day`, `count`, `f_fold`, `fs_group_key`,
   `handle_dst`, the epoch entry) and reserves `certified_total` (5),

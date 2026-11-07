@@ -15,9 +15,11 @@ const PINNED: &[(&str, &str)] = &[
         "net/pso/transaction_fingerprinting/common/v1/currency.proto",
         "93c06983130a673b0f0921a246226d928cb32bba0e92c6b42bdc0afd60ec348d",
     ),
+    // RFC-0019: `ConsensusClockUnavailableError`, the UNAVAILABLE of a node
+    // that has applied no block since it started.
     (
         "net/pso/transaction_fingerprinting/common/v1/errors.proto",
-        "fe3afc14382d4a56c986f85889b7c6e49bdbf1cfd3e0c0696f6e2b82eb0b036a",
+        "99f7461f043ea109eb205419b8798571e686b2aa03d8c3a206361d7c04ae1325",
     ),
     (
         "net/pso/transaction_fingerprinting/common/v1/money.proto",
@@ -26,9 +28,11 @@ const PINNED: &[(&str, &str)] = &[
     // Enclave-key authentication: a claim page carries `page_sig` (31),
     // `attester` (33) and `enclave_pk` (34); a seal carries `enclave_pk` (16)
     // and `enclave_sig` (17); both `attester_sig` fields are reserved.
+    // RFC-0019: handle message v4, the per-item `refusal`, and `fs_epoch` and
+    // `worldwide_day` reserved on both seal responses.
     (
         "net/pso/transaction_fingerprinting/fingerprint/v2/external_service.proto",
-        "72c4f4e860fd71cf574ebbc2f30faab3766b21bb8bef8b2c41b6dbf20b6714ba",
+        "48e53f0213e727481cbdaf616615cf7f1f651a67c8f51d3e01dcb15e322df5b6",
     ),
 ];
 

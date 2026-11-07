@@ -1919,6 +1919,7 @@ dependencies = [
  "bdp-ra-tls",
  "bdp-reference-rate",
  "bdp-store",
+ "bdp-sync-adapter",
  "bdp-sync-commitment-verkle",
  "bdp-sync-exchange-rate",
  "bdp-sync-fingerprint",

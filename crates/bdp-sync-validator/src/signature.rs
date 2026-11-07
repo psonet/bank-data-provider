@@ -157,7 +157,7 @@ pub struct CommitmentFields<'a> {
 /// evidence (RFC-0018): all zero.
 pub use bdp_seal_codec::reference::NO_REFERENCE_EVIDENCE;
 
-/// Domain of the committee's handle message (RFC-0015, v3). Not part of
+/// Domain of the committee's handle message (RFC-0019, v4). Not part of
 /// the RFC-0008 tag space: it is the deduplication committee's own domain,
 /// shared with the enclave through `bdp-seal-codec` so a verifier rebuilds
 /// the statement the committee made about a seal without depending on the
@@ -177,13 +177,15 @@ pub fn build_settlement_signing_message(fields: &SettlementFields<'_>) -> Vec<u8
 }
 
 /// The bytes the deduplication committee signed for the handle behind a
-/// seal (RFC-0015, handle message v3):
+/// seal (RFC-0019, handle message v4):
 ///
 /// ```text
-/// "bdp-fs-handle-v3" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id
-///                    ‖ u64le(count) ‖ f_fold(32)
-///                    ‖ u32le(fs_epoch) ‖ u64le(worldwide_day)
+/// "bdp-fs-handle-v4" ‖ attester(20) ‖ ctx(32) ‖ u32le(len(seal_id)) ‖ seal_id
+///                    ‖ u64le(count) ‖ f_fold(32) ‖ u32le(pool_epoch)
 /// ```
+///
+/// The committee signs it under `PK_att(pool_epoch)`, the attestation key of
+/// the seal's own claim pool.
 ///
 /// Every value but `attester` is on the wire in the seal itself, and
 /// `attester` is the address the stream's deployment registration recovers
@@ -201,18 +203,9 @@ pub fn build_handle_message(
     seal_id: &[u8],
     count: u64,
     f_fold: &[u8; 32],
-    fs_epoch: u32,
-    worldwide_day: u64,
+    pool_epoch: u32,
 ) -> Vec<u8> {
-    bdp_seal_codec::handle::handle_message(
-        attester,
-        context,
-        seal_id,
-        count,
-        f_fold,
-        fs_epoch,
-        worldwide_day,
-    )
+    bdp_seal_codec::handle::handle_message(attester, context, seal_id, count, f_fold, pool_epoch)
 }
 
 /// The fold a seal discloses, as the 32 bytes the settlement message needs.
@@ -860,8 +853,6 @@ mod tests {
         let source = CommitteeSealSource::new(
             std::sync::Arc::<StandInCommittee>::clone(&committee),
             signer,
-            // `bdp_fingerprint::Window`'s default future skew.
-            300,
         );
         // Two records of one batch, each with its own fingerprint: the count
         // and the fold the seal states range over the distinct fingerprints
@@ -872,9 +863,6 @@ mod tests {
             fingerprint,
             units,
             atto,
-            // Yesterday: the stand-in committee dates the batch to today,
-            // and the enclave refuses a day that cannot cover the batch.
-            settlement: chrono::Utc::now() - chrono::Duration::days(1),
         };
         let claimed = tally_claimed(826, [claim([0x11; 32], 42, 5), claim([0x22; 32], 8, 7)]);
         let attempts = source.seals_for(&claimed, 2).await;
@@ -903,7 +891,7 @@ mod tests {
         let enclave = LocalEnclave::new(SealingKey::new([0x42; 32]), manifest).unwrap();
         let rm = *enclave.rm_digest();
         let root = [0x11u8; 48];
-        let Settled { seals, settlement } = settle(&enclave, attempts, &root, 2)
+        let Settled { seals, settlement } = settle(&enclave, attempts, &root, 2, 20_260_910)
             .expect("settled")
             .expect("one pool sealed");
         let seal = &seals[0];
@@ -911,6 +899,10 @@ mod tests {
 
         // The verifier: the settlement's totals, its own manifest digest.
         assert_eq!(seal.fs_group_key, committee.group_key());
+        assert_eq!(
+            settlement.worldwide_day, 20_260_910,
+            "the day the request named"
+        );
         assert_eq!(
             settlement.count, 2,
             "two distinct fingerprints were claimed"
@@ -952,8 +944,7 @@ mod tests {
                 &seal.seal_id,
                 seal.count,
                 &seal.f_fold,
-                seal.fs_epoch,
-                seal.worldwide_day,
+                seal.pool_epoch,
             ),
             bdp_sync_prover::seal::handle_message(
                 &attester,
@@ -961,37 +952,39 @@ mod tests {
                 &seal.seal_id,
                 seal.count,
                 &seal.f_fold,
-                seal.fs_epoch,
-                seal.worldwide_day,
+                seal.pool_epoch,
             ),
             "the verifier rebuilds the handle message the prover verified",
         );
     }
 
-    /// The handle message a verifier rebuilds is the v3 layout, field for
+    /// The handle message a verifier rebuilds is the v4 layout, field for
     /// field, and every field moves it.
     #[test]
     fn test_handle_message_layout_is_pinned() {
         let ctx = [0xC7; 32];
         let id = [0x10; 32];
-        let msg = build_handle_message(&[0xA7; 20], &ctx, &id, 42, &[0xF0; 32], 9, 20_331);
-        assert_eq!(msg.len(), 16 + 20 + 32 + 4 + 32 + 8 + 32 + 4 + 8);
-        assert_eq!(&msg[..16], b"bdp-fs-handle-v3");
+        let msg = build_handle_message(&[0xA7; 20], &ctx, &id, 42, &[0xF0; 32], 9);
+        assert_eq!(msg.len(), 16 + 20 + 32 + 4 + 32 + 8 + 32 + 4);
+        assert_eq!(&msg[..16], b"bdp-fs-handle-v4");
         assert_eq!(&msg[16..36], &[0xA7; 20]);
         assert_eq!(&msg[36..68], &ctx);
         assert_eq!(&msg[68..72], &32u32.to_le_bytes());
         assert_eq!(&msg[72..104], &id);
         assert_eq!(&msg[104..112], &42u64.to_le_bytes());
         assert_eq!(&msg[112..144], &[0xF0; 32]);
-        assert_eq!(&msg[144..148], &9u32.to_le_bytes());
-        assert_eq!(&msg[148..], &20_331u64.to_le_bytes());
+        assert_eq!(&msg[144..], &9u32.to_le_bytes());
         assert_ne!(
             msg,
-            build_handle_message(&[0xA7; 20], &ctx, &id, 43, &[0xF0; 32], 9, 20_331)
+            build_handle_message(&[0xA7; 20], &ctx, &id, 43, &[0xF0; 32], 9)
         );
         assert_ne!(
             msg,
-            build_handle_message(&[0xA7; 20], &ctx, &id, 42, &[0xF1; 32], 9, 20_331)
+            build_handle_message(&[0xA7; 20], &ctx, &id, 42, &[0xF1; 32], 9)
+        );
+        assert_ne!(
+            msg,
+            build_handle_message(&[0xA7; 20], &ctx, &id, 42, &[0xF0; 32], 10)
         );
     }
 

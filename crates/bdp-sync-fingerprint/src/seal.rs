@@ -23,14 +23,17 @@
 //!
 //! # What comes back, and what is done with it
 //!
-//! The committee's certificate: the signing epoch it certified under, the day
-//! it established, the group key, tag and signature the handle is verified
-//! under, and the signing epoch's directory entry, which says that key is the
-//! committee's for that epoch. Nothing here verifies any of it —
-//! [`CommitteeSealSource`](bdp_sync_prover::CommitteeSealSource) does, in the
-//! enclave, under exactly the key and tag delivered, checks the entry names
-//! that key, and the seal it signs discloses all of it, together with the
-//! count and fold the certificate commits to. An empty `handle_sig` is an
+//! The committee's certificate, made under the attestation key of the
+//! pool's own epoch (RFC-0019): the group key, tag and signature the handle
+//! is verified under, and the pool epoch's directory entry, which says the
+//! key is the committee's for that epoch. It names no epoch and no day: the
+//! handle message binds the pool epoch, and a seal carries no day. Nothing
+//! here verifies any of it — [`CommitteeSealSource`](bdp_sync_prover::CommitteeSealSource)
+//! does, in the enclave: it verifies the handle as a certificate for the
+//! pool it asked to seal, under exactly the key and tag delivered, so one
+//! made for another pool fails the pairing; it checks the entry names that
+//! key and tag for the pool's epoch, and the seal it signs discloses all of
+//! it, together with the count and fold the certificate commits to. An empty `handle_sig` is an
 //! answer and not an error: the batch is sealed, no certificate exists for it,
 //! and the sync completes without one —
 //! and the recovery read may return one for the same batch later.
@@ -145,10 +148,10 @@ impl FingerprintSealer {
     ///
     /// The handle is built from the values **this side sent**, not from the
     /// response: the committee's signature covers the attester, the context,
-    /// the seal id and — since the v3 handle message — the count and the
-    /// fold, so a certificate over a different tuple fails the pairing check
-    /// the enclave then runs. There is nothing to echo-check that the
-    /// signature does not already bind.
+    /// the seal id, the count, the fold and the pool epoch, so a certificate
+    /// over a different tuple fails the pairing check the enclave then runs.
+    /// The answer names no epoch: the enclave verifies the handle under the
+    /// pool epoch of its own batch.
     fn handle_of(request: &SealRequest, answer: SealAnswer) -> Option<CommitteeHandle> {
         if answer.handle_sig.is_empty() {
             return None;
@@ -159,11 +162,9 @@ impl FingerprintSealer {
             seal_id: request.seal_id.to_vec(),
             count: request.count,
             f_fold: request.f_fold,
-            fs_epoch: answer.fs_epoch,
             group_key: answer.group_key,
             dst: answer.dst.into_bytes(),
             signature: answer.handle_sig,
-            worldwide_day: answer.worldwide_day,
             epoch_entry: answer.epoch_entry,
         })
     }
@@ -314,8 +315,6 @@ mod tests {
         };
         let answer = SealAnswer {
             applied_height: 12,
-            fs_epoch: 9,
-            worldwide_day: 20_260_910,
             group_key: vec![0xAA; 96],
             dst: "PSO-FP-v1-SEAL_BLS12381G1_XMD:SHA-256_SSWU_RO_".to_string(),
             handle_sig: Vec::new(),
@@ -346,7 +345,6 @@ mod tests {
             (handle.count, handle.f_fold),
             (request.count, request.f_fold)
         );
-        assert_eq!((handle.fs_epoch, handle.worldwide_day), (9, 20_260_910));
         assert_eq!(handle.group_key, vec![0xAA; 96]);
         assert_eq!(
             handle.dst,
@@ -356,7 +354,7 @@ mod tests {
         assert_eq!(handle.epoch_entry, None, "the answer carried no entry");
 
         // An entry travels into the handle untouched: the enclave checks it.
-        let entry = bdp_sync_prover::seal::stand_in::StandInCommittee::new(1, 9).epoch_entry();
+        let entry = bdp_sync_prover::seal::stand_in::StandInCommittee::new(1, 7).epoch_entry();
         let handle = FingerprintSealer::handle_of(
             &request,
             SealAnswer {
