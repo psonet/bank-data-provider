@@ -2,6 +2,16 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v7.0.0 - 2026-11-07
+
+- - -
+
+## v7.0.0-rc.1 - 2026-11-07
+#### Features
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**sync**) settle a sync under the requested worldwide day (RFC-0019) - (24c14b9) - Qooqoot
+
+- - -
+
 ## v6.0.0 - 2026-11-03
 #### Features
 - (**cli**) sign as the attester through a Pop Signer - (a33d04b) - Eduard Ruzsa
