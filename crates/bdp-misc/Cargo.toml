@@ -16,9 +16,11 @@ hickory-resolver = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 volo = { workspace = true, optional = true }
+# `discover::failover`: tells a transport failure from a status the server sent.
+volo-grpc = { workspace = true, optional = true }
 
 [features]
-discover = ["dep:async-broadcast", "dep:faststr", "dep:hickory-resolver", "dep:tokio", "dep:tracing", "dep:volo"]
+discover = ["dep:async-broadcast", "dep:faststr", "dep:hickory-resolver", "dep:tokio", "dep:tracing", "dep:volo", "dep:volo-grpc"]
 
 [dev-dependencies]
 bdp-misc = { path = ".", features = ["discover"] }

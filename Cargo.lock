@@ -1536,6 +1536,7 @@ dependencies = [
  "tokio",
  "tracing",
  "volo",
+ "volo-grpc",
 ]
 
 [[package]]
