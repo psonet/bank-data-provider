@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use bdp_misc::discover::{DnsDiscover, RoundRobin};
 use chrono::{DateTime, Utc};
 use pilota::pb::well_known_types::any::Any;
 use pilota::pb::{Message, PbMessage};
@@ -566,10 +567,10 @@ impl FingerprintClient {
     /// # Why the endpoint is the service name
     ///
     /// `host:port` is passed as volo's *service name* and no address is set:
-    /// volo's default client discover is a DNS resolver keyed on exactly that
-    /// value. Setting an address instead would take precedence over discovery
-    /// and require the endpoint to already be an IP — which the service, being
-    /// addressed by domain name, is not.
+    /// the client's discover ([`bdp_misc::discover::DnsDiscover`]) resolves
+    /// exactly that value. Setting an address instead would take precedence
+    /// over discovery and require the endpoint to already be an IP — which the
+    /// service, being addressed by domain name, is not.
     ///
     /// # Why the endpoint also ends up as the `:authority`
     ///
@@ -593,7 +594,12 @@ impl FingerprintClient {
     /// plaintext.
     pub fn new(config: &FingerprintConfig) -> Result<Self, FingerprintError> {
         let endpoint = &config.endpoint;
-        let mut builder = FingerprintServiceClientBuilder::new(endpoint);
+        // The IPv4 addresses (IPv6 only if there are none), resolved again:
+        // volo's default resolver keeps one address for the life of the
+        // client (`bdp_misc::discover`).
+        let mut builder = FingerprintServiceClientBuilder::new(endpoint)
+            .load_balance(RoundRobin::default())
+            .discover(DnsDiscover::system());
 
         if !config.uses_tls() && config.tls.is_some() {
             return Err(FingerprintError::TlsSettingsWithoutTls);

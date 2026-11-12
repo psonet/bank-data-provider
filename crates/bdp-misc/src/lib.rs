@@ -1,4 +1,6 @@
 pub mod category;
+#[cfg(feature = "discover")]
+pub mod discover;
 pub mod endpoint;
 
 /// Decode hex that may carry a `0x`/`0X` prefix and surrounding whitespace.

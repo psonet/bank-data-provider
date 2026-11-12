@@ -1527,8 +1527,15 @@ dependencies = [
 name = "bdp-misc"
 version = "0.1.0"
 dependencies = [
+ "async-broadcast",
+ "bdp-misc",
+ "faststr",
  "hex",
+ "hickory-resolver",
  "serde",
+ "tokio",
+ "tracing",
+ "volo",
 ]
 
 [[package]]

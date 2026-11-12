@@ -5,7 +5,7 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
-bdp-misc.workspace = true
+bdp-misc = { workspace = true, features = ["discover"] }
 # The epoch directory entry a seal answer carries, as the enclave and every
 # verifier read it
 bdp-seal-codec.workspace = true
