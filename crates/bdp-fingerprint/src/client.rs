@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use bdp_misc::discover::{DnsDiscover, RoundRobin};
+use bdp_misc::discover::Failover;
 use chrono::{DateTime, Utc};
 use pilota::pb::well_known_types::any::Any;
 use pilota::pb::{Message, PbMessage};
@@ -594,12 +594,11 @@ impl FingerprintClient {
     /// plaintext.
     pub fn new(config: &FingerprintConfig) -> Result<Self, FingerprintError> {
         let endpoint = &config.endpoint;
-        // The IPv4 addresses (IPv6 only if there are none), resolved again:
-        // volo's default resolver keeps one address for the life of the
-        // client (`bdp_misc::discover`).
-        let mut builder = FingerprintServiceClientBuilder::new(endpoint)
-            .load_balance(RoundRobin::default())
-            .discover(DnsDiscover::system());
+        // Every IPv4 address (IPv6 only if there is none), resolved again, with
+        // a connect check that skips a dead address: volo's default resolver
+        // keeps one address for the life of the client (`bdp_misc::discover`).
+        let mut builder =
+            FingerprintServiceClientBuilder::new(endpoint).mk_load_balance(Failover::system());
 
         if !config.uses_tls() && config.tls.is_some() {
             return Err(FingerprintError::TlsSettingsWithoutTls);

@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bdp_misc::discover::{DnsDiscover, RoundRobin};
+use bdp_misc::discover::Failover;
 use chrono::{DateTime, TimeZone, Utc};
 use futures::stream::{self, StreamExt};
 use pilota::pb::well_known_types::any::Any;
@@ -189,12 +189,11 @@ impl GrpcExchangeRateSource {
     /// Only a TLS configuration that cannot be honoured.
     pub fn new(config: &ExchangeRateConfig) -> Result<Self, ExchangeRateError> {
         let endpoint = &config.endpoint;
-        // The IPv4 addresses (IPv6 only if there are none), resolved again:
-        // volo's default resolver keeps one address for the life of the
-        // client (`bdp_misc::discover`).
+        // Every IPv4 address (IPv6 only if there is none), resolved again, with
+        // a connect check that skips a dead address: volo's default resolver
+        // keeps one address for the life of the client (`bdp_misc::discover`).
         let mut builder = CurrencyExchangeRateServiceClientBuilder::new(endpoint)
-            .load_balance(RoundRobin::default())
-            .discover(DnsDiscover::system());
+            .mk_load_balance(Failover::system());
 
         if !config.uses_tls() && config.tls.is_some() {
             return Err(ExchangeRateError::TlsSettingsWithoutTls);

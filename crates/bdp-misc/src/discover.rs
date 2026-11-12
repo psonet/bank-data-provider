@@ -18,9 +18,9 @@
 //! for 5 s only, so an IPv4-only node does not fail calls for a full period.
 //!
 //! [`RoundRobin`] asks the discover on every call instead of caching, and
-//! turns through the addresses. volo-grpc dials only the first address of the
-//! picker, so a dead address fails the calls that start on it: failover is
-//! across calls, not within one call.
+//! turns through the addresses. volo-grpc sends a call to the first address
+//! of the picker only, so the clients use [`Failover`]: it checks an address
+//! with a TCP connect before a call goes to it and skips a dead one.
 //!
 //! The constructors spawn nothing, so a client still builds outside a Tokio
 //! runtime; the background lookup is spawned from a call, inside one.
@@ -47,6 +47,9 @@ use volo::{
     loadbalance::{error::LoadBalanceError, LoadBalance},
     net::Address,
 };
+
+pub mod failover;
+pub use failover::Failover;
 
 /// How long an answer is used before the host is resolved again.
 pub const DEFAULT_REFRESH: Duration = Duration::from_secs(30);
@@ -315,8 +318,8 @@ impl<L> Inner<L> {
 
 /// A volo [`LoadBalance`] that asks the discover on every call, so an answer
 /// that changed is used at once, and starts each call one address further on.
-/// volo-grpc dials only the first address, so a call does not fall over to the
-/// next one.
+/// Alone, under volo-grpc, a call goes to the first address only; use it
+/// through [`Failover`].
 #[derive(Clone, Default)]
 pub struct RoundRobin {
     // Shared by the clones volo makes of the balancer.
