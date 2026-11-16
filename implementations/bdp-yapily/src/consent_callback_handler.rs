@@ -36,7 +36,7 @@ use crate::integration::{ConsentCallbackParams, YapilyProviderData};
 
 /// Fallback consent lifetime used when Yapily reports no expiry at the
 /// authorization transition; the force-refresh path reconciles the real value.
-const DEFAULT_CONSENT_EXPIRATION_DAYS: i64 = 90;
+pub(crate) const DEFAULT_CONSENT_EXPIRATION_DAYS: i64 = 90;
 
 /// Hosted consent request reads while Yapily still reports it awaiting
 /// authorization or cannot be read, [`HOSTED_LOOKUP_RETRY_DELAY`] apart (about 1.5 s in all).
@@ -280,7 +280,7 @@ where
 
     /// [`Self::fetch_hosted_request`], asked again while Yapily still reports
     /// the request awaiting authorization or cannot be read: the bank redirect can
-    /// arrive just before Yapily records the outcome, and refresh skips pending consents.
+    /// arrive just before Yapily records the outcome.
     async fn fetch_settled_hosted_request(
         &self,
         consent_request_id: &str,
@@ -476,6 +476,11 @@ where
         record.provider_data.last_confirmed_at = Some(now);
         record.set_authorized(now, expires_at);
         if !self.store.update_if_unchanged(record, read_at).await? {
+            let current = self.store.get_by_id(&consent_id).await?;
+            if current.is_some_and(|r| matches!(r.state, ConsentRecordState::Authorized(_))) {
+                info!(%consent_id, "Consent authorized meanwhile — returning existing redirect");
+                return Ok(redirect(None));
+            }
             return Err(changed_consent_error(self.store.as_ref(), &consent_id).await);
         }
 
@@ -499,7 +504,7 @@ enum HostedOutcome {
     Revoked,
     Awaiting,
     /// No status, or one this handler does not know: left pending, so an unreadable
-    /// answer cannot fail a consent. Refresh skips pending consents; a later callback asks again.
+    /// answer cannot fail a consent. A later callback or force refresh asks again.
     Unknown,
 }
 
@@ -1140,8 +1145,7 @@ mod tests {
         assert_redirected_untouched(&store, result, ConsentErrorCode::ProviderError).await;
     }
 
-    /// A pending consent is never refreshed, so one failed read must not be the
-    /// last word on it.
+    /// One failed read must not be the last word on a pending consent.
     #[tokio::test]
     async fn test_hosted_lookup_failure_is_asked_again() {
         use wiremock::matchers::{method, path};
@@ -1326,6 +1330,156 @@ mod tests {
         let updated: ConsentRecord<YapilyProviderData> =
             store.get_by_id("consent-1").await.unwrap().unwrap();
         assert_eq!(updated.status(), ConsentRecordStatus::Authorized);
+    }
+
+    /// A store whose conditional writes always lose: `winner` is stored first,
+    /// as by the concurrent request that got there before the callback.
+    struct LosingStore(Arc<TestStore>, ConsentRecord<YapilyProviderData>);
+
+    impl ConsentStore<YapilyProviderData> for LosingStore {
+        async fn save(&self, record: ConsentRecord<YapilyProviderData>) -> Result<(), DomainError> {
+            self.0.save(record).await
+        }
+        async fn get_by_id(
+            &self,
+            consent_id: &str,
+        ) -> Result<Option<ConsentRecord<YapilyProviderData>>, DomainError> {
+            self.0.get_by_id(consent_id).await
+        }
+        async fn find_pending_by_installation_and_institution(
+            &self,
+            installation_id: &str,
+            institution_id: &str,
+        ) -> Result<Option<ConsentRecord<YapilyProviderData>>, DomainError> {
+            self.0
+                .find_pending_by_installation_and_institution(installation_id, institution_id)
+                .await
+        }
+        async fn update(
+            &self,
+            record: ConsentRecord<YapilyProviderData>,
+        ) -> Result<(), DomainError> {
+            self.0.update(record).await
+        }
+        async fn update_if_unchanged(
+            &self,
+            _record: ConsentRecord<YapilyProviderData>,
+            _expected_updated_at: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            self.0.update(self.1.clone()).await?;
+            Ok(false)
+        }
+        async fn delete(&self, consent_id: &str) -> Result<(), DomainError> {
+            ConsentStore::<YapilyProviderData>::delete(&*self.0, consent_id).await
+        }
+        async fn list_all(&self) -> Result<Vec<ConsentRecord<YapilyProviderData>>, DomainError> {
+            self.0.list_all().await
+        }
+        async fn find_by<F>(
+            &self,
+            predicate: F,
+        ) -> Result<Option<ConsentRecord<YapilyProviderData>>, DomainError>
+        where
+            F: Fn(&ConsentRecord<YapilyProviderData>) -> bool + Send + Sync,
+        {
+            self.0.find_by(predicate).await
+        }
+        async fn set_provider_ref(
+            &self,
+            provider_ref: &str,
+            consent_id: &str,
+        ) -> Result<(), DomainError> {
+            ConsentStore::<YapilyProviderData>::set_provider_ref(&*self.0, provider_ref, consent_id)
+                .await
+        }
+        async fn get_by_provider_ref(
+            &self,
+            provider_ref: &str,
+        ) -> Result<Option<ConsentRecord<YapilyProviderData>>, DomainError> {
+            self.0.get_by_provider_ref(provider_ref).await
+        }
+        async fn delete_provider_ref(&self, provider_ref: &str) -> Result<(), DomainError> {
+            ConsentStore::<YapilyProviderData>::delete_provider_ref(&*self.0, provider_ref).await
+        }
+    }
+
+    /// Run a success callback for the pending `consent-1` against a Yapily that
+    /// reports it authorized, losing the authorize write to `winner`.
+    async fn callback_losing_the_authorization(
+        winner: impl FnOnce(&mut ConsentRecord<YapilyProviderData>),
+    ) -> (Arc<TestStore>, Result<CallbackResult, DomainError>) {
+        let server = wiremock::MockServer::start().await;
+        mock_hosted_request(
+            &server,
+            "AUTHORIZED",
+            "inst-1",
+            Some((YAPILY_CONSENT_ID, "hosted-token")),
+        )
+        .await;
+        let store = Arc::new(make_store());
+        let record = make_pending_record("consent-1", "app-user-1");
+        let mut won = record.clone();
+        won.updated_at = record.updated_at + chrono::Duration::seconds(1);
+        winner(&mut won);
+        save_with_ref(&*store, record).await;
+        let handler = YapilyCallbackHandler::new(
+            Arc::new(LosingStore(Arc::clone(&store), won)),
+            client_for(&server),
+        );
+
+        let result = handler
+            .process_callback(make_success_params("app-user-1"))
+            .await;
+        (store, result)
+    }
+
+    /// A force refresh authorized the consent while the callback ran.
+    #[tokio::test]
+    async fn test_callback_losing_to_an_authorization_redirects_with_success() {
+        let (store, result) = callback_losing_the_authorization(|won| {
+            won.provider_data.consent_token = Some("refreshed-token".to_string());
+            won.set_authorized(won.updated_at, won.updated_at + chrono::Duration::days(90));
+        })
+        .await;
+
+        let result = result.expect("callback succeeds");
+        assert_eq!(result.bank_error, None);
+        assert_eq!(
+            result.redirect_url.as_deref(),
+            Some("https://app.example.com/done")
+        );
+        let stored: ConsentRecord<YapilyProviderData> = store
+            .get_by_id("consent-1")
+            .await
+            .expect("store read")
+            .expect("consent exists");
+        assert_eq!(
+            stored.provider_data.consent_token.as_deref(),
+            Some("refreshed-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_callback_losing_to_a_revocation_fails() {
+        let (store, result) =
+            callback_losing_the_authorization(|won| won.set_revoked(won.updated_at)).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(DomainError::InvalidConsentStatus {
+                    status: bdp_core::consent::ConsentStatus::Revoked,
+                    ..
+                })
+            ),
+            "got: {result:?}"
+        );
+        let stored: ConsentRecord<YapilyProviderData> = store
+            .get_by_id("consent-1")
+            .await
+            .expect("store read")
+            .expect("consent exists");
+        assert_eq!(stored.status(), ConsentRecordStatus::Revoked);
     }
 
     // ── resolve_callback_outcome: redirect contract ──────────────────

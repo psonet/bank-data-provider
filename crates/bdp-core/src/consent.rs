@@ -319,6 +319,70 @@ where
     }
 }
 
+impl<P, S> ConsentServiceOrchestrator<P, S>
+where
+    P: ConsentIntegration,
+    P::ProviderData: Debug,
+    S: ConsentStore<P::ProviderData>,
+{
+    /// The pending `record` as the provider settles it, else as stored now:
+    /// a lookup that fails or loses to another writer changes nothing.
+    async fn settle_pending(
+        &self,
+        consent_id: &str,
+        mut record: ConsentRecord<P::ProviderData>,
+    ) -> Result<ConsentRecord<P::ProviderData>, DomainError> {
+        let refresh = match self
+            .provider
+            .refresh_pending_authorization(&record.provider_data)
+            .await
+        {
+            Ok(Some(refresh)) => refresh,
+            Ok(None) => {
+                debug!(
+                    consent_id,
+                    "Skipping force-refresh: consent is awaiting authorization"
+                );
+                return Ok(record);
+            }
+            Err(err) => {
+                warn!(consent_id, error = %err, "Pending authorization lookup failed");
+                return Ok(record);
+            }
+        };
+
+        // Only an authorization is settled here: every other outcome stays with
+        // the callback and the stale-pending cleanup, which answer the browser for it.
+        let (ConsentRecordStatus::Authorized, Some(expires_at)) =
+            (refresh.status, refresh.expires_at)
+        else {
+            return Ok(record);
+        };
+        let read_at = record.updated_at;
+        record.provider_data = refresh.provider_data;
+        record.set_authorized(Utc::now(), expires_at);
+
+        if self
+            .store
+            .update_if_unchanged(record.clone(), read_at)
+            .await?
+        {
+            info!(consent_id, status = ?record.status(), "Pending consent settled from provider");
+            return Ok(record);
+        }
+        debug!(
+            consent_id,
+            "Pending consent changed while it was being settled"
+        );
+        self.store
+            .get_by_id(consent_id)
+            .await?
+            .ok_or_else(|| DomainError::ConsentNotFound {
+                consent_id: consent_id.to_string(),
+            })
+    }
+}
+
 // ── Domain mapping helpers ──────────────────────────────────────────────────
 
 /// The error for a conditional update that found `consent_id` changed since
@@ -641,7 +705,9 @@ where
         // - `AwaitingAuthorization`: a transient local state set by
         //   initialize/extend/recover. The provider (e.g. Plaid) would
         //   report "Authorized" based on the still-valid access_token,
-        //   overwriting our local AwaitingAuthorization.
+        //   overwriting our local AwaitingAuthorization. A provider that can
+        //   tell a pending authorization apart settles it through
+        //   `refresh_pending_authorization` instead.
         // - `Error`: set locally when the user cancels at the bank/consent
         //   page (we receive an error callback or the user clicks Cancel
         //   on the mock consent page). The provider, having no notion of
@@ -736,11 +802,10 @@ where
                 }
                 Err(err) => return Err(err),
             }
+        } else if force_refresh && record.status() == ConsentRecordStatus::AwaitingAuthorization {
+            record = self.settle_pending(consent_id, record).await?;
         } else if force_refresh {
-            debug!(
-                consent_id,
-                "Skipping force-refresh: consent is awaiting authorization"
-            );
+            debug!(consent_id, "Skipping force-refresh: consent is in error");
         }
 
         debug!(consent_id, status = ?record.status(), "Consent retrieved");
@@ -1875,6 +1940,13 @@ mod tests {
                 Output = Result<ConsentRefreshResult<TestProviderData>, DomainError>,
             > + Send;
 
+            fn refresh_pending_authorization(
+                &self,
+                provider_data: &TestProviderData,
+            ) -> impl Future<
+                Output = Result<Option<ConsentRefreshResult<TestProviderData>>, DomainError>,
+            > + Send;
+
             fn revoke(
                 &self,
                 provider_data: &TestProviderData,
@@ -1965,6 +2037,20 @@ mod tests {
             .returning(move |_| {
                 let e = err.clone();
                 Box::pin(async move { Err(e) })
+            });
+        mock
+    }
+
+    /// Creates a `MockProvider` expecting a single `refresh_pending_authorization()` call.
+    fn mock_provider_for_pending(
+        answer: Result<Option<ConsentRefreshResult<TestProviderData>>, DomainError>,
+    ) -> MockProvider {
+        let mut mock = MockProvider::new();
+        mock.expect_refresh_pending_authorization()
+            .times(1)
+            .returning(move |_| {
+                let a = answer.clone();
+                Box::pin(async move { a })
             });
         mock
     }
@@ -2535,24 +2621,169 @@ mod tests {
         assert!(stored.error_detail().is_none());
     }
 
-    #[tokio::test]
-    async fn test_get_consent_force_refresh_skipped_when_awaiting_authorization() {
+    fn pending_expiry() -> DateTime<Utc> {
+        "2030-01-02T03:04:05Z".parse().expect("valid timestamp")
+    }
+
+    fn pending_authorized() -> ConsentRefreshResult<TestProviderData> {
+        ConsentRefreshResult {
+            status: ConsentRecordStatus::Authorized,
+            provider_data: TestProviderData {
+                token: Some("granted-token".to_string()),
+            },
+            error_detail: None,
+            error_code: None,
+            expires_at: Some(pending_expiry()),
+        }
+    }
+
+    /// Runs `get_consent(force_refresh)` on a pending consent against
+    /// `provider` and returns the consent, the record before and after.
+    async fn get_pending_consent(
+        provider: MockProvider,
+        force_refresh: bool,
+    ) -> (
+        ConsentInfo,
+        ConsentRecord<TestProviderData>,
+        ConsentRecord<TestProviderData>,
+    ) {
         let record = make_record(ConsentRecordStatus::AwaitingAuthorization);
-        // MockProvider with no expectations — mockall panics if refresh_consent_status is called.
-        let provider = Arc::new(MockProvider::new());
-        let store = Arc::new(MockStore::with_record(record));
+        let store = Arc::new(MockStore::with_record(record.clone()));
+        // MockProvider panics on any call it does not expect, refresh_consent_status included.
         let service = ConsentServiceOrchestrator::new(
-            provider,
+            Arc::new(provider),
             Arc::clone(&store),
             300,
             Arc::new(Metrics::new()),
         );
 
-        let info = service.get_consent("c-1", true).await.unwrap();
-        assert_eq!(info.status, ConsentStatus::Pending);
+        let info = service
+            .get_consent("c-1", force_refresh)
+            .await
+            .expect("get_consent succeeds");
+        let stored = store
+            .get_by_id("c-1")
+            .await
+            .expect("store read")
+            .expect("consent exists");
+        (info, record, stored)
+    }
 
-        let stored = store.get_by_id("c-1").await.unwrap().unwrap();
-        assert_eq!(stored.status(), ConsentRecordStatus::AwaitingAuthorization);
+    #[tokio::test]
+    async fn test_get_consent_force_refresh_authorizes_pending_consent_the_provider_settled() {
+        let provider = mock_provider_for_pending(Ok(Some(pending_authorized())));
+
+        let (info, _, stored) = get_pending_consent(provider, true).await;
+
+        assert_eq!(info.status, ConsentStatus::Active);
+        assert_eq!(info.expires_at, Some(pending_expiry()));
+        assert_eq!(stored.status(), ConsentRecordStatus::Authorized);
+        assert_eq!(stored.expires_at(), Some(pending_expiry()));
+        assert_eq!(stored.provider_data.token.as_deref(), Some("granted-token"));
+    }
+
+    #[tokio::test]
+    async fn test_get_consent_force_refresh_leaves_pending_consent_the_provider_cannot_tell() {
+        let provider = mock_provider_for_pending(Ok(None));
+
+        let (info, before, stored) = get_pending_consent(provider, true).await;
+
+        assert_eq!(info.status, ConsentStatus::Pending);
+        assert_eq!(stored.updated_at, before.updated_at);
+        assert_eq!(format!("{stored:?}"), format!("{before:?}"));
+    }
+
+    #[tokio::test]
+    async fn test_get_consent_force_refresh_keeps_pending_consent_when_the_provider_fails() {
+        let provider = mock_provider_for_pending(Err(DomainError::ProviderError {
+            message: "lookup failed".to_string(),
+        }));
+
+        let (info, before, stored) = get_pending_consent(provider, true).await;
+
+        assert_eq!(info.status, ConsentStatus::Pending);
+        assert_eq!(stored.updated_at, before.updated_at);
+        assert_eq!(format!("{stored:?}"), format!("{before:?}"));
+    }
+
+    #[tokio::test]
+    async fn test_get_consent_without_force_refresh_never_asks_about_a_pending_consent() {
+        let mut provider = MockProvider::new();
+        provider.expect_refresh_pending_authorization().never();
+
+        let (info, before, stored) = get_pending_consent(provider, false).await;
+
+        assert_eq!(info.status, ConsentStatus::Pending);
+        assert_eq!(format!("{stored:?}"), format!("{before:?}"));
+    }
+
+    /// The consent is revoked while the provider is asked: the settlement
+    /// loses and the revocation stands.
+    #[tokio::test]
+    async fn test_get_consent_force_refresh_settlement_never_overwrites_a_concurrent_change() {
+        let record = make_record(ConsentRecordStatus::AwaitingAuthorization);
+        let mut revoked = record.clone();
+        revoked.set_revoked(record.updated_at + Duration::seconds(1));
+        let store = Arc::new(MockStore::with_record(record));
+        let mut provider = MockProvider::new();
+        let concurrent = Arc::clone(&store);
+        provider
+            .expect_refresh_pending_authorization()
+            .times(1)
+            .returning(move |_| {
+                *concurrent.record.lock().expect("lock poisoned") = Some(revoked.clone());
+                Box::pin(async { Ok(Some(pending_authorized())) })
+            });
+        let service = ConsentServiceOrchestrator::new(
+            Arc::new(provider),
+            Arc::clone(&store),
+            300,
+            Arc::new(Metrics::new()),
+        );
+
+        let info = service
+            .get_consent("c-1", true)
+            .await
+            .expect("get_consent succeeds");
+
+        assert_eq!(info.status, ConsentStatus::Revoked);
+        let stored = store
+            .get_by_id("c-1")
+            .await
+            .expect("store read")
+            .expect("consent exists");
+        assert_eq!(stored.status(), ConsentRecordStatus::Revoked);
+        assert_eq!(stored.provider_data.token, None);
+    }
+
+    #[tokio::test]
+    async fn test_get_consent_force_refresh_settlement_of_a_deleted_consent_is_not_found() {
+        let store = Arc::new(MockStore::with_record(make_record(
+            ConsentRecordStatus::AwaitingAuthorization,
+        )));
+        let mut provider = MockProvider::new();
+        let concurrent = Arc::clone(&store);
+        provider
+            .expect_refresh_pending_authorization()
+            .times(1)
+            .returning(move |_| {
+                *concurrent.record.lock().expect("lock poisoned") = None;
+                Box::pin(async { Ok(Some(pending_authorized())) })
+            });
+        let service = ConsentServiceOrchestrator::new(
+            Arc::new(provider),
+            Arc::clone(&store),
+            300,
+            Arc::new(Metrics::new()),
+        );
+
+        let result = service.get_consent("c-1", true).await;
+
+        assert!(
+            matches!(result, Err(DomainError::ConsentNotFound { ref consent_id }) if consent_id == "c-1"),
+            "{result:?}"
+        );
+        assert!(store.record.lock().expect("lock poisoned").is_none());
     }
 
     // ── get_auth_token tests ────────────────────────────────────────────
