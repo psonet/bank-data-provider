@@ -52,8 +52,9 @@ PlaidIntegration (TransactionSyncIntegration)
   (`GET /callback/{consent_id}`) with per-consent routing for safe
   concurrent consent flows
 - **PlaidWebhookHandler** for ES256 JWT-verified Plaid webhooks
-- **Compact binary cursors** — scope hash + Plaid cursor + HMAC-SHA256,
-  base58-encoded (mirrors the Yapily cursor pattern)
+- **Compact binary cursors** — the Teller and Yapily layout (scope hash,
+  window end, sequence, day, HMAC-SHA256), base58-encoded; the Plaid cursor
+  stays in the account's sealed `plaid_sync` state (RFC-0020)
 - **Server binary** with HOCON configuration and CLI flags
 
 ## Build
@@ -143,26 +144,26 @@ transactions_refresh`; pass `--product ""` to disable product filtering),
 
 ## Cursor Design
 
-Compact binary format mirroring the Yapily cursor:
+`PlaidDateRangeFilter` issues the 48-byte cursor the Teller and Yapily
+adapters use (`bdp_sync_adapter::cursor::PlaidCursor`): scope hash, window
+end, sequence and worldwide day under the enclave-held cursor key. The
+Plaid cursor no longer leaves the enclave: it is part of the account's
+state in `plaid_sync`, stored under the client cursor that issued it
+(RFC-0020).
 
-```text
-base58( scope_hash_8bytes || worldwide_day_4bytes || plaid_cursor_utf8 || hmac_tag_16bytes )
-```
-
-- **scope_hash** (u64 LE): HMAC-SHA256 of `consent_id || "|" || account_id`,
-  truncated to 8 bytes
-- **worldwide_day** (u32 LE): the `YYYYMMDD` day of the sync that issued the
-  cursor; a request must name a later one (RFC-0019 B3)
-- **plaid_cursor**: raw Plaid `/transactions/sync` cursor as UTF-8; empty
-  for the beginning of the changelog. A first sync that held back everything
-  it read before Plaid gave it a cursor writes its start bound here instead
-  (`0x00 || start_secs (i64 LE) || start_nanos (u32 LE)`), and the next sync
-  filters by it
-- **hmac_tag**: truncated HMAC-SHA256 (16 bytes) under the cursor key the
-  enclave derives at boot
+A cursor of the earlier format, which carried the Plaid cursor, is refused
+as invalid: an account synced with one starts again from a start date.
 
 Full consent_id/account_id strings are NOT stored in the cursor — only
 their hash. Scope validation recomputes the hash at the call site.
+
+## Metrics
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `plaid_sync_pages_total` | — | `/transactions/sync` pages drained |
+| `plaid_sync_mutation_restarts_total` | — | Drains restarted because the Item changed mid-pagination; a sync fails with `UNAVAILABLE` after three |
+| `plaid_sync_changes_total` | `outcome` | What each finished sync did with the changes in the account's state: `released` (delivered as added or modified), `removed` (delivered as removed), `held` (settled after the window end and kept; one held over three syncs counts three times), `pre_start` (settled before the requested start, dropped), `already_delivered` (delivered by an earlier sync and seen again in a stream drained from its start, dropped) |
 
 ## Callback Design
 

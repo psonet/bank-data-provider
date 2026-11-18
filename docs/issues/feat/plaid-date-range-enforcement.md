@@ -4,6 +4,7 @@
 **Type:** feat
 **Branch:** feat/add-plaid-provider
 **Date:** 2026-03-03
+**Superseded by:** RFC-0020 (the re-call cursor positioning is gone)
 
 ---
 

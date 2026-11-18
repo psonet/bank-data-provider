@@ -68,6 +68,13 @@ impl PlaidError {
     pub fn is_item_login_required(&self) -> bool {
         matches!(self, PlaidError::Api { error_code, .. } if error_code == "ITEM_LOGIN_REQUIRED")
     }
+
+    /// Returns `true` if the Item changed while a `/transactions/sync`
+    /// pagination was in progress, which must restart from its first cursor.
+    pub fn is_mutation_during_pagination(&self) -> bool {
+        matches!(self, PlaidError::Api { error_code, .. }
+            if error_code == "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION")
+    }
 }
 
 // ── Response types ────────────────────────────────────────────────────
@@ -830,12 +837,14 @@ impl PlaidClient {
     /// Fetch incremental transaction updates via the sync endpoint.
     ///
     /// Pass `cursor = None` for the initial sync. The response includes
-    /// a `next_cursor` to pass in subsequent calls.
+    /// a `next_cursor` to pass in subsequent calls. With `account_id`, the
+    /// updates and the cursor are that account's own stream.
     pub async fn transactions_sync(
         &self,
         access_token: &str,
         cursor: Option<&str>,
         count: Option<i32>,
+        account_id: Option<&str>,
     ) -> Result<TransactionsSyncResponse, PlaidError> {
         debug!(cursor = ?cursor, "POST /transactions/sync");
         let page_count = count
@@ -843,6 +852,7 @@ impl PlaidClient {
             .unwrap_or(NonZeroU64::new(100).expect("100 > 0"));
 
         let options = api_client::types::TransactionsSyncRequestOptions {
+            account_id: account_id.map(String::from),
             personal_finance_category_version: Some(
                 api_client::types::PersonalFinanceCategoryVersion::V2,
             ),
@@ -1601,7 +1611,7 @@ mod tests {
             .await;
 
         let result = client
-            .transactions_sync("access-sandbox-token", None, None)
+            .transactions_sync("access-sandbox-token", None, None, None)
             .await
             .unwrap();
 
@@ -1619,6 +1629,48 @@ mod tests {
             result.transactions_update_status,
             TransactionsUpdateStatus::HistoricalUpdateComplete
         );
+    }
+
+    #[tokio::test]
+    async fn test_transactions_sync_sends_the_account_id() {
+        let (server, client) = make_client().await;
+        Mock::given(method("POST"))
+            .and(path("/transactions/sync"))
+            .and(body_partial_json(json!({
+                "count": 500,
+                "options": { "account_id": "acc-1" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "added": [],
+                "modified": [],
+                "removed": [],
+                "next_cursor": "cursor-1",
+                "has_more": false,
+                "accounts": [],
+                "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE",
+                "request_id": "req-1"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        client
+            .transactions_sync("access-token", None, Some(500), Some("acc-1"))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn test_mutation_during_pagination_is_recognised() {
+        let api = |error_code: &str| PlaidError::Api {
+            error_type: "TRANSACTIONS_ERROR".into(),
+            error_code: error_code.into(),
+            message: String::new(),
+            http_status: 400,
+        };
+
+        assert!(api("TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION").is_mutation_during_pagination());
+        assert!(!api("ITEM_LOGIN_REQUIRED").is_mutation_during_pagination());
     }
 
     #[tokio::test]
@@ -1670,7 +1722,7 @@ mod tests {
             .await;
 
         let result = client
-            .transactions_sync("access-token", Some("cursor-page-2"), Some(100))
+            .transactions_sync("access-token", Some("cursor-page-2"), Some(100), None)
             .await
             .unwrap();
 

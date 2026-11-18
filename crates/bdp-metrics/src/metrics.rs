@@ -251,6 +251,13 @@ pub struct Metrics {
     pub provider_unsupported_account_total: Family<ProviderAccountTypeLabel, Counter>,
     /// Cursor state transitions
     pub provider_cursor_transitions_total: Counter,
+    /// Plaid `/transactions/sync` pages drained (RFC-0020).
+    pub plaid_sync_pages_total: Counter,
+    /// Plaid drains restarted after the Item changed mid-pagination.
+    pub plaid_sync_mutation_restarts_total: Counter,
+    /// Held Plaid changes by what each sync did with them (`released`,
+    /// `removed`, `held`, ...): one held over three syncs counts three times.
+    pub plaid_sync_changes_total: Family<OutcomeLabel, Counter>,
 
     // ── Consent Service Metrics ──────────────────────────────────────────
     /// Total extend consent attempts (success + failure)
@@ -587,6 +594,27 @@ impl Metrics {
             provider_cursor_transitions_total.clone(),
         );
 
+        let plaid_sync_pages_total = Counter::default();
+        registry.register(
+            "plaid_sync_pages",
+            "Plaid /transactions/sync pages drained",
+            plaid_sync_pages_total.clone(),
+        );
+
+        let plaid_sync_mutation_restarts_total = Counter::default();
+        registry.register(
+            "plaid_sync_mutation_restarts",
+            "Plaid drains restarted after the Item changed mid-pagination",
+            plaid_sync_mutation_restarts_total.clone(),
+        );
+
+        let plaid_sync_changes_total = Family::<OutcomeLabel, Counter>::default();
+        registry.register(
+            "plaid_sync_changes",
+            "Held Plaid changes by what each sync did with them",
+            plaid_sync_changes_total.clone(),
+        );
+
         // Consent service metrics
         let consent_extend_total = Counter::default();
         registry.register(
@@ -694,6 +722,9 @@ impl Metrics {
             provider_accounts_filtered_total,
             provider_unsupported_account_total,
             provider_cursor_transitions_total,
+            plaid_sync_pages_total,
+            plaid_sync_mutation_restarts_total,
+            plaid_sync_changes_total,
             consent_extend_total,
             consent_extend_duration_seconds,
             consent_extend_failures_total,
@@ -1108,5 +1139,26 @@ mod tests {
             .expect("encode should succeed");
 
         assert!(buf.contains("provider_api_errors_total"));
+    }
+
+    #[test]
+    fn test_plaid_sync_metrics_in_registry() {
+        let metrics = Metrics::new();
+        metrics.plaid_sync_pages_total.inc();
+        metrics.plaid_sync_mutation_restarts_total.inc();
+        metrics
+            .plaid_sync_changes_total
+            .get_or_create(&OutcomeLabel {
+                outcome: "held".to_string(),
+            })
+            .inc();
+
+        let mut buf = String::new();
+        prometheus_client::encoding::text::encode(&mut buf, metrics.registry())
+            .expect("encode should succeed");
+
+        assert!(buf.contains("plaid_sync_pages_total 1"));
+        assert!(buf.contains("plaid_sync_mutation_restarts_total 1"));
+        assert!(buf.contains(r#"plaid_sync_changes_total{outcome="held"} 1"#));
     }
 }

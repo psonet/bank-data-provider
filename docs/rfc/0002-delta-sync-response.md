@@ -1130,12 +1130,11 @@ All items below are implemented:
 Plaid implements Strategy B via `bdp-plaid`. The pipeline uses a
 hybrid two-layer approach for date-range enforcement:
 
-- **Layer 1 — `PlaidDateRangeFilter`** (`bdp-plaid` crate): Calls
-  `PlaidClient::transactions_sync` directly. Filters `Added`/`Modified`
-  changes by `[start_date, end_timestamp]` and uses a re-call approach
-  for cursor positioning at date boundaries. `Removed` changes pass
-  through unconditionally. Replaces `PlaidIntegration` in the
-  transaction sync role.
+- **Layer 1 — `PlaidDateRangeFilter`** (`bdp-plaid` crate): Drains each
+  account's `/transactions/sync` stream and holds what settled after
+  `end_timestamp` in the sealed `plaid_sync` state until a later window
+  covers it (RFC-0020). Replaces `PlaidIntegration` in the transaction
+  sync role.
 - **Layer 2 — Commitment Guard** (`bdp-sync-commitment` crate): Before
   processing a `Modified` or `Removed` change, checks whether the key
   exists in the commitment tree via `tree.prove()`. Skips uncommitted
@@ -1177,9 +1176,9 @@ handled by `PlaidDateRangeFilter`. No `TransactionSyncAdapter` or
     derived base URLs. 19 unit tests.
 15. ✅ **PlaidDateRangeFilter** — implements `TransactionSyncIntegration`
     with date-range enforcement. Filters by `[start_date, end_timestamp]`
-    using settlement date. Uses re-call approach to position the cursor
-    before post-end-date transactions. `FilterBatchInfo` carries Plaid
-    cursor, scope hash, and optional start date.
+    using settlement date. Since RFC-0020 it drains the account's own
+    stream and holds post-end changes in `plaid_sync` instead of
+    positioning the cursor before them.
 16. ✅ **`TransactionChange::Removed` gains `id_hash`** — pre-computed
     `SHA-256(id)` field added to the `Removed` variant. Fixes
     `CommitmentSupport::key()` which previously returned `[0u8; 32]` for
