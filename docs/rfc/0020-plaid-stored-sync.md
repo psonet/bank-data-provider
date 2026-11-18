@@ -194,7 +194,7 @@ StoredTransaction {
   stamped when released, and anything else in Plaid's response (merchant,
   location, counterparties, categories, payment metadata).
 - `is_spending` is stored as derived. The category it is derived from is
-  not.
+  not. `is_mutable` is stored as mapped.
 - A transaction rebuilt from a `StoredTransaction` and the account's bank
   identifier is identical to the one mapped from Plaid, so its content hash
   and leaf do not change.
@@ -257,9 +257,11 @@ exist only inside the enclave.
 - **Exposure on enclave compromise.** A compromised enclave already sees
   every transaction in flight. It now also reads the held transactions,
   usually less than a day per account.
-- **A lost state.** A change made between the last sync and a sync that
-  finds no state is not delivered for transactions the submitter already
-  received. This is the same window as the transition below.
+- **A lost state.** A sync that finds no state does not deliver a change
+  Plaid made since the last sync to a transaction the submitter already
+  received, nor a transaction Plaid reported in that time that settled at
+  or before the last window's end. The transition below has the same
+  window, counted from the last window's end.
 
 ## Stages
 
@@ -273,7 +275,7 @@ exist only inside the enclave.
 - The consent eraser.
 - The classification documents.
 
-### Stage 3 — The provider
+### Stage 3 — The provider — *implemented*
 
 - The account state, its store trait and its KV implementation in
   `bdp-plaid`, as `KvChainStore` lives with the reference rates.
@@ -290,17 +292,19 @@ start bound, under the current Plaid labels, and no window end. It is
 accepted for one sync:
 
 1. It is authenticated, and its scope and day are checked as today.
-2. Its Plaid cursor or start bound is ignored: a filtered stream must start
-   from no cursor.
+2. Its Plaid cursor is ignored: a filtered stream must start from no
+   cursor.
 3. The account's stream is drained from the start.
-4. `consumed_till` is 10:00Z of the day it carries, the earliest end B2
-   allows for that day. `added` entries settled at or before it were
+4. A cursor with a start bound delivered nothing yet, so the sync is a
+   first sync from that bound.
+5. Otherwise `consumed_till` is 10:00Z of the day it carries, the earliest
+   end B2 allows for that day. `added` entries settled at or before it were
    delivered before, or fell before the chain's first window, and are
    dropped. A bound taken from the request instead would drop the days a
    submitter skipped (RFC-0019 C3). An entry between that bound and the
    real end is delivered again, and the commitment proves a re-delivered
    `Added` for a key it holds as `Modified`.
-5. The outgoing cursor has the new format.
+6. The outgoing cursor has the new format.
 
 ## Resolved Questions
 

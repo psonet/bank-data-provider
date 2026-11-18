@@ -52,8 +52,9 @@ PlaidIntegration (TransactionSyncIntegration)
   (`GET /callback/{consent_id}`) with per-consent routing for safe
   concurrent consent flows
 - **PlaidWebhookHandler** for ES256 JWT-verified Plaid webhooks
-- **Compact binary cursors** — scope hash + Plaid cursor + HMAC-SHA256,
-  base58-encoded (mirrors the Yapily cursor pattern)
+- **Compact binary cursors** — the Teller and Yapily layout (scope hash,
+  window end, sequence, day, HMAC-SHA256), base58-encoded; the Plaid cursor
+  stays in the account's sealed `plaid_sync` state (RFC-0020)
 - **Server binary** with HOCON configuration and CLI flags
 
 ## Build
@@ -143,7 +144,15 @@ transactions_refresh`; pass `--product ""` to disable product filtering),
 
 ## Cursor Design
 
-Compact binary format mirroring the Yapily cursor:
+`PlaidDateRangeFilter` issues the 48-byte cursor the Teller and Yapily
+adapters use (`bdp_sync_adapter::cursor::PlaidCursor`): scope hash, window
+end, sequence and worldwide day under the enclave-held cursor key. The
+Plaid cursor no longer leaves the enclave: it is part of the account's
+state in `plaid_sync`, stored under the client cursor that issued it
+(RFC-0020).
+
+A cursor of the earlier format is accepted for one sync; its Plaid cursor is
+ignored and the account's stream is drained from its start:
 
 ```text
 base58( scope_hash_8bytes || worldwide_day_4bytes || plaid_cursor_utf8 || hmac_tag_16bytes )

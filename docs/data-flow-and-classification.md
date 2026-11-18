@@ -237,13 +237,11 @@ provider (RFC-0002):
   `TransactionSyncAdapter` by comparing current transaction batches
   against stored content-hash snapshots.
 - **Path B (native sync providers — Plaid):** Produced by
-  `PlaidDateRangeFilter`, which calls Plaid's `/transactions/sync`
-  directly. `PlaidDateRangeFilter` filters `Added`/`Modified` changes
-  by `[start_date, end_timestamp]` and uses a re-call approach to
-  position the cursor correctly at date boundaries. `Removed` changes
-  pass through unconditionally (Plaid provides no date or account
-  information for removals). No `TransactionSyncAdapter` or
-  `SnapshotStore` is involved.
+  `PlaidDateRangeFilter`, which drains each account's own
+  `/transactions/sync` stream into the account's state in `plaid_sync`
+  and releases what settled up to `end_timestamp`; what settled later stays
+  held there until a later window covers it (RFC-0020). No
+  `TransactionSyncAdapter` or `SnapshotStore` is involved.
 
 In both cases each change is enriched with commitment proofs (RFC-0003)
 and an Ed25519 enclave signature (RFC-0004) before being streamed to

@@ -5,9 +5,9 @@
 
 //! Plaid bank-data-provider gRPC + HTTP server binary.
 //!
-//! Wires the Plaid Path B pipeline: PlaidDateRangeFilter wraps PlaidClient
-//! with date-range enforcement, then feeds into TransactionSyncCommitment
-//! (no TransactionSyncAdapter, no SnapshotStore).
+//! Wires the Plaid Path B pipeline: PlaidDateRangeFilter drains each
+//! account's Plaid stream into its `plaid_sync` state (RFC-0020), then feeds
+//! into TransactionSyncCommitment (no TransactionSyncAdapter, no SnapshotStore).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,7 +25,8 @@ use bdp_metrics::{start_management_server_with_routes, verbosity_to_filter, Metr
 use bdp_plaid::config::{ConfigRoot, PlaidConfig, StoreConfig};
 use bdp_plaid::{
     callback_router, webhook_router_raw, JwkKeyCache, PlaidCallbackHandler, PlaidClient,
-    PlaidDateRangeFilter, PlaidIntegration, PlaidProviderData, PlaidWebhookHandler,
+    PlaidDateRangeFilter, PlaidIntegration, PlaidProviderData, PlaidSyncStoreKv,
+    PlaidWebhookHandler,
 };
 use bdp_reference_rate::{reference_certs_router, ChainStore, KvChainStore};
 use bdp_store::{open_stores_and_run, RunWithStores, SealedStores};
@@ -128,8 +129,8 @@ async fn run_server<S>(
             config.consent.common.max_confirmation_age_secs,
             Arc::clone(&metrics),
         )
-        // RFC-0014: deleting a consent erases its snapshots, tree states and
-        // sync heads too.
+        // RFC-0014: deleting a consent erases its snapshots, tree states, sync
+        // heads and held Plaid changes too.
         .with_eraser(Arc::clone(&stores.eraser)),
     );
     // RFC-0014: consents that can no longer produce data are deleted after
@@ -144,12 +145,13 @@ async fn run_server<S>(
         tokio::spawn(Arc::clone(&consent_service).run_retention_janitor(retention));
     }
 
-    // Path B pipeline: PlaidDateRangeFilter → commitment → prover → orchestrator
-    // PlaidDateRangeFilter wraps PlaidIntegration with date-range enforcement
-    // and re-call cursor positioning. No TransactionSyncAdapter, no SnapshotStore.
+    // Path B pipeline: PlaidDateRangeFilter → commitment → prover → orchestrator.
+    // No TransactionSyncAdapter: account states live in plaid_sync (RFC-0020).
     let date_filter = Arc::new(PlaidDateRangeFilter::new(
         Arc::clone(&client),
+        Arc::new(PlaidSyncStoreKv::new(stores.plaid_sync)),
         cursor_keys.clone(),
+        Arc::clone(&metrics),
     ));
     let commitment = Arc::new(
         TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(

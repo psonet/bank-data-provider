@@ -1318,7 +1318,7 @@ scheme (§5–6: epoch KEKs derived by a threshold OPRF) is not built.
 | `sync_heads` | Per-account commitment sequence, cursor, root and lease (RFC-0012) | Sealed, `seed`: losing a head breaks the account's chain, so it never expires with an epoch; erased with the consent |
 | `snapshots` | `transaction_id → SHA-256(content)` per `(consent, account, cursor)` | Sealed, `epoch` (6.4): unreadable once the day's epoch is dropped; 21-day TTL; erased with the consent on delete (RFC-0014) |
 | `sync_state` | Verkle tree state: KZG commitments and leaf hashes | Sealed, `epoch`; 21-day TTL; erased with the consent on delete (RFC-0014) |
-| `plaid_sync` | Per `(consent, account, cursor)`: the account's Plaid cursor and the transactions its stream reported that the submitter has not received yet (RFC-0020) | Sealed, `epoch` only (the configuration refuses another strategy); 21-day TTL; erased with the consent on delete |
+| `plaid_sync` | Per `(consent, account, cursor)`: the account's Plaid cursor and the transactions its stream reported that the submitter has not received yet (RFC-0020) | Sealed, `epoch` only (the configuration refuses another strategy); 21-day TTL; the next sync deletes its predecessor's state; erased with the consent on delete |
 | `instances` | Instance heartbeats (RFC-0012) | Plaintext (`none`): 15-second liveness records |
 | `store_meta` | One row per UTC day, `epoch:<day>`: that day's epoch key (RFC-0014) | Sealed under the wrap key; inserted with compare-and-swap; dropped after `epoch_retention_days` |
 | `tee.snp.identity_cache_path` (a file, not in the KV store) | The SNP enclave seed | Ciphertext under an HKDF of `SNP_GET_DERIVED_KEY`, so only this guest on this chip (and, by default, this binary) can open it |
