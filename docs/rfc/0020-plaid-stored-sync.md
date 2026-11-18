@@ -1,6 +1,6 @@
-# RFC-0020: Stored Plaid Sync — Hold Changes, Not Ids
+# RFC-0020: Stored Plaid Sync — Hold Changes per Account
 
-- **Status**: Draft
+- **Status**: Accepted
 - **Created**: 2026-11-17
 - **Depends on**: RFC-0002 (delta sync response), RFC-0010 (store envelope),
   RFC-0012 (state continuity, the per-account sync lease), RFC-0014 (erasure
@@ -27,12 +27,11 @@ Plaid's `/transactions/sync` does not fit that shape:
    reads to the end of the log.
 3. **The provider keeps no record of what it read.** Everything past the
    window end must be remembered until a later window covers it. The
-   provider first parked the Plaid cursor before post-end entries by
-   re-calling Plaid with a smaller page, then switched to holding the ids of
-   post-end transactions in `snapshots` and re-fetching them with
-   `/transactions/get` (`PlaidDateRangeFilter`). Each step closed cases the
-   previous one missed, at the cost of a second endpoint, a second failure
-   path and special cases in the cursor payload (`!end:`).
+   provider parks the Plaid cursor before post-end entries by re-calling
+   Plaid with a smaller page (`PlaidDateRangeFilter`), or carries a first
+   sync's start bound in the cursor when Plaid has given none yet. A parked
+   cursor is not a `has_more = false` cursor, so it dies with the next Item
+   update (2).
 4. **Every account reads the whole Item.** The sync calls
    `/transactions/sync` for the Item, while the cursor chain belongs to one
    account. An Item with N accounts is drained N times per day, and each
@@ -151,9 +150,9 @@ the window that releases it, as the hold does today.
 ### The cursor and the state's lifetime
 
 The client cursor keeps scope, sequence, the window end and the worldwide
-day under the enclave-held cursor key (RFC-0019 B3). The Plaid cursor and
-the `!end:` payload move into the stored state, so the Plaid cursor no
-longer leaves the enclave.
+day under the enclave-held cursor key (RFC-0019 B3), in the 48-byte
+`CursorState` layout the Teller and Yapily cursors use. The Plaid cursor
+moves into the stored state, so it no longer leaves the enclave.
 
 Every sync writes its state under its outgoing cursor and leaves the state
 under the incoming cursor in place:
@@ -161,9 +160,9 @@ under the incoming cursor in place:
 - **Retry.** A retry from the same incoming cursor reads the same state and
   drains from the same Plaid cursor. Plaid keeps a durable cursor valid for
   at least a year, so the retry sees every change the failed attempt saw,
-  and possibly more. A retry of the same day issues the same outgoing
-  cursor and replaces the state under it, as it replaces the snapshot and
-  the tree state.
+  and possibly more. A retry of the same day with the same window end
+  issues the same outgoing cursor and replaces the state under it, as it
+  replaces the snapshot and the tree state.
 - **Cleanup.** A sync from cursor N proves the submitter received N, so the
   state under N's predecessor is no longer needed. The sync deletes it
   after its own write succeeds. A chain the submitter abandons expires with
@@ -183,9 +182,9 @@ the window end.
 ```text
 StoredTransaction {
     // Canonical part: the diff, the commitment and the fingerprint use it.
-    id, status, amount { currency, base, atto }, settlement_secs, is_spending,
+    id, status, amount { currency, base, atto }, settlement_date, is_spending,
     // Descriptive part: returned to the submitter, covered by the content hash.
-    name, initiation_secs,
+    name, initiation_date,
 }
 ```
 
@@ -213,7 +212,6 @@ StoredTransaction {
   makes any older copy unreadable (RFC-0014).
 - The consent eraser deletes the namespace by the consent-id prefix,
   together with `snapshots`, `sync_state` and `sync_heads`.
-- The held-id set in `snapshots` goes away.
 
 ### Keys and instance replacement
 
@@ -265,51 +263,53 @@ exist only inside the enclave.
 
 ## Stages
 
-### Stage 1 — This RFC — *draft*
+### Stage 1 — This RFC — *accepted*
 
 ### Stage 2 — The store
 
-- The `plaid_sync` namespace, its domain store trait and its KV
-  implementation.
+- The `plaid_sync` namespace, sealed and wired like `reference_certs`
+  (RFC-0018).
 - The namespace added to every provider's namespace list.
 - The consent eraser.
 - The classification documents.
 
 ### Stage 3 — The provider
 
+- The account state, its store trait and its KV implementation in
+  `bdp-plaid`, as `KvChainStore` lives with the reference rates.
 - `account_id` on `/transactions/sync`.
-- `apply` and `reduce` replace the held-id set and the `/transactions/get`
-  re-fetch in `PlaidDateRangeFilter`.
+- `apply` and `reduce` replace the cursor re-positioning in
+  `PlaidDateRangeFilter`.
 - The cursor without the Plaid cursor, and the transition.
 - Metrics: drained pages, mutation restarts, held and released changes.
 
 ## Compatibility
 
-A cursor in the field carries an Item-wide Plaid cursor, optionally with
-`!end:<micros>`, under the current Plaid labels. It is accepted for one
-sync:
+A cursor in the field carries an Item-wide Plaid cursor or a first sync's
+start bound, under the current Plaid labels, and no window end. It is
+accepted for one sync:
 
 1. It is authenticated, and its scope and day are checked as today.
-2. Its Plaid cursor is ignored: a filtered stream must start from no
-   cursor.
+2. Its Plaid cursor or start bound is ignored: a filtered stream must start
+   from no cursor.
 3. The account's stream is drained from the start.
-4. `consumed_till` is the end it carries, or `end_timestamp − 24h` when it
-   has no `!end:`. `added` entries settled at or before it were delivered
-   before, or fell before the chain's first window, and are dropped.
-5. Post-end ids an older sync held in `snapshots` need no special handling.
-   They settled after `consumed_till`, so they arrive again in the drain and
-   are released when a window covers them.
-6. The outgoing cursor has the new format.
+4. `consumed_till` is 10:00Z of the day it carries, the earliest end B2
+   allows for that day. `added` entries settled at or before it were
+   delivered before, or fell before the chain's first window, and are
+   dropped. A bound taken from the request instead would drop the days a
+   submitter skipped (RFC-0019 C3). An entry between that bound and the
+   real end is delivered again, and the commitment proves a re-delivered
+   `Added` for a key it holds as `Modified`.
+5. The outgoing cursor has the new format.
 
-## Open Questions
+## Resolved Questions
 
-1. **Removing the predecessor state.** Proposed: delete it on the next
-   sync. The alternative is to leave it to the TTL, which keeps more held
-   data at rest.
-2. **The transition.** Accept old cursors once (proposed), or require
-   submitters to start new chains with a first sync?
-3. **`name` at rest.** It is the most personal held field. It is in the
-   gRPC response and in the content hash, so dropping it changes every leaf
-   value and needs its own RFC.
-4. **Drain page size.** 100 today. Plaid allows up to 500, which shortens
-   the first drain of an account.
+1. **Removing the predecessor state.** The next sync deletes it. Leaving it
+   to the TTL would keep more held data at rest.
+2. **The transition.** Old cursors are accepted once; submitters keep their
+   chains.
+3. **`name` at rest.** It stays. It is the most personal held field, but it
+   is in the gRPC response and in the content hash, so dropping it changes
+   every leaf value and needs its own RFC.
+4. **Drain page size.** 500, Plaid's maximum, which shortens the first
+   drain of an account.
