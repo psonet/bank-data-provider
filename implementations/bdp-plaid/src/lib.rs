@@ -28,10 +28,14 @@ pub mod consent_callback_handler;
 pub(crate) mod cursor;
 pub(crate) mod date_filter;
 pub mod integration;
+pub(crate) mod sync_state;
+pub(crate) mod sync_store;
 pub(crate) mod webhook;
 
 pub use client::{InstitutionsGetPage, PlaidClient, PlaidInstitution};
 pub use consent_callback_handler::{callback_router, PlaidCallbackHandler};
 pub use date_filter::PlaidDateRangeFilter;
 pub use integration::{PlaidBatchInfo, PlaidIntegration, PlaidProviderData};
+pub use sync_state::AccountSyncState;
+pub use sync_store::{PlaidSyncStore, PlaidSyncStoreKv, PLAID_SYNC_NAMESPACE};
 pub use webhook::{webhook_router_raw, JwkKeyCache, PlaidWebhookHandler};
