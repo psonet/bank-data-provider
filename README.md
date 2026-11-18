@@ -186,6 +186,7 @@ trait. No domain crate depends on a concrete storage backend.
 | `SnapshotStoreKv` | `tx_id → content_hash` maps | `{consent}:{account}:{cursor}` | `snapshots` |
 | `CommitmentStoreKv` | Serialized Verkle tree state | `{consent}:{account}:{cursor}` | `sync_state` |
 | `SyncHeadStoreKv` | Per-account sync head: commitment sequence, last cursor and root, lease (RFC-0012) | `{consent}:{account}` | `sync_heads` |
+| `PlaidSyncStoreKv` (`bdp-plaid`) | Per-account Plaid stream cursor and the changes not yet delivered, epoch-sealed (RFC-0020) | `{consent}:{account}:{cursor}` | `plaid_sync` |
 | `Heartbeat` | One record per running instance, rewritten with compare-and-swap; a clone or a rolled-back store quarantines the instance (RFC-0012) | `instance:{id}` | `instances` |
 | `KvEpochLedger` | The store envelope's epoch ledger: current and retired key epochs, re-wrap progress, the key id of every epoch ever open (RFC-0014) | `envelope` | `store_meta` |
 
