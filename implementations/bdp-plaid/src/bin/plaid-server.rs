@@ -73,6 +73,7 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
         NamespaceConfig::new("snapshots").with_ttl(retention),
         NamespaceConfig::new("sync_state").with_ttl(retention),
         NamespaceConfig::new("sync_heads"),
+        NamespaceConfig::new("plaid_sync").with_ttl(retention),
         NamespaceConfig::new("instances"),
         NamespaceConfig::new("reference_certs"), // RFC-0018: observed bank certificate chains
         NamespaceConfig::new("store_meta"),

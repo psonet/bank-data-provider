@@ -658,6 +658,7 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
         NamespaceConfig::new("snapshots").with_ttl(retention),
         NamespaceConfig::new("sync_state").with_ttl(retention),
         NamespaceConfig::new("sync_heads"), // RFC-0012: per-account lease and sequence
+        NamespaceConfig::new("plaid_sync").with_ttl(retention), // RFC-0020: held Plaid changes
         NamespaceConfig::new("instances"),  // RFC-0012: instance heartbeat
         NamespaceConfig::new("reference_certs"), // RFC-0018: observed bank certificate chains
         NamespaceConfig::new("store_meta"), // RFC-0014: envelope epoch ledger
@@ -769,7 +770,7 @@ async fn run_server<CS, SS, SSS>(
     // `sync_heads` namespace and a lease duration, and serializes syncs
     // per (consent, account); see the `-server.rs` binaries.
     // RFC-0014: the consent service takes `.with_eraser(KvConsentEraser over
-    // snapshots / sync_state / sync_heads)` so deletes cascade, and the binary
+    // snapshots / sync_state / sync_heads / plaid_sync)` so deletes cascade, and the binary
     // spawns `run_retention_janitor` with `consent.retention`; the sealed
     // namespaces go into an `EnvelopeRuntime` with a `KvEpochLedger` over
     // `store_meta` so the key can rotate.

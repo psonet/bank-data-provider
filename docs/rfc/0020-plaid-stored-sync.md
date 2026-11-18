@@ -265,7 +265,7 @@ exist only inside the enclave.
 
 ### Stage 1 — This RFC — *accepted*
 
-### Stage 2 — The store
+### Stage 2 — The store — *implemented*
 
 - The `plaid_sync` namespace, sealed and wired like `reference_certs`
   (RFC-0018).

@@ -130,6 +130,30 @@ of transaction content hashes.
 
 **Serialization**: bincode.
 
+#### Column Family: `plaid_sync` (Plaid only, RFC-0020)
+
+Cursor-keyed account sync state: the durable Plaid cursor of the account's
+stream and the changes it reported that the submitter has not received yet,
+mostly the part of a day that settled after the window end.
+
+| Field | Classification | Description |
+|-------|---------------|-------------|
+| **Key**: `{consent_id}:{account_id}:{cursor}` | Metadata | Composite scope key |
+| **Value**: `AccountSyncState` | PFI (sealed) | Plaid cursor, window end, predecessor cursor, and held changes: per transaction its id, status, amount, settlement and initiation dates, `is_spending` and name (Plaid's description, which often names the merchant) |
+
+**Classification exception**: Transaction data is persisted only in
+`plaid_sync`: the canonical and descriptive fields of the transactions an
+account's stream reported and the submitter has not yet received, sealed
+under the epoch envelope, bounded by retention and erased with the consent.
+Raw provider payloads are never persisted, nor the bank identifier or
+Plaid's merchant, location, counterparty, category and payment-metadata
+fields. For
+this namespace, confidentiality at rest is a cryptographic property: an
+operator with database access reads ciphertext, and the keys exist only
+inside the enclave.
+
+**Serialization**: bincode with a version tag, inside the envelope.
+
 ### 2.2 MockBankDataStore (Development Only)
 
 A separate RocksDB instance used exclusively by the mock provider for
@@ -148,7 +172,8 @@ All data is synthetically generated and deterministic (seeded from
 ## 3. Data in Transit (Never Persisted)
 
 The following data flows through the system in memory during gRPC request
-handling but is **never written to disk**.
+handling but is **never written to disk**, except the held Plaid changes in
+`plaid_sync` (§2.1).
 
 ### 3.1 Account Objects
 
@@ -168,7 +193,7 @@ client. No caching or persistence.
 Loaded in paginated batches from the bank aggregator API. Streamed to the
 gRPC client via a bounded channel (buffer size 16) with backpressure.
 Content hashes are computed in memory for delta sync, but the full
-transaction data is never persisted.
+transaction data is never persisted outside `plaid_sync`.
 
 | Field | Classification |
 |-------|---------------|
@@ -460,8 +485,8 @@ Attestation reports and enclave signatures do not contain PII or PFI:
   unreadable on every instance (RFC-0014).
 - Consents that can no longer produce data (revoked, expired, errored, or
   never authorized) are deleted after a retention horizon, and deleting a
-  consent erases its snapshots, tree states and sync head with it
-  (RFC-0014), so credential-bearing records do not outlive their use.
+  consent erases its snapshots, tree states, sync head and held Plaid
+  changes with it (RFC-0014, RFC-0020), so credential-bearing records do not outlive their use.
 - No credential caching layer exists beyond the consent store.
 
 ### 5.5 State continuity and envelope records (RFC-0012, RFC-0014)
@@ -508,7 +533,7 @@ Four namespaces hold operational state with no PII or PFI:
 | `features` (capability flags) | Metadata | Yes | Yes (gRPC) | `consent_records` |
 | Provider tokens | Credentials | Yes (sealed, RFC-0010) | In memory | `consent_records` (`provider_data`) |
 | API keys | Credentials | No* | In memory | Configuration files only |
-| Transaction data | PFI | No | Yes (gRPC stream) | Memory only |
+| Transaction data | PFI | Held Plaid changes only (sealed, RFC-0020) | Yes (gRPC stream) | Memory; `plaid_sync` until delivered |
 | Account data | PFI | No | Yes (gRPC) | Memory only |
 | Content hashes | Opaque Hashes | Yes (Path A only) | No | `snapshots` (Path A only) |
 | Verkle tree state | Opaque Hashes | Yes | No | `sync_state` |

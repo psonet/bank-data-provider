@@ -41,6 +41,9 @@ pub const NS_SNAPSHOTS: &str = "snapshots";
 pub const NS_SYNC_STATE: &str = "sync_state";
 /// Per-account sync heads (sealed, `seed`: losing one breaks the chain).
 pub const NS_SYNC_HEADS: &str = "sync_heads";
+/// Per-account Plaid changes received and not yet delivered, by cursor
+/// (RFC-0020; sealed, `epoch`).
+pub const NS_PLAID_SYNC: &str = "plaid_sync";
 /// Instance heartbeats (RFC-0012; plaintext).
 pub const NS_INSTANCES: &str = "instances";
 /// Certificate chains the central-bank reference sources presented, by the
@@ -53,13 +56,14 @@ pub const NS_REFERENCE_CERTS: &str = "reference_certs";
 pub const NS_STORE_META: &str = crate::envelope::META_NAMESPACE;
 
 /// The namespaces [`wire_sealed_stores`] opens, in the order it opens them.
-pub const NAMESPACES: [&str; 9] = [
+pub const NAMESPACES: [&str; 10] = [
     NS_CONSENT_RECORDS,
     NS_PENDING_INDEX,
     NS_PROVIDER_REF_INDEX,
     NS_SNAPSHOTS,
     NS_SYNC_STATE,
     NS_SYNC_HEADS,
+    NS_PLAID_SYNC,
     NS_INSTANCES,
     NS_REFERENCE_CERTS,
     NS_STORE_META,
@@ -90,6 +94,9 @@ pub struct SealedStores<S, State> {
     /// the reference sources presented, for `bdp_reference_rate::KvChainStore`
     /// and the `/tee/reference-certs/{leaf}` endpoint.
     pub reference_certs: EnvelopeKvStore<S>,
+    /// The `plaid_sync` namespace (RFC-0020), for the Plaid provider's
+    /// account sync state store.
+    pub plaid_sync: EnvelopeKvStore<S>,
 }
 
 impl<S: std::fmt::Debug, State> std::fmt::Debug for SealedStores<S, State> {
@@ -147,6 +154,7 @@ where
         sealed(NS_SNAPSHOTS)?,
         sealed(NS_SYNC_STATE)?,
         sealed(NS_SYNC_HEADS)?,
+        sealed(NS_PLAID_SYNC)?,
     ));
     let heartbeat = if heartbeat_secs > 0 {
         Some((
@@ -157,6 +165,7 @@ where
         None
     };
     let reference_certs = sealed(NS_REFERENCE_CERTS)?;
+    let plaid_sync = sealed(NS_PLAID_SYNC)?;
     Ok(SealedStores {
         consent_store,
         snapshot_store,
@@ -166,6 +175,7 @@ where
         eraser,
         heartbeat,
         reference_certs,
+        plaid_sync,
     })
 }
 
@@ -295,6 +305,7 @@ mod tests {
             SealStrategy::None,
             "certificate chains are public and stored as such"
         );
+        assert_eq!(without.plaid_sync.strategy(), SealStrategy::Epoch);
 
         let mut bad = EnvelopeConfig::default();
         bad.namespaces.insert("typo".into(), SealStrategy::None);

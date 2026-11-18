@@ -381,7 +381,7 @@ impl EnvelopeConfig {
             // Heartbeats carry no secret; the reference sources' certificate
             // chains are public documents served back out as PEM (RFC-0018).
             "instances" | "reference_certs" => SealStrategy::None,
-            "snapshots" | "sync_state" => SealStrategy::Epoch,
+            "snapshots" | "sync_state" | "plaid_sync" => SealStrategy::Epoch,
             _ => SealStrategy::Seed,
         }
     }
@@ -395,8 +395,8 @@ impl EnvelopeConfig {
     }
 
     /// Refuse a configuration naming a namespace the store does not open,
-    /// or the metadata namespace (always sealed under the wrap key), or a
-    /// zero retention.
+    /// or the metadata namespace (always sealed under the wrap key), or
+    /// `plaid_sync` under anything but `epoch`, or a zero retention.
     pub fn validate(&self, known: &[&str]) -> Result<(), String> {
         if self.epoch_retention_days == 0 {
             return Err("tee.store_envelope.epoch_retention_days must be at least 1".into());
@@ -407,6 +407,13 @@ impl EnvelopeConfig {
                     "tee.store_envelope.namespaces: {META_NAMESPACE} holds the epoch rows and is \
                      always sealed; remove it"
                 ));
+            }
+            if name == "plaid_sync" && self.strategy(name) != SealStrategy::Epoch {
+                return Err(
+                    "tee.store_envelope.namespaces: plaid_sync holds transaction data and is \
+                     always epoch-sealed (RFC-0020); remove it"
+                        .into(),
+                );
             }
             if !known.contains(&name.as_str()) {
                 return Err(format!(
@@ -1125,6 +1132,7 @@ mod tests {
         assert_eq!(cfg.strategy("sync_heads"), SealStrategy::Seed);
         assert_eq!(cfg.strategy("snapshots"), SealStrategy::Epoch);
         assert_eq!(cfg.strategy("sync_state"), SealStrategy::Epoch);
+        assert_eq!(cfg.strategy("plaid_sync"), SealStrategy::Epoch);
         assert_eq!(cfg.strategy("instances"), SealStrategy::None);
         let known = ["consent_records", "snapshots", "instances"];
         assert_eq!(cfg.validate(&known), Ok(()));
@@ -1148,6 +1156,20 @@ mod tests {
             .validate(&known)
             .unwrap_err()
             .contains("epoch_retention_days"));
+    }
+
+    #[test]
+    fn test_config_refuses_plaid_sync_under_anything_but_epoch() {
+        let known = ["plaid_sync"];
+        for strategy in [SealStrategy::None, SealStrategy::Seed] {
+            let mut cfg = EnvelopeConfig::default();
+            cfg.namespaces.insert("plaid_sync".into(), strategy);
+            assert!(cfg.validate(&known).unwrap_err().contains("plaid_sync"));
+        }
+        let mut cfg = EnvelopeConfig::default();
+        cfg.namespaces
+            .insert("plaid_sync".into(), SealStrategy::Epoch);
+        assert_eq!(cfg.validate(&known), Ok(()));
     }
 
     #[test]
