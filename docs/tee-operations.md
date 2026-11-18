@@ -1429,7 +1429,8 @@ back into the pending state, so a user re-authorizing an old consent is
 not swept mid-flow. Deletion goes through the same path as
 `DeleteConsent`: the provider is told, and the consent's snapshots, tree
 states, sync heads and pending-index entry are erased with the record
-(`Consent sync state erased snapshots=… sync_states=… sync_heads=…`).
+(`Consent sync state erased snapshots=… sync_states=… sync_heads=…
+extra=…`, where `extra` counts the provider's own namespaces).
 Authorized consents are never touched.
 
 The janitor is **off by default** (`enabled = false`): consent-service
@@ -2666,8 +2667,8 @@ commitment {
 | Erased records skipped | `skipped records sealed under an erased epoch erased=…` (a scan) |
 | Another deployment's store (startup failure) | `epoch:<day> is sealed under wrap key … but this deployment's is …: the enclave identity changed, or this store belongs to another deployment` |
 | Bad envelope config (startup failure) | `tee.store_envelope.namespaces names an unknown namespace …`, `… store_meta holds the epoch rows and is always sealed`, `tee.store_envelope.epoch_retention_days must be at least 1` |
-| Consent erased | `Consent sync state erased … snapshots=… sync_states=… sync_heads=…` |
-| Consent with no record erased | `Erased the sync state of a consent with no record … snapshots=… sync_states=… sync_heads=…` |
+| Consent erased | `Consent sync state erased … snapshots=… sync_states=… sync_heads=… extra=…` |
+| Consent with no record erased | `Erased the sync state of a consent with no record … snapshots=… sync_states=… sync_heads=… extra=…` |
 | Retention | `consent retention janitor started (RFC-0014)`, `Consent deleted by retention … reason=…` |
 | Retention failed on one consent | `Retention could not delete consent consent_id=… reason=… error=…` (the sweep goes on; the next one retries) |
 | Retention policy refused (startup failure) | `Invalid \`consent.retention\` config (RFC-0014): consent.retention.terminal_days must be at least 1`; the janitor's own backstop is `consent retention janitor not started: invalid policy` |
