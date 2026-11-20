@@ -473,6 +473,48 @@ impl TransactionIntegration for AcmeIntegration {
   then leaves the window as an immutable record. Exclude cancelled
   records outright; that reads as `Removed`, which is right.
 
+### The raw read: RawTransactionIntegration (both paths)
+
+Whichever path the sync takes, the provider also implements
+`RawTransactionIntegration` (RFC-0021): a date-range read that
+`ListRawTransactions` serves beside the sync.
+
+```rust
+impl RawTransactionIntegration for AcmeIntegration {
+    /// Position of the next page: an offset, a provider cursor.
+    type Page = AcmeRawPage;
+
+    async fn load_raw(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        consent_token: &str,
+        options: RawLoadingOptions<Self::Page>,
+    ) -> Result<RawBatch<Self::Page>, DomainError> {
+        // Fetch one page of [options.start_timestamp, options.end_timestamp).
+        // options.page is None for the first page.
+    }
+}
+```
+
+- **No side effects.** Read and write no sync state, and persist nothing.
+  If the provider has a stateful delta endpoint, do not use it here: read
+  the range through an endpoint that has no cursor.
+- **Filter nothing by eligibility.** Return pending, posted and cancelled
+  records, consumption or not.
+- **Keep the direction.** The domain `Transaction` carries an unsigned
+  amount. Split your mapper so that one function returns the `Transaction`
+  and the `Direction` the provider's sign gave; the sync path drops the
+  direction, the raw path keeps it. A zero amount is `Unspecified`.
+- **Exact bounds are the caller's.** A page may hold records outside the
+  range (whole calendar days, records newer than the range on the way
+  down a newest-first list). The orchestrator applies `[start, end)` and
+  drops an id a later page repeats. Return `next: None` once the range is
+  exhausted, and never a `next` equal to the page you were asked for: the
+  orchestrator ends the read with an error when it sees one.
+- **Map errors as the sync does**, so a caller sees the same
+  `ReauthorizationRequired` or `TemporarilyUnavailable` from either RPC.
+
 ### Path B: TransactionSyncIntegration (native sync)
 
 Use this path when the provider API already supports delta sync --
@@ -1157,6 +1199,7 @@ responsible for producing correct Added/Modified/Removed items.
 - [ ] Transaction loading — **one** of:
   - [ ] `TransactionIntegration` (Path A: raw batches, delta sync via `TransactionSyncAdapter`)
   - [ ] `TransactionSyncIntegration` (Path B: native sync, provider returns changes directly)
+- [ ] `RawTransactionIntegration` (both paths: the date-range read of RFC-0021, with each transaction's direction), wired into the server binary through `RawTransactionOrchestrator`
 - [ ] Callback handler (if redirect-based auth flow)
 - [ ] Configuration via HOCON with `KvStore` backend selection (in-memory / RocksDB)
 - [ ] Server binary wiring with `NamespaceConfig` + `ConsentStoreKv` / `CommitmentStoreKv`:

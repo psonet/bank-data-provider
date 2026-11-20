@@ -7,6 +7,10 @@
 //! Each streamed change includes sync commitment proofs (RFC-0003) and
 //! an enclave signature (RFC-0004).  The stream ends with an attested
 //! `SyncCommitment` carrying the TEE attestation report.
+//!
+//! `ListRawTransactions` (RFC-0021) is served beside it from a
+//! [`RawTransactionOrchestrator`]: a date-range read that touches none of
+//! the sync pipeline and signs nothing.
 
 use std::sync::Arc;
 
@@ -26,12 +30,13 @@ use crate::net::pso::sra::provider::transaction::v1::{
     list_transactions_response_item, BatchSeal as ProtoBatchSeal,
     BatchSettlement as ProtoBatchSettlement, ChangeType as ProtoChangeType,
     CommitmentProof as ProtoCommitmentProof, ExchangeRate as ProtoExchangeRate,
-    FingerprintSkipReason as ProtoFingerprintSkipReason, ListTransactionsRequest,
-    ListTransactionsResponseItem, ReferenceEvidence as ProtoReferenceEvidence,
-    ReferenceSkipReason as ProtoReferenceSkipReason,
+    FingerprintSkipReason as ProtoFingerprintSkipReason, ListRawTransactionsRequest,
+    ListTransactionsRequest, ListTransactionsResponseItem, RawTransaction as ProtoRawTransaction,
+    ReferenceEvidence as ProtoReferenceEvidence, ReferenceSkipReason as ProtoReferenceSkipReason,
     SettlementAmountSkipReason as ProtoSettlementAmountSkipReason,
     SyncCommitment as ProtoSyncCommitment, Transaction as ProtoTransaction,
-    TransactionChange as ProtoTransactionChange, TransactionStatus as ProtoTransactionStatus,
+    TransactionChange as ProtoTransactionChange, TransactionDirection as ProtoDirection,
+    TransactionStatus as ProtoTransactionStatus,
 };
 use bdp_core::integration::error::DomainError;
 use bdp_core::integration::instance::Quarantine;
@@ -41,7 +46,8 @@ use bdp_core::integration::transaction::{
 };
 use bdp_core::integration::types::{Currency as DomainCurrency, Money as DomainMoney};
 use bdp_core::integration::worldwide_day;
-use bdp_core::integration::TransactionSyncIntegration;
+use bdp_core::integration::{Direction, RawTransactionIntegration, TransactionSyncIntegration};
+use bdp_core::RawTransactionOrchestrator;
 use bdp_core::{consent::ConsentOperations, integration::transaction::After as DAfter};
 use bdp_exchange_rate::ExchangeRateSource;
 use bdp_sync_adapter::TransactionSyncOrchestrator;
@@ -87,33 +93,41 @@ type WrappedOrchestrator<C, B, SS, T, HS, X, E> =
 /// a submitter that starts a day shortly before the last time zone ends it.
 pub const DEFAULT_END_TIMESTAMP_TOLERANCE_SECS: u32 = 3_600;
 
-pub struct TransactionGrpcApi<C, B, SS, T, HS, X, E>
+pub struct TransactionGrpcApi<C, B, SS, T, HS, X, E, R>
 where
     T: SyncCommitment + SyncCommitmentState,
     E: EnclaveOperations,
 {
     orchestrator: WrappedOrchestrator<C, B, SS, T, HS, X, E>,
-    /// RFC-0012: set by the instance heartbeat; syncs are refused while set.
+    /// RFC-0021: the date-range read served beside the sync.
+    raw: Arc<RawTransactionOrchestrator<C, R>>,
+    /// RFC-0012: set by the instance heartbeat; syncs and raw reads are
+    /// refused while set.
     quarantine: Quarantine,
     /// RFC-0019 B5: how far `end_timestamp` may lie after this provider's
     /// clock.
     end_tolerance: Duration,
 }
 
-impl<C, B, SS, T, HS, X, E> TransactionGrpcApi<C, B, SS, T, HS, X, E>
+impl<C, B, SS, T, HS, X, E, R> TransactionGrpcApi<C, B, SS, T, HS, X, E, R>
 where
     T: SyncCommitment + SyncCommitmentState,
     E: EnclaveOperations,
 {
-    pub fn new(orchestrator: WrappedOrchestrator<C, B, SS, T, HS, X, E>) -> Self {
+    pub fn new(
+        orchestrator: WrappedOrchestrator<C, B, SS, T, HS, X, E>,
+        raw: Arc<RawTransactionOrchestrator<C, R>>,
+    ) -> Self {
         Self {
             orchestrator,
+            raw,
             quarantine: Quarantine::new(),
             end_tolerance: Duration::seconds(i64::from(DEFAULT_END_TIMESTAMP_TOLERANCE_SECS)),
         }
     }
 
-    /// Refuse syncs while `quarantine` is set (RFC-0012 stage 3).
+    /// Refuse syncs and raw reads while `quarantine` is set (RFC-0012
+    /// stage 3, RFC-0021).
     pub fn with_quarantine(mut self, quarantine: Quarantine) -> Self {
         self.quarantine = quarantine;
         self
@@ -351,6 +365,41 @@ fn domain_tx_to_proto(tx: &DomainTransaction) -> ProtoTransaction {
     }
 }
 
+/// Convert a raw record's direction onto the wire (RFC-0021).
+fn direction_to_proto(direction: Direction) -> ProtoDirection {
+    match direction {
+        Direction::Unspecified => ProtoDirection::TRANSACTION_DIRECTION_UNSPECIFIED,
+        Direction::Outflow => ProtoDirection::TRANSACTION_DIRECTION_OUTFLOW,
+        Direction::Inflow => ProtoDirection::TRANSACTION_DIRECTION_INFLOW,
+    }
+}
+
+/// A required request timestamp, to the second as the sync reads its own.
+#[expect(
+    clippy::result_large_err,
+    reason = "volo_grpc::Status is the transport's own error type; \
+              boxing it here would only unbox at the `?`"
+)]
+fn required_timestamp(field: &str, value: Option<Timestamp>) -> Result<DateTime<Utc>, Status> {
+    let Some(ts) = value else {
+        return Err(error::invalid_request(format!("{field} is required")));
+    };
+    // To the second, like every timestamp this service writes.
+    match Utc.timestamp_opt(ts.seconds, 0) {
+        MappedLocalTime::Single(ts) => Ok(ts),
+        _ => Err(error::invalid_request(format!("{field} is invalid"))),
+    }
+}
+
+/// Why a quarantined instance serves no transaction data (RFC-0012).
+fn quarantined() -> Status {
+    error::domain_error_to_status(DomainError::Quarantined {
+        reason: "this instance's heartbeat found its instance id written by another \
+                 instance or its record gone; an operator must restart it"
+            .into(),
+    })
+}
+
 /// Map a domain `TeePlatform` to its proto representation.
 fn domain_platform_to_proto(platform: TeePlatform) -> ProtoTeePlatform {
     match platform {
@@ -362,10 +411,11 @@ fn domain_platform_to_proto(platform: TeePlatform) -> ProtoTeePlatform {
     }
 }
 
-impl<C, B, SS, T, HS, X, E> crate::net::pso::sra::provider::transaction::v1::TransactionService
-    for TransactionGrpcApi<C, B, SS, T, HS, X, E>
+impl<C, B, SS, T, HS, X, E, R> crate::net::pso::sra::provider::transaction::v1::TransactionService
+    for TransactionGrpcApi<C, B, SS, T, HS, X, E, R>
 where
     C: ConsentOperations + 'static,
+    R: RawTransactionIntegration + 'static,
     B: TransactionSyncIntegration<Change = DomainTransactionChange> + 'static,
     SS: bdp_sync_commitment::SyncCommitmentStore<T::State> + 'static,
     HS: bdp_sync_commitment::SyncHeadStore + 'static,
@@ -390,11 +440,7 @@ where
         info!(consent_id, account_id, "gRPC ListTransactions");
 
         if self.quarantine.is_quarantined() {
-            return Err(error::domain_error_to_status(DomainError::Quarantined {
-                reason: "this instance's heartbeat found its instance id written by another \
-                         instance or its record gone; an operator must restart it"
-                    .into(),
-            }));
+            return Err(quarantined());
         }
 
         if consent_id.is_empty() || account_id.is_empty() {
@@ -797,6 +843,81 @@ where
 
         Ok(Response::new(Box::pin(ReceiverStream::new(stream_rx))))
     }
+
+    async fn list_raw_transactions(
+        &self,
+        req: Request<ListRawTransactionsRequest>,
+    ) -> Result<Response<BoxStream<'static, Result<ProtoRawTransaction, Status>>>, Status> {
+        let req = req.into_inner();
+
+        let consent_id: &str = req.consent_id.as_ref();
+        let account_id: &str = req.account_id.as_ref();
+        info!(consent_id, account_id, "gRPC ListRawTransactions");
+
+        // The read touches no state the quarantine protects, but a
+        // quarantined instance reports this service NOT_SERVING, and serving
+        // one of its methods would contradict that (RFC-0021).
+        if self.quarantine.is_quarantined() {
+            return Err(quarantined());
+        }
+
+        if consent_id.is_empty() || account_id.is_empty() {
+            return Err(error::invalid_request(
+                "consent_id and account_id are required",
+            ));
+        }
+
+        let start_timestamp = required_timestamp("start_timestamp", req.start_timestamp)?;
+        let end_timestamp = required_timestamp("end_timestamp", req.end_timestamp)?;
+        if start_timestamp >= end_timestamp {
+            return Err(error::invalid_request(
+                "start_timestamp must be earlier than end_timestamp",
+            ));
+        }
+
+        let read = self
+            .raw
+            .load_raw_transactions(consent_id, account_id, start_timestamp, end_timestamp)
+            .await
+            .map_err(|e| {
+                warn!(consent_id, account_id, error = %e, "ListRawTransactions failed");
+                error::domain_error_to_status(e)
+            })?;
+
+        let mut records = read.records;
+        let completion = read.completion;
+
+        let (stream_tx, stream_rx) = mpsc::channel::<Result<ProtoRawTransaction, Status>>(16);
+
+        tokio::spawn(async move {
+            while let Some(record) = records.recv().await {
+                let item = ProtoRawTransaction {
+                    transaction: Some(domain_tx_to_proto(&record.transaction)),
+                    direction: direction_to_proto(record.direction),
+                    _unknown_fields: Default::default(),
+                };
+                if stream_tx.send(Ok(item)).await.is_err() {
+                    return;
+                }
+            }
+
+            // No terminal message: a stream that ends without an error is
+            // complete.
+            match completion.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    let _ = stream_tx.send(Err(error::domain_error_to_status(e))).await;
+                }
+                Err(e) => {
+                    let _ = stream_tx
+                        .send(Err(error::internal_error(format!("Task panicked: {}", e))))
+                        .await;
+                }
+            }
+        });
+
+        Ok(Response::new(Box::pin(ReceiverStream::new(stream_rx))))
+    }
 }
 
 /// The wire form of a sync's reference evidence (RFC-0018), both lists in
@@ -862,6 +983,58 @@ mod tests {
             at(now),
             Duration::hours(1),
         )
+    }
+
+    /// RFC-0021: a raw read's bounds are both required.
+    #[test]
+    fn a_raw_read_bound_is_required_and_read_to_the_second() {
+        let status = required_timestamp("start_timestamp", None).expect_err("missing");
+        assert_eq!(status.code(), volo_grpc::Code::InvalidArgument);
+        assert!(status.message().contains("start_timestamp is required"));
+
+        let parsed = required_timestamp(
+            "end_timestamp",
+            Some(Timestamp {
+                seconds: at("2026-09-11T00:00:00Z").timestamp(),
+                nanos: 999,
+                _unknown_fields: Default::default(),
+            }),
+        )
+        .expect("a valid instant");
+        assert_eq!(parsed, at("2026-09-11T00:00:00Z"));
+
+        let status = required_timestamp(
+            "end_timestamp",
+            Some(Timestamp {
+                seconds: i64::MAX,
+                nanos: 0,
+                _unknown_fields: Default::default(),
+            }),
+        )
+        .expect_err("out of range");
+        assert_eq!(status.code(), volo_grpc::Code::InvalidArgument);
+    }
+
+    #[test]
+    fn a_raw_direction_keeps_its_meaning_on_the_wire() {
+        assert_eq!(
+            direction_to_proto(Direction::Unspecified),
+            ProtoDirection::TRANSACTION_DIRECTION_UNSPECIFIED
+        );
+        assert_eq!(
+            direction_to_proto(Direction::Outflow),
+            ProtoDirection::TRANSACTION_DIRECTION_OUTFLOW
+        );
+        assert_eq!(
+            direction_to_proto(Direction::Inflow),
+            ProtoDirection::TRANSACTION_DIRECTION_INFLOW
+        );
+    }
+
+    /// RFC-0012, RFC-0021: a quarantined instance refuses with UNAVAILABLE.
+    #[test]
+    fn a_quarantined_instance_is_unavailable() {
+        assert_eq!(quarantined().code(), volo_grpc::Code::Unavailable);
     }
 
     #[test]

@@ -137,3 +137,102 @@ async fn continuation_keeps_pending_records_until_settled() {
         "a settled record leaves the window like any posted one"
     );
 }
+
+/// RFC-0021: a raw page is the range `[start, end)` on the settlement date,
+/// or on the initiation date of a record that has not settled. Nothing else
+/// is left out: a cancelled record is returned, and a pending record from
+/// before the range is not carried into it.
+#[tokio::test]
+async fn raw_page_reads_the_range_and_filters_nothing_else() {
+    let docker = Cli::default();
+    let container = docker.run(Postgres::default());
+    let url = format!(
+        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
+        container.get_host_port_ipv4(5432)
+    );
+    let pool = Arc::new(
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect"),
+    );
+    let store = MockBankDataStore::open(pool).await.expect("schema");
+    let (consent, account) = (Uuid::now_v7(), Uuid::now_v7());
+    store
+        .save_consent_state(consent, "token", None)
+        .await
+        .expect("consent");
+    store
+        .store_accounts(
+            consent,
+            &[SerializableAccount {
+                id: account,
+                name: None,
+                official_name: None,
+                mask: None,
+                urn: None,
+            }],
+        )
+        .await
+        .expect("account");
+
+    // Settled 9, 4 and 1 days ago; pending since 20 and since 3 days ago.
+    let old_posted = tx(10, false);
+    let posted = tx(5, false);
+    let recent_posted = tx(2, false);
+    let old_pending = tx(20, true);
+    let pending = tx(3, true);
+    let cancelled = SerializableTransaction {
+        is_cancelled: true,
+        ..tx(4, true)
+    };
+    let income = SerializableTransaction {
+        is_spending: false,
+        ..tx(6, false)
+    };
+    let all = [
+        old_posted.clone(),
+        posted.clone(),
+        recent_posted.clone(),
+        old_pending.clone(),
+        pending.clone(),
+        cancelled.clone(),
+        income.clone(),
+    ];
+    store
+        .store_transactions(consent, account, &all)
+        .await
+        .expect("store");
+
+    let now = Utc::now();
+    let (start, end) = (
+        now - Duration::days(7),
+        now - Duration::days(1) - Duration::hours(12),
+    );
+    let page = store
+        .load_raw_transactions_page(consent, account, start, end, 0, 100)
+        .await
+        .expect("load");
+
+    // Ordered by id, which is the order the records were made in.
+    let ids: Vec<Uuid> = page.iter().map(|t| t.id).collect();
+    assert_eq!(ids, vec![posted.id, pending.id, cancelled.id, income.id]);
+    assert!(page.iter().any(|t| t.is_cancelled));
+    assert!(page.iter().any(|t| !t.is_spending));
+
+    // Offset paging walks the same order.
+    let first = store
+        .load_raw_transactions_page(consent, account, start, end, 0, 3)
+        .await
+        .expect("load");
+    let second = store
+        .load_raw_transactions_page(consent, account, start, end, 3, 3)
+        .await
+        .expect("load");
+    assert_eq!(first.len(), 3);
+    assert_eq!(
+        second.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![income.id]
+    );
+}

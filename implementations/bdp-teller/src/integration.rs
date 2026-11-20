@@ -20,13 +20,13 @@ use bdp_core::integration::error::DomainError;
 use bdp_core::integration::processing_version::ProcessingVersion;
 use bdp_core::integration::transaction::{After, Cursor};
 use bdp_core::integration::{
-    AccountIntegration, BatchLoadingState, ConsentIntegration, DataBatch, LoadingOptions,
-    TransactionIntegration,
+    AccountIntegration, BatchLoadingState, ConsentIntegration, DataBatch, LoadingOptions, RawBatch,
+    RawLoadingOptions, RawTransactionIntegration, TransactionIntegration,
 };
 use bdp_metrics::{Metrics, ProviderOpLabel};
 
 use crate::client::{TellerClient, TellerError, TransactionQuery};
-use crate::{map_account, map_transaction, TellerBatchInfo, PAGE_LIMIT};
+use crate::{map_account, map_raw_transaction, map_transaction, TellerBatchInfo, PAGE_LIMIT};
 use bdp_sync_adapter::cursor::{cursor_day, CursorKeys, TellerCursor as CursorState};
 
 // ── Provider data & institution mapping ──────────────────────────────────────
@@ -589,6 +589,131 @@ impl TransactionIntegration for TellerIntegration {
     }
 }
 
+/// A raw read's position in Teller's newest-first list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TellerRawPage {
+    /// The oldest transaction of the previous page; the next one starts
+    /// after it.
+    pub(crate) from_id: String,
+    /// The account's currency, resolved on the first page.
+    pub(crate) currency: String,
+}
+
+impl RawTransactionIntegration for TellerIntegration {
+    type Page = TellerRawPage;
+
+    /// Loads one page of the range (RFC-0021). Teller takes no dates: the
+    /// list is walked newest-first, as a sync walks it, until a page reaches
+    /// back past `start_timestamp`. Records newer than the range come along
+    /// on the way; the caller's range filter drops them.
+    async fn load_raw(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        consent_token: &str,
+        options: RawLoadingOptions<TellerRawPage>,
+    ) -> Result<RawBatch<TellerRawPage>, DomainError> {
+        let bank_identifier = options
+            .bank_identifier
+            .as_ref()
+            .map(bdp_core::integration::bank_identifier::BankIdentifier::to_wire_string)
+            .unwrap_or_default();
+
+        // Resolve the currency once per read, then carry it across pages.
+        let (from_id, currency) = match options.page {
+            Some(page) => (Some(page.from_id), page.currency),
+            None => (
+                None,
+                self.resolve_account_currency(consent_token, account_id)
+                    .await?,
+            ),
+        };
+
+        let op = ProviderOpLabel {
+            provider: "teller".to_string(),
+            operation: "load_raw".to_string(),
+        };
+        self.metrics
+            .provider_api_calls_total
+            .get_or_create(&op)
+            .inc();
+        let start = Instant::now();
+
+        let page = self
+            .client
+            .list_transactions(
+                consent_token,
+                account_id,
+                &TransactionQuery {
+                    count: Some(PAGE_LIMIT),
+                    from_id,
+                },
+            )
+            .await;
+
+        self.metrics
+            .provider_api_latency_seconds
+            .get_or_create(&op)
+            .observe(start.elapsed().as_secs_f64());
+
+        let page = page.map_err(|e| {
+            warn!(consent_id, account_id, error = %e, "Teller list transactions failed");
+            if e.is_enrollment_disconnected() {
+                DomainError::ReauthorizationRequired {
+                    consent_id: consent_id.to_string(),
+                }
+            } else {
+                teller_to_domain(e)
+            }
+        })?;
+
+        let returned = u32::try_from(page.len()).unwrap_or(u32::MAX);
+        let oldest_id_in_page = page.last().map(|tx| tx.id.clone());
+
+        let mut records = Vec::with_capacity(page.len());
+        let mut reached_start = false;
+        for tx in &page {
+            let record = match map_raw_transaction(tx, &currency, &bank_identifier) {
+                Ok(record) => record,
+                Err(e) => {
+                    warn!(consent_id, account_id, tx_id = %tx.id, error = %e, "Skipping unmappable Teller transaction");
+                    continue;
+                }
+            };
+            // Teller's single `date` is both dates of the record.
+            if record
+                .transaction
+                .settlement_date
+                .is_some_and(|date| date < options.start_timestamp)
+            {
+                reached_start = true; // older than the range: stop after this page
+                continue;
+            }
+            records.push(record);
+        }
+
+        // Continue only while Teller filled the page and the walk has not
+        // passed the lower bound of the range.
+        let next = match oldest_id_in_page {
+            Some(from_id) if returned == PAGE_LIMIT && !reached_start => {
+                Some(TellerRawPage { from_id, currency })
+            }
+            _ => None,
+        };
+
+        info!(
+            consent_id,
+            account_id,
+            returned,
+            kept = records.len(),
+            has_more = next.is_some(),
+            "Teller raw transaction page loaded",
+        );
+
+        Ok(RawBatch { records, next })
+    }
+}
+
 /// Map a [`TellerError`] to a [`DomainError`].
 pub(crate) fn teller_to_domain(err: TellerError) -> DomainError {
     match err {
@@ -1074,6 +1199,152 @@ mod tests {
         // Only the 2026-02-01 transaction falls within [start, now].
         assert_eq!(batch.transactions.len(), 1);
         assert_eq!(batch.transactions[0].id, "new");
+    }
+
+    fn raw_options(
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        page: Option<TellerRawPage>,
+    ) -> RawLoadingOptions<TellerRawPage> {
+        RawLoadingOptions {
+            start_timestamp: start,
+            end_timestamp: end,
+            processing_version: ProcessingVersion::current(),
+            bank_identifier: Some(bdp_core::integration::bank_identifier::BankIdentifier::new(
+                BankIdentifierScheme::Aba,
+                "021000021".to_string(),
+            )),
+            page,
+        }
+    }
+
+    /// RFC-0021: a raw page keeps inflows and outflows with their direction,
+    /// stops at the first record older than the range, and issues no cursor.
+    #[tokio::test]
+    async fn load_raw_returns_both_directions_and_stops_at_the_start() {
+        use bdp_core::integration::Direction;
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(accounts_json()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/accounts/acc_1/transactions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id":"out","account_id":"acc_1","amount":"-10.00","date":"2026-02-01","description":"A","status":"posted"},
+                {"id":"in","account_id":"acc_1","amount":"20.00","date":"2026-01-20","description":"B","status":"pending"},
+                {"id":"old","account_id":"acc_1","amount":"-2.00","date":"2025-01-01","description":"C","status":"posted"}
+            ])))
+            .mount(&server)
+            .await;
+        let integ = make_integration(&server.uri());
+        let start = DateTime::from_timestamp(1_767_225_600, 0).unwrap(); // 2026-01-01
+        let batch = integ
+            .load_raw("c-1", "acc_1", "tok", raw_options(start, Utc::now(), None))
+            .await
+            .unwrap();
+
+        let got: Vec<(&str, Direction)> = batch
+            .records
+            .iter()
+            .map(|r| (r.transaction.id.as_str(), r.direction))
+            .collect();
+        assert_eq!(
+            got,
+            [("out", Direction::Outflow), ("in", Direction::Inflow)]
+        );
+        assert_eq!(
+            batch.records[0].transaction.bank_identifier,
+            "aba:021000021"
+        );
+        assert!(batch.next.is_none());
+    }
+
+    /// A full page that has not reached the start of the range is followed
+    /// from its oldest record, with the currency carried along.
+    #[tokio::test]
+    async fn load_raw_follows_a_full_page_from_its_oldest_record() {
+        use wiremock::matchers::query_param;
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(accounts_json()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let full: Vec<serde_json::Value> = (0..PAGE_LIMIT)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("txn_{i}"), "account_id": "acc_1", "amount": "-1.00",
+                    "date": "2026-02-01", "description": "A", "status": "posted"
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/accounts/acc_1/transactions"))
+            .and(query_param("from_id", format!("txn_{}", PAGE_LIMIT - 1)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id":"last","account_id":"acc_1","amount":"-1.00","date":"2026-01-15","description":"A","status":"posted"}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/accounts/acc_1/transactions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(full))
+            .mount(&server)
+            .await;
+        let integ = make_integration(&server.uri());
+        let start = DateTime::from_timestamp(1_767_225_600, 0).unwrap(); // 2026-01-01
+
+        let first = integ
+            .load_raw("c-1", "acc_1", "tok", raw_options(start, Utc::now(), None))
+            .await
+            .unwrap();
+        assert_eq!(first.records.len(), PAGE_LIMIT as usize);
+        let next = first.next.expect("a full page has a successor");
+        assert_eq!(next.currency, "USD");
+
+        let second = integ
+            .load_raw(
+                "c-1",
+                "acc_1",
+                "tok",
+                raw_options(start, Utc::now(), Some(next)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.records.len(), 1);
+        assert_eq!(second.records[0].transaction.id, "last");
+        assert!(second.next.is_none());
+    }
+
+    #[tokio::test]
+    async fn load_raw_maps_disconnected_to_reauth() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(accounts_json()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/accounts/acc_1/transactions"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(disconnected_json()))
+            .mount(&server)
+            .await;
+        let integ = make_integration(&server.uri());
+        let err = integ
+            .load_raw(
+                "c-1",
+                "acc_1",
+                "tok",
+                raw_options(epoch(), Utc::now(), None),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::ReauthorizationRequired { .. }));
     }
 
     #[tokio::test]

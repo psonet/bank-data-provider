@@ -375,3 +375,22 @@ enum SettlementAmountSkipReason {
   // it posts.
   SETTLEMENT_AMOUNT_SKIP_REASON_NOT_SETTLED = 11;
 }
+
+// Which way money moved on the account, as the provider reported it.
+enum TransactionDirection {
+  // The provider reported no direction, or the amount is zero.
+  TRANSACTION_DIRECTION_UNSPECIFIED = 0;
+  // Money left the account.
+  TRANSACTION_DIRECTION_OUTFLOW = 1;
+  // Money entered the account.
+  TRANSACTION_DIRECTION_INFLOW = 2;
+}
+
+// One transaction of a raw read (RFC-0021): the record as the provider
+// reports it now, and its direction. Nothing here is signed, proved or
+// fingerprinted, and `transaction.amount` is not converted.
+message RawTransaction {
+  Transaction transaction = 1;
+  // `Transaction.amount` is unsigned; this is the sign it lost.
+  TransactionDirection direction = 2;
+}
