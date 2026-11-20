@@ -20,7 +20,7 @@ use bdp_metrics::{
 
 use crate::client::{self, YapilyClient};
 use crate::config::{MutabilityConfig, MutabilityStrategy};
-use crate::{api_to_domain, YapilyBatchInfo, PAGE_LIMIT};
+use crate::{api_to_domain, api_to_raw, YapilyBatchInfo, PAGE_LIMIT};
 use bdp_core::account::Account;
 use bdp_core::consent::{
     ConsentErrorCode, ConsentInitResult, ConsentRecordStatus, ConsentRecoverResult,
@@ -30,7 +30,8 @@ use bdp_core::integration::bank_identifier::BankIdentifierScheme;
 use bdp_core::integration::processing_version::ProcessingVersion;
 use bdp_core::integration::{
     error::DomainError, transaction::After, AccountIntegration, BatchLoadingState,
-    ConsentIntegration, DataBatch, LoadingOptions, TransactionIntegration,
+    ConsentIntegration, DataBatch, LoadingOptions, RawBatch, RawLoadingOptions, RawRecord,
+    RawTransactionIntegration, TransactionIntegration,
 };
 use bdp_sync_adapter::cursor::{cursor_day, CursorKeys, YapilyCursor as CursorState};
 
@@ -861,86 +862,15 @@ impl TransactionIntegration for YapilyIntegration {
             })
             .observe(api_start.elapsed().as_secs_f64());
 
-        // An unsupported account reached here, so its type wasn't in the
-        // denylist (else `list_accounts` would have filtered it). Log + alert
-        // with its accountType so an operator can add it; the error still
+        // An unsupported account reached here: report it; the error still
         // propagates below.
         if let Err(crate::client::YapilyError::UnsupportedAccount { .. }) = &list_result {
-            let account_type = self
-                .client
-                .get_account(account_id, consent_token)
-                .await
-                .ok()
-                .and_then(|a| {
-                    a.account_type
-                        .as_ref()
-                        .and_then(crate::client::account_type_code)
-                })
-                .unwrap_or_else(|| "UNKNOWN".to_string());
-
-            warn!(
-                consent_id,
-                account_id,
-                account_type = %account_type,
-                "Unsupported account reached transaction loading; add its accountType to the denylist",
-            );
-            self.metrics
-                .provider_unsupported_account_total
-                .get_or_create(&ProviderAccountTypeLabel {
-                    provider: "yapily".to_string(),
-                    account_type,
-                })
-                .inc();
+            self.report_unsupported_account(consent_id, account_id, consent_token)
+                .await;
         }
 
-        let result = list_result.map_err(|e| {
-            warn!(consent_id, account_id, error = %e, "Yapily list transactions API call failed");
-            match &e {
-                crate::client::YapilyError::NotFound { .. } => {
-                    self.metrics
-                        .provider_auth_failures_total
-                        .get_or_create(&ProviderReasonLabel {
-                            provider: "yapily".to_string(),
-                            reason: "not_found".to_string(),
-                        })
-                        .inc();
-                }
-                crate::client::YapilyError::Api { message, .. } => {
-                    if message.contains("401") || message.contains("403") {
-                        self.metrics
-                            .provider_auth_failures_total
-                            .get_or_create(&ProviderReasonLabel {
-                                provider: "yapily".to_string(),
-                                reason: "token_rejected".to_string(),
-                            })
-                            .inc();
-                    }
-                }
-                crate::client::YapilyError::ConsentTypeInvalid { .. } => {}
-                // Handled above via early return; arm kept for exhaustiveness.
-                crate::client::YapilyError::UnsupportedAccount { .. } => {}
-            }
-            if let Some(class) = yapily_error_status_class(&e) {
-                self.metrics
-                    .provider_api_errors_total
-                    .get_or_create(&ProviderErrorLabel {
-                        provider: "yapily".to_string(),
-                        operation: "load_batch".to_string(),
-                        status_class: class.to_string(),
-                    })
-                    .inc();
-            }
-            match e {
-                crate::client::YapilyError::NotFound { .. } => DomainError::ConsentNotFound {
-                    consent_id: consent_id.to_string(),
-                },
-                crate::client::YapilyError::Api { message, .. }
-                | crate::client::YapilyError::ConsentTypeInvalid { message }
-                | crate::client::YapilyError::UnsupportedAccount { message } => {
-                    DomainError::ProviderError { message }
-                }
-            }
-        })?;
+        let result = list_result
+            .map_err(|e| self.list_error_to_domain(e, consent_id, account_id, "load_batch"))?;
 
         let returned_count = u32::try_from(result.transactions.len()).unwrap_or(u32::MAX);
         let next_offset = offset + returned_count;
@@ -1055,6 +985,231 @@ impl TransactionIntegration for YapilyIntegration {
             transactions: domain_transactions,
             state,
         })
+    }
+}
+
+impl YapilyIntegration {
+    /// Count and map a failed transaction listing, for the sync
+    /// (`load_batch`) and the raw read (`load_raw`) alike.
+    fn list_error_to_domain(
+        &self,
+        e: crate::client::YapilyError,
+        consent_id: &str,
+        account_id: &str,
+        operation: &str,
+    ) -> DomainError {
+        warn!(consent_id, account_id, error = %e, "Yapily list transactions API call failed");
+        match &e {
+            crate::client::YapilyError::NotFound { .. } => {
+                self.metrics
+                    .provider_auth_failures_total
+                    .get_or_create(&ProviderReasonLabel {
+                        provider: "yapily".to_string(),
+                        reason: "not_found".to_string(),
+                    })
+                    .inc();
+            }
+            crate::client::YapilyError::Api { message, .. } => {
+                if message.contains("401") || message.contains("403") {
+                    self.metrics
+                        .provider_auth_failures_total
+                        .get_or_create(&ProviderReasonLabel {
+                            provider: "yapily".to_string(),
+                            reason: "token_rejected".to_string(),
+                        })
+                        .inc();
+                }
+            }
+            crate::client::YapilyError::ConsentTypeInvalid { .. } => {}
+            // Handled above via early return; arm kept for exhaustiveness.
+            crate::client::YapilyError::UnsupportedAccount { .. } => {}
+        }
+        if let Some(class) = yapily_error_status_class(&e) {
+            self.metrics
+                .provider_api_errors_total
+                .get_or_create(&ProviderErrorLabel {
+                    provider: "yapily".to_string(),
+                    operation: operation.to_string(),
+                    status_class: class.to_string(),
+                })
+                .inc();
+        }
+        match e {
+            crate::client::YapilyError::NotFound { .. } => DomainError::ConsentNotFound {
+                consent_id: consent_id.to_string(),
+            },
+            crate::client::YapilyError::Api { message, .. }
+            | crate::client::YapilyError::ConsentTypeInvalid { message }
+            | crate::client::YapilyError::UnsupportedAccount { message } => {
+                DomainError::ProviderError { message }
+            }
+        }
+    }
+
+    /// An unsupported account reached transaction loading, so its type was
+    /// not in the denylist (else `list_accounts` would have filtered it).
+    /// Log and count it with its accountType so an operator can add it.
+    async fn report_unsupported_account(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        consent_token: &str,
+    ) {
+        let account_type = self
+            .client
+            .get_account(account_id, consent_token)
+            .await
+            .ok()
+            .and_then(|a| {
+                a.account_type
+                    .as_ref()
+                    .and_then(crate::client::account_type_code)
+            })
+            .unwrap_or_else(|| "UNKNOWN".to_string());
+
+        warn!(
+            consent_id,
+            account_id,
+            account_type = %account_type,
+            "Unsupported account reached transaction loading; add its accountType to the denylist",
+        );
+        self.metrics
+            .provider_unsupported_account_total
+            .get_or_create(&ProviderAccountTypeLabel {
+                provider: "yapily".to_string(),
+                account_type,
+            })
+            .inc();
+    }
+}
+
+// ── RawTransactionIntegration trait implementation ───────────────────────────
+
+/// A raw read's position in Yapily's list: the offset of the next page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct YapilyRawPage {
+    pub offset: u32,
+}
+
+impl RawTransactionIntegration for YapilyIntegration {
+    type Page = YapilyRawPage;
+
+    /// Loads one page of the range from the Yapily API (RFC-0021): the same
+    /// `from` / `before` listing a sync reads, with no cursor and no
+    /// mutability tracking.
+    async fn load_raw(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        consent_token: &str,
+        options: RawLoadingOptions<YapilyRawPage>,
+    ) -> Result<RawBatch<YapilyRawPage>, DomainError> {
+        let bank_identifier = options
+            .bank_identifier
+            .as_ref()
+            .map(bdp_core::integration::bank_identifier::BankIdentifier::to_wire_string)
+            .unwrap_or_default();
+        let offset = options.page.map_or(0, |page| page.offset);
+
+        info!(
+            consent_id,
+            account_id,
+            from = %options.start_timestamp,
+            before = %options.end_timestamp,
+            offset,
+            limit = PAGE_LIMIT,
+            "Yapily raw list_transactions request",
+        );
+
+        let label = ProviderOpLabel {
+            provider: "yapily".to_string(),
+            operation: "load_raw".to_string(),
+        };
+        let api_start = Instant::now();
+        self.metrics
+            .provider_api_calls_total
+            .get_or_create(&label)
+            .inc();
+
+        let list_result = self
+            .client
+            .list_transactions(
+                consent_token,
+                account_id,
+                &crate::client::TransactionOptions {
+                    // One day wider on each side: the range is applied by
+                    // the caller on the booking time, which can fall on
+                    // another day than the date the provider filters on.
+                    from: Some(
+                        options
+                            .start_timestamp
+                            .checked_sub_days(chrono::Days::new(1))
+                            .unwrap_or(options.start_timestamp),
+                    ),
+                    before: Some(
+                        options
+                            .end_timestamp
+                            .checked_add_days(chrono::Days::new(1))
+                            .unwrap_or(options.end_timestamp),
+                    ),
+                    limit: Some(PAGE_LIMIT),
+                    offset: Some(i32::try_from(offset).unwrap_or(i32::MAX)),
+                },
+            )
+            .await;
+
+        self.metrics
+            .provider_api_latency_seconds
+            .get_or_create(&label)
+            .observe(api_start.elapsed().as_secs_f64());
+
+        if let Err(crate::client::YapilyError::UnsupportedAccount { .. }) = &list_result {
+            self.report_unsupported_account(consent_id, account_id, consent_token)
+                .await;
+        }
+
+        let result = list_result
+            .map_err(|e| self.list_error_to_domain(e, consent_id, account_id, "load_raw"))?;
+
+        let returned_count = u32::try_from(result.transactions.len()).unwrap_or(u32::MAX);
+        // An empty page ends the read whatever the provider says about more:
+        // the offset would not advance.
+        let next = (result.has_more && returned_count > 0).then_some(YapilyRawPage {
+            offset: offset.saturating_add(returned_count),
+        });
+
+        let mut skipped_count = 0u32;
+        let records: Vec<RawRecord> = result
+            .transactions
+            .iter()
+            .filter_map(|tx| match api_to_raw(tx, &bank_identifier) {
+                Ok(record) => Some(record),
+                Err(e) => {
+                    skipped_count += 1;
+                    warn!(
+                        consent_id,
+                        account_id,
+                        tx_id = %tx.id,
+                        currency = %tx.currency,
+                        error = %e,
+                        "Skipping transaction: failed to map to domain model",
+                    );
+                    None
+                }
+            })
+            .collect();
+
+        info!(
+            consent_id,
+            account_id,
+            returned_count,
+            skipped_count,
+            offset,
+            has_more = next.is_some(),
+            "Yapily raw transaction page loaded",
+        );
+
+        Ok(RawBatch { records, next })
     }
 }
 

@@ -5,9 +5,11 @@
 
 mod account;
 mod consent;
+mod raw_transaction;
 mod transaction;
 
 // Re-export integration traits
 pub use account::*;
 pub use consent::*;
+pub use raw_transaction::*;
 pub use transaction::*;

@@ -50,8 +50,9 @@ use bdp_core::integration::processing_version::ProcessingVersion;
 use bdp_core::integration::transaction::{Transaction, TransactionStatus};
 use bdp_core::integration::types::{Currency, Money};
 use bdp_core::integration::{
-    AccountIntegration, BatchInfo, BatchLoadingState, ConsentIntegration, DataBatch,
-    LoadingOptions, TransactionIntegration,
+    AccountIntegration, BatchInfo, BatchLoadingState, ConsentIntegration, DataBatch, Direction,
+    LoadingOptions, RawBatch, RawLoadingOptions, RawRecord, RawTransactionIntegration,
+    TransactionIntegration,
 };
 
 use bdp_sync_adapter::cursor::{cursor_day, ensure_later_day, CursorError, CursorKeys, TAG_SIZE};
@@ -540,6 +541,104 @@ impl TransactionIntegration for MockIntegration {
     }
 }
 
+// ── RawTransactionIntegration ──────────────────────────────────────────
+
+/// A raw read's position in the store: the offset of the next page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MockRawPage {
+    pub offset: usize,
+}
+
+impl RawTransactionIntegration for MockIntegration {
+    type Page = MockRawPage;
+
+    async fn load_raw(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        _consent_token: &str,
+        options: RawLoadingOptions<MockRawPage>,
+    ) -> Result<RawBatch<MockRawPage>, DomainError> {
+        let api_start = Instant::now();
+        let label = ProviderOpLabel {
+            provider: "mock".to_string(),
+            operation: "load_raw".to_string(),
+        };
+        self.metrics
+            .provider_api_calls_total
+            .get_or_create(&label)
+            .inc();
+
+        let cid = parse_consent_id(consent_id)?;
+        let aid = parse_account_id(account_id)?;
+        let offset = options.page.map_or(0, |page| page.offset);
+
+        let page = self
+            .data_store
+            .load_raw_transactions_page(
+                cid,
+                aid,
+                options.start_timestamp,
+                options.end_timestamp,
+                offset as i64,
+                PAGE_SIZE as i64,
+            )
+            .await
+            .map_err(|e| DomainError::Internal {
+                message: format!("Failed to load raw transactions: {}", e),
+            })?;
+
+        // A full page may have a successor; a short one is the last.
+        let next = (page.len() == PAGE_SIZE).then_some(MockRawPage {
+            offset: offset + PAGE_SIZE,
+        });
+
+        let records: Vec<RawRecord> = page
+            .iter()
+            .filter_map(|tx| match map_to_domain_transaction(tx, &self.currency) {
+                Ok(transaction) => Some(RawRecord {
+                    direction: raw_direction(tx),
+                    transaction,
+                }),
+                Err(e) => {
+                    warn!(tx_id = %tx.id, error = %e, "Skipping transaction");
+                    None
+                }
+            })
+            .collect();
+
+        info!(
+            consent_id,
+            account_id,
+            offset,
+            page_size = records.len(),
+            has_more = next.is_some(),
+            "Mock raw transaction page loaded",
+        );
+
+        self.metrics
+            .provider_api_latency_seconds
+            .get_or_create(&label)
+            .observe(api_start.elapsed().as_secs_f64());
+
+        Ok(RawBatch { records, next })
+    }
+}
+
+/// The direction of a stored record (RFC-0021). The store keeps unsigned
+/// amounts, and the generator makes spending records and funding records:
+/// spending left the account, anything else entered it. A zero amount has no
+/// direction.
+fn raw_direction(tx: &SerializableTransaction) -> Direction {
+    if tx.amount_base == 0 && tx.amount_atto == 0 {
+        Direction::Unspecified
+    } else if tx.is_spending {
+        Direction::Outflow
+    } else {
+        Direction::Inflow
+    }
+}
+
 // ── AccountIntegration ─────────────────────────────────────────────────
 
 impl AccountIntegration for MockIntegration {
@@ -721,6 +820,29 @@ mod tests {
         };
         let domain = map_to_domain_transaction(&tx, "GBP").unwrap();
         assert_eq!(domain.status, TransactionStatus::TransactionStatusCancelled);
+    }
+
+    /// RFC-0021: the mock's direction comes from `is_spending`, and a zero
+    /// amount has none.
+    #[test]
+    fn test_raw_direction_follows_is_spending() {
+        let record = |amount_base: u64, is_spending: bool| SerializableTransaction {
+            id: Uuid::now_v7(),
+            bank_identifier: "dbc:GB:MOCK".to_string(),
+            currency: "GBP".to_string(),
+            amount_base,
+            amount_atto: 0,
+            initiation_date: Some(Utc::now()),
+            settlement_date: None,
+            name: "Test".to_string(),
+            is_pending: false,
+            is_cancelled: false,
+            is_spending,
+        };
+        assert_eq!(raw_direction(&record(5, true)), Direction::Outflow);
+        assert_eq!(raw_direction(&record(5, false)), Direction::Inflow);
+        assert_eq!(raw_direction(&record(0, true)), Direction::Unspecified);
+        assert_eq!(raw_direction(&record(0, false)), Direction::Unspecified);
     }
 
     #[test]

@@ -7,13 +7,15 @@ use bdp_sync_adapter::cursor::YapilyCursor as CursorState;
 
 pub use client::YapilyClient;
 pub use consent_callback_handler::{callback_router, YapilyCallbackHandler};
-pub use integration::{ConsentCallbackParams, YapilyIntegration, YapilyProviderData};
+pub use integration::{
+    ConsentCallbackParams, YapilyIntegration, YapilyProviderData, YapilyRawPage,
+};
 
 use bdp_core::integration::{
     error::DomainError,
     transaction::{After, Transaction, TransactionStatus},
     types::Money,
-    BatchInfo,
+    BatchInfo, Direction, RawRecord,
 };
 use chrono::{DateTime, Utc};
 
@@ -93,6 +95,29 @@ pub(crate) fn api_to_domain(
         tx.spending_reference.is_some(),
         tx.is_mutable,
     ))
+}
+
+/// Converts a client transaction to a raw record (RFC-0021): the domain
+/// transaction [`api_to_domain`] makes, and the direction the client derived
+/// from the sign of the reported amount before the amount lost it. A zero
+/// amount has no direction.
+pub(crate) fn api_to_raw(
+    tx: &client::Transaction,
+    bank_identifier: &str,
+) -> anyhow::Result<RawRecord> {
+    let transaction = api_to_domain(tx, bank_identifier)?;
+    let direction = if transaction.amount.base == 0 && transaction.amount.atto == 0 {
+        Direction::Unspecified
+    } else {
+        match tx.direction {
+            client::TransactionDirection::Debit => Direction::Outflow,
+            client::TransactionDirection::Credit => Direction::Inflow,
+        }
+    };
+    Ok(RawRecord {
+        transaction,
+        direction,
+    })
 }
 
 #[cfg(test)]
@@ -1172,6 +1197,151 @@ mod tests {
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
                 },
+            )
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(bdp_core::integration::error::DomainError::ProviderError { .. })
+        ));
+    }
+
+    fn raw_options(
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        page: Option<YapilyRawPage>,
+    ) -> bdp_core::integration::RawLoadingOptions<YapilyRawPage> {
+        bdp_core::integration::RawLoadingOptions {
+            start_timestamp: start,
+            end_timestamp: end,
+            processing_version: ProcessingVersion::current(),
+            bank_identifier: Some(bdp_core::integration::bank_identifier::BankIdentifier::new(
+                BankIdentifierScheme::Dbc,
+                "GB:TEST".to_string(),
+            )),
+            page,
+        }
+    }
+
+    /// RFC-0021: a raw read asks Yapily for the range, keeps both
+    /// directions, pages by offset and issues no cursor.
+    #[tokio::test]
+    async fn test_load_raw_reads_the_range_page_by_page() {
+        use bdp_core::integration::RawTransactionIntegration;
+
+        let server = MockServer::start().await;
+        let (consent_id, account_id) = ("consent-raw", "account-raw");
+        let start = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
+        let end = Utc.with_ymd_and_hms(2024, 4, 1, 0, 0, 0).single().unwrap();
+
+        let page1 = make_api_response(
+            vec![
+                make_api_transaction(
+                    "out",
+                    -12.5,
+                    "BOOKED",
+                    Some("2024-01-15T10:00:00Z"),
+                    Some("2024-01-15T14:00:00Z"),
+                ),
+                make_api_transaction("in", 1500.0, "PENDING", Some("2024-02-01T09:00:00Z"), None),
+            ],
+            0,
+            true,
+            Some(3),
+        );
+        Mock::given(method("GET"))
+            .and(path(format!("/accounts/{account_id}/transactions")))
+            .and(header("consent", consent_id))
+            .and(query_param("offset", "0"))
+            // The provider is asked one day wider on each side.
+            .and(query_param("from", "2023-12-31T00:00:00.000Z"))
+            .and(query_param("before", "2024-04-02T00:00:00.000Z"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page1))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let page2 = make_api_response(
+            vec![make_api_transaction(
+                "zero",
+                0.0,
+                "BOOKED",
+                Some("2024-03-01T10:00:00Z"),
+                Some("2024-03-01T10:00:00Z"),
+            )],
+            2,
+            false,
+            Some(3),
+        );
+        mock_transactions_with_from(
+            &server,
+            account_id,
+            consent_id,
+            2,
+            "2023-12-31T00:00:00.000Z",
+            page2,
+        )
+        .await;
+
+        let provider = mock_integration(&server);
+
+        let first = provider
+            .load_raw(
+                consent_id,
+                account_id,
+                consent_id,
+                raw_options(start, end, None),
+            )
+            .await
+            .unwrap();
+        let got: Vec<(&str, Direction)> = first
+            .records
+            .iter()
+            .map(|r| (r.transaction.id.as_str(), r.direction))
+            .collect();
+        assert_eq!(
+            got,
+            [("out", Direction::Outflow), ("in", Direction::Inflow)]
+        );
+        assert_eq!(first.records[0].transaction.bank_identifier, "dbc:GB:TEST");
+        assert_eq!(first.records[0].transaction.amount.base, 12);
+        let next = first.next.expect("the first page has a successor");
+        assert_eq!(next.offset, 2);
+
+        let second = provider
+            .load_raw(
+                consent_id,
+                account_id,
+                consent_id,
+                raw_options(start, end, Some(next)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.records.len(), 1);
+        assert_eq!(second.records[0].direction, Direction::Unspecified);
+        assert!(second.next.is_none());
+    }
+
+    /// A provider failure on a raw read is the error a sync would report.
+    #[tokio::test]
+    async fn test_load_raw_maps_a_provider_failure() {
+        use bdp_core::integration::RawTransactionIntegration;
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts/account-raw/transactions"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        let provider = mock_integration(&server);
+        let start = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).single().unwrap();
+        let end = Utc.with_ymd_and_hms(2024, 4, 1, 0, 0, 0).single().unwrap();
+
+        let result = provider
+            .load_raw(
+                "consent-raw",
+                "account-raw",
+                "consent-raw",
+                raw_options(start, end, None),
             )
             .await;
 

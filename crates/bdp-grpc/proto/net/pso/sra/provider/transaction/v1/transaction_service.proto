@@ -75,6 +75,68 @@ service TransactionService {
       ]
     };
   }
+
+  // Lists the transactions of one account in a date range, as the provider
+  // reports them now (RFC-0021). A raw read: it reads and writes no sync
+  // state, issues no cursor, converts no amount and claims no record, and
+  // nothing in the response is signed. Every transaction is returned,
+  // whatever its status, and whether or not it is consumption.
+  //
+  // A transaction belongs to the range by its `settlement_timestamp`, or by
+  // its `initialization_timestamp` when it has not settled. The order of the
+  // stream is not specified. A stream that ends without an error is
+  // complete; one that ends with an error is void, and the caller starts
+  // again.
+  //
+  // A range that starts before the history the provider holds returns what
+  // is available, without an error.
+  rpc ListRawTransactions(ListRawTransactionsRequest) returns (stream RawTransaction) {
+    option (net.pso.common.v1.method_errors) = {
+      errors: [
+        {
+          grpc_code: GRPC_STATUS_CODE_NOT_FOUND
+          error_type: "net.pso.sra.provider.common.v1.ConsentNotFoundError"
+        },
+        {
+          grpc_code: GRPC_STATUS_CODE_FAILED_PRECONDITION
+          error_type: "net.pso.sra.provider.common.v1.InvalidConsentStatus"
+        },
+        {
+          grpc_code: GRPC_STATUS_CODE_FAILED_PRECONDITION
+          error_type: "net.pso.sra.provider.common.v1.BankIdentifierUnavailableError"
+        },
+        {
+          grpc_code: GRPC_STATUS_CODE_INVALID_ARGUMENT
+          error_type: "net.pso.sra.provider.common.v1.InvalidRequestError"
+        },
+        {
+          grpc_code: GRPC_STATUS_CODE_UNAUTHENTICATED
+          error_type: "net.pso.sra.provider.common.v1.ReauthorizationRequired"
+        },
+        {
+          grpc_code: GRPC_STATUS_CODE_INTERNAL
+          error_type: "net.pso.common.v1.OperationError"
+        },
+        {
+          grpc_code: GRPC_STATUS_CODE_UNAVAILABLE
+          error_type: "net.pso.common.v1.OperationError"
+        }
+      ]
+    };
+  }
+}
+
+message ListRawTransactionsRequest {
+  // Internal provider-specific consent ID
+  string consent_id = 1;
+  // Provider-specific account id.
+  string account_id = 2;
+  // REQUIRED. Start of the range, inclusive. Both bounds are read to the
+  // second; `nanos` is ignored.
+  google.protobuf.Timestamp start_timestamp = 3;
+  // REQUIRED. End of the range, exclusive, and later than `start_timestamp`.
+  // It may lie in the future.
+  google.protobuf.Timestamp end_timestamp = 4;
 }
 
 message ListTransactionsRequest {

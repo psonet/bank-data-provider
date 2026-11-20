@@ -12,7 +12,7 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use bdp_sync_adapter::http::{pin_upstream, with_retry, Attempt, RetryPolicy};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use tracing::debug;
@@ -67,6 +67,12 @@ impl PlaidError {
     /// indicating the user must re-authenticate.
     pub fn is_item_login_required(&self) -> bool {
         matches!(self, PlaidError::Api { error_code, .. } if error_code == "ITEM_LOGIN_REQUIRED")
+    }
+
+    /// Returns `true` if this is a `PRODUCT_NOT_READY` error: Plaid has not
+    /// finished its first pull of the Item's transactions.
+    pub fn is_product_not_ready(&self) -> bool {
+        matches!(self, PlaidError::Api { error_code, .. } if error_code == "PRODUCT_NOT_READY")
     }
 
     /// Returns `true` if the Item changed while a `/transactions/sync`
@@ -162,6 +168,15 @@ pub struct TransactionsSyncResponse {
     pub has_more: bool,
     /// How far Plaid has pulled the Item's transactions.
     pub transactions_update_status: TransactionsUpdateStatus,
+}
+
+/// Response from POST /transactions/get.
+#[derive(Debug, Clone)]
+pub struct TransactionsGetResponse {
+    /// One page of the range's transactions, pending and posted.
+    pub transactions: Vec<PlaidTransaction>,
+    /// How many transactions the range holds across all pages.
+    pub total_transactions: u64,
 }
 
 /// Plaid's `transactions_update_status` of an Item.
@@ -909,6 +924,56 @@ impl PlaidClient {
         })
     }
 
+    /// Fetch one page of an account's transactions in a date range.
+    ///
+    /// `start_date` and `end_date` are both inclusive. The endpoint has no
+    /// cursor: pages are addressed by `offset`, and the response says how
+    /// many transactions the range holds in all. Pending and posted
+    /// transactions come in one list.
+    pub async fn transactions_get(
+        &self,
+        access_token: &str,
+        account_id: &str,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+        count: u64,
+        offset: u64,
+    ) -> Result<TransactionsGetResponse, PlaidError> {
+        debug!(%start_date, %end_date, offset, "POST /transactions/get");
+
+        let options = api_client::types::TransactionsGetRequestOptions {
+            account_ids: vec![account_id.to_string()],
+            count: NonZeroU64::new(count.max(1)).expect("max(1) > 0"),
+            offset,
+            personal_finance_category_version: Some(
+                api_client::types::PersonalFinanceCategoryVersion::V2,
+            ),
+            ..Default::default()
+        };
+
+        let body = api_client::types::TransactionsGetRequest {
+            access_token: access_token.to_string().into(),
+            client_id: None,
+            secret: None,
+            start_date,
+            end_date,
+            options: Some(options),
+        };
+
+        let response = self
+            .call_with_retry("/transactions/get", || self.inner.transactions_get(&body))
+            .await?;
+
+        Ok(TransactionsGetResponse {
+            transactions: response
+                .transactions
+                .into_iter()
+                .map(Self::map_transaction)
+                .collect(),
+            total_transactions: u64::try_from(response.total_transactions).unwrap_or(0),
+        })
+    }
+
     /// Map a generated `Transaction` to our simpler `PlaidTransaction`.
     fn map_transaction(tx: api_client::types::Transaction) -> PlaidTransaction {
         PlaidTransaction {
@@ -1629,6 +1694,94 @@ mod tests {
             result.transactions_update_status,
             TransactionsUpdateStatus::HistoricalUpdateComplete
         );
+    }
+
+    /// RFC-0021: `/transactions/get` is asked for one account's range, a
+    /// page at a time by offset.
+    #[tokio::test]
+    async fn test_transactions_get_sends_the_range_and_the_page() {
+        let (server, client) = make_client().await;
+        Mock::given(method("POST"))
+            .and(path("/transactions/get"))
+            .and(body_partial_json(json!({
+                "start_date": "2025-04-01",
+                "end_date": "2025-06-30",
+                "options": { "account_ids": ["acct-1"], "count": 500, "offset": 500 }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accounts": [],
+                "item": {
+                    "available_products": [],
+                    "billed_products": [],
+                    "consent_expiration_time": null,
+                    "error": null,
+                    "institution_id": null,
+                    "item_id": "item-1",
+                    "update_type": "background",
+                    "webhook": null
+                },
+                "transactions": [{
+                    "transaction_id": "tx-1",
+                    "account_id": "acct-1",
+                    "amount": -1500.0,
+                    "iso_currency_code": "USD",
+                    "unofficial_currency_code": null,
+                    "date": "2025-06-15",
+                    "datetime": null,
+                    "authorized_date": null,
+                    "authorized_datetime": null,
+                    "name": "Payroll",
+                    "pending": true,
+                    "pending_transaction_id": null,
+                    "account_owner": null,
+                    "payment_channel": "other",
+                    "payment_meta": {
+                        "reference_number": null, "ppd_id": null, "payee": null,
+                        "by_order_of": null, "payer": null, "payment_method": null,
+                        "payment_processor": null, "reason": null
+                    },
+                    "location": {
+                        "address": null, "city": null, "region": null,
+                        "postal_code": null, "country": null, "lat": null,
+                        "lon": null, "store_number": null
+                    }
+                }],
+                "total_transactions": 501,
+                "request_id": "req-get-1"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = client
+            .transactions_get(
+                "access-token",
+                "acct-1",
+                NaiveDate::from_ymd_opt(2025, 4, 1).unwrap(),
+                NaiveDate::from_ymd_opt(2025, 6, 30).unwrap(),
+                500,
+                500,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.total_transactions, 501);
+        assert_eq!(result.transactions.len(), 1);
+        assert_eq!(result.transactions[0].transaction_id, "tx-1");
+        assert_eq!(result.transactions[0].amount, -1500.0);
+        assert!(result.transactions[0].pending);
+    }
+
+    #[test]
+    fn test_product_not_ready_is_recognised() {
+        let err = PlaidError::Api {
+            error_type: "ITEM_ERROR".into(),
+            error_code: "PRODUCT_NOT_READY".into(),
+            message: "not ready".into(),
+            http_status: 400,
+        };
+        assert!(err.is_product_not_ready());
+        assert!(!err.is_item_login_required());
     }
 
     #[tokio::test]

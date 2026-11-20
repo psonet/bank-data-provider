@@ -4,7 +4,8 @@
 //! provider system:
 //!
 //! - **Integration traits** — `ConsentIntegration`, `AccountIntegration`,
-//!   `TransactionIntegration`, `TransactionSyncIntegration`
+//!   `TransactionIntegration`, `TransactionSyncIntegration`,
+//!   `RawTransactionIntegration`
 //! - **Domain models** — `Transaction`, `Account`, `ConsentRecord`, `Money`
 //! - **Orchestration traits** — `ConsentOperations`, `AccountOperations`
 //! - **Error types** — `DomainError`

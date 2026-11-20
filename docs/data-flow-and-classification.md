@@ -207,6 +207,14 @@ transaction data is never persisted outside `plaid_sync`.
 | `is_consumption` | Metadata |
 | `is_mutable` | Metadata |
 
+A raw read (`ListRawTransactions`, RFC-0021) is a second flow of the same
+objects in transit: the transactions of a caller-named date range, each
+with its `direction` (inflow or outflow; Metadata), streamed through its own
+bounded channel. It persists nothing, reads and writes none of the stores
+in section 2, and sends nothing to the exchange-rate or deduplication
+services. The response is not signed. It exposes more per call than a sync
+does (a range, where a sync exposes a day) to the same caller.
+
 Two derived values travel beside each change and are classified with the
 amount they derive from (RFC-0017): `settlement_amount` (the amount in the
 request's settlement currency) and `exchange_rate` (the rate it was
@@ -424,6 +432,31 @@ sequenceDiagram
     gRPC-->>Client: SyncCommitment (attestation, enclave_public_key, new cursor)
 ```
 
+### 4.4 Raw Transaction Read (RFC-0021)
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant gRPC as gRPC Service
+    participant RawOrch as RawTransactionOrchestrator
+    participant RI as RawTransactionIntegration
+
+    Client->>gRPC: ListRawTransactions(consent_id, account_id, start, end)
+    gRPC->>RawOrch: load_raw_transactions()
+    RawOrch->>RawOrch: resolve token and bank identifier (ConsentStore, read only)
+
+    loop Provider pages
+        RawOrch->>RI: load_raw() — fetch the range's PFI from bank API
+        RI-->>RawOrch: Vec of RawRecord (PFI + direction, in memory)
+        RawOrch->>RawOrch: keep [start, end), drop repeated ids
+        RawOrch-->>gRPC: stream records
+        gRPC-->>Client: RawTransaction (PFI + direction, unsigned)
+    end
+```
+
+No store is written, and no stage of the sync pipeline runs: there is no
+snapshot, no commitment, no conversion, no claim and no signature.
+
 ---
 
 ## 5. Security Properties
@@ -540,6 +573,7 @@ Four namespaces hold operational state with no PII or PFI:
 | Envelope epoch ledger | Metadata | Yes | No | `store_meta` |
 | Central-bank certificate chains | Metadata (public documents) | Yes | Yes (`/tee/reference-certs/{leaf}`) | `reference_certs` |
 | Transaction changes | PFI | No | Yes (gRPC stream) | Memory only |
+| Raw transactions and their direction (RFC-0021) | PFI | No | Yes (gRPC stream, unsigned) | Memory only |
 | Ed25519 signatures | Cryptographic Material | No | Yes (gRPC stream) | Memory only |
 | Attestation report | Cryptographic Material | No | Yes (gRPC stream) | Memory only |
 | Enclave public key | Cryptographic Material | No | Yes (gRPC stream) | Memory only |
