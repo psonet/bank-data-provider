@@ -19,6 +19,10 @@ integrity guarantees.
   change includes pre/post-mutation proofs, and each sync session ends
   with a `SyncCommitment` containing the tree root, enabling third-party
   verification (RFC-0003)
+- **Raw transaction read** -- a date-range read of one account beside the
+  sync: every transaction of the range with its direction, unfiltered and
+  unconverted. It has no side effects and nothing in it is signed, so it
+  is for display only (RFC-0021)
 - **Trusted execution** -- TEE attestation via RA-TLS proves code
   integrity and data provenance, closing the trust chain from bank API
   to verifier (RFC-0004)
@@ -42,6 +46,7 @@ graph TD
         CONSENT_ORCH["ConsentServiceOrchestrator"]
         ACCOUNT_ORCH["AccountServiceOrchestrator"]
         TX_ORCH["TransactionSyncOrchestrator"]
+        RAW_ORCH["RawTransactionOrchestrator"]
     end
 
     subgraph SYNC_PIPELINE["Sync Pipeline"]
@@ -58,6 +63,7 @@ graph TD
 
     TX_INT["TransactionIntegration"]
     TX_SYNC_INT["TransactionSyncIntegration"]
+    RAW_INT["RawTransactionIntegration"]
     PROVIDER["Provider Integration"]
     BANK["Bank Aggregator API"]
 
@@ -75,7 +81,8 @@ graph TD
 
     CONSENT_SVC --> CONSENT_ORCH
     ACCOUNT_SVC --> ACCOUNT_ORCH
-    TX_SVC --> TX_ORCH
+    TX_SVC -->|"ListTransactions"| TX_ORCH
+    TX_SVC -->|"ListRawTransactions"| RAW_ORCH
 
     CONSENT_ORCH --> CONSENT_KV
     CONSENT_ORCH -->|"ConsentIntegration"| PROVIDER
@@ -98,8 +105,11 @@ graph TD
     ADAPTER --> SNAPSHOT_KV
     ADAPTER --> TX_INT
 
+    RAW_ORCH -->|"beside the sync pipeline, no stored state"| RAW_INT
+
     TX_INT --> PROVIDER
     TX_SYNC_INT --> PROVIDER
+    RAW_INT --> PROVIDER
 
     PROVIDER --> BANK
 
@@ -207,7 +217,9 @@ retention janitor deletes consents that can no longer produce data
 ## Client Integration
 
 The service exposes three gRPC services. A client interacts with them
-in a sequential lifecycle: consent → accounts → transaction sync.
+in a sequential lifecycle: consent → accounts → transaction sync. The raw
+transaction read (section 4) is an optional call beside the sync: it needs
+an active consent and an account, and can run at any time.
 
 ### 1. Consent Lifecycle
 
@@ -333,6 +345,10 @@ ListRawTransactions(consent_id, account_id, start_timestamp, end_timestamp)
   error is void: discard what arrived and call again.
 
 ### Client Verification
+
+Verification applies to `ListTransactions` only. A `RawTransaction` from
+`ListRawTransactions` carries no signature, proof or attestation, and no
+`SyncCommitment` ends its stream, so there is nothing to verify on it.
 
 Each `TransactionChange` is independently verifiable. The client can:
 
@@ -592,6 +608,9 @@ transaction data. Transaction content is processed in-flight during
 streaming and never written to disk. Even the snapshot store (`SnapshotStoreKv`)
 contains only `transaction_id → content_hash` maps.
 
+A raw transaction read (RFC-0021) persists nothing at all, not even
+hashes: it reads no snapshot, tree state or sync head and writes none.
+
 ## Workspace Crates
 
 ### Core Crates
@@ -637,7 +656,8 @@ contains only `transaction_id → content_hash` maps.
 | Crate | Description |
 |-------|-------------|
 | [`bdp-yapily`](implementations/bdp-yapily/) | Yapily bank aggregator integration (Path A — date-range, snapshot diff) |
-| [`bdp-plaid`](implementations/bdp-plaid/) | Plaid bank aggregator integration (Path B — native sync via `/transactions/sync`) |
+| [`bdp-plaid`](implementations/bdp-plaid/) | Plaid bank aggregator integration (Path B — native sync via `/transactions/sync`; the raw read goes through `/transactions/get`) |
+| [`bdp-teller`](implementations/bdp-teller/) | Teller bank aggregator integration (Path A — date-range, snapshot diff) |
 | [`bdp-mock`](implementations/bdp-mock/) | Demo provider for development and testing |
 
 ### Tools

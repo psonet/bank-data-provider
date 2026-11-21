@@ -37,6 +37,7 @@ use bdp_integration::{
 
 use crate::client::{
     AuthGetResponse, CreateLinkTokenRequest, PlaidClient, PlaidError, PlaidTransaction,
+    TransactionsUpdateStatus,
 };
 use crate::config::PlaidConfig;
 use crate::cursor::{compute_scope_hash, PlaidCursorState};
@@ -1088,6 +1089,95 @@ pub struct PlaidRawPage {
     pub offset: u64,
 }
 
+impl PlaidIntegration {
+    /// Refuse a raw read until Plaid has pulled the Item's full history.
+    ///
+    /// The status comes from one `/transactions/sync` call with no cursor
+    /// and a single record. Its cursor is dropped: the stored stream of the
+    /// sync (RFC-0020) is neither read nor written.
+    async fn require_history_loaded(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        consent_token: &str,
+    ) -> Result<(), DomainError> {
+        let op_label = ProviderOpLabel {
+            provider: "plaid".into(),
+            operation: "load_raw_status".into(),
+        };
+        self.metrics
+            .provider_api_calls_total
+            .get_or_create(&op_label)
+            .inc();
+        let api_start = Instant::now();
+        let result = self
+            .client
+            .transactions_sync(consent_token, None, Some(1), Some(account_id))
+            .await;
+        self.metrics
+            .provider_api_latency_seconds
+            .get_or_create(&op_label)
+            .observe(api_start.elapsed().as_secs_f64());
+
+        let status = result
+            .map_err(|e| self.raw_error_to_domain(e, consent_id))?
+            .transactions_update_status;
+        match status {
+            TransactionsUpdateStatus::NotReady
+            | TransactionsUpdateStatus::InitialUpdateComplete => {
+                info!(
+                    consent_id,
+                    account_id,
+                    ?status,
+                    "Plaid raw read refused: the historical pull is not complete",
+                );
+                Err(DomainError::TemporarilyUnavailable {
+                    message: "Plaid has not finished pulling this Item's transaction history"
+                        .into(),
+                })
+            }
+            // An unknown status is not held against the read: Plaid gives
+            // it when it cannot tell, and waiting on it could wait forever.
+            TransactionsUpdateStatus::HistoricalUpdateComplete
+            | TransactionsUpdateStatus::Unknown => Ok(()),
+        }
+    }
+
+    /// Map a Plaid error of a raw read as the sync maps it, and count it.
+    fn raw_error_to_domain(&self, e: PlaidError, consent_id: &str) -> DomainError {
+        if let Some(class) = plaid_error_status_class(&e) {
+            self.metrics
+                .provider_api_errors_total
+                .get_or_create(&ProviderErrorLabel {
+                    provider: "plaid".into(),
+                    operation: "load_raw".into(),
+                    status_class: class.to_string(),
+                })
+                .inc();
+        }
+        if e.is_item_login_required() {
+            self.metrics
+                .provider_auth_failures_total
+                .get_or_create(&ProviderReasonLabel {
+                    provider: "plaid".into(),
+                    reason: "item_login_required".into(),
+                })
+                .inc();
+            DomainError::ReauthorizationRequired {
+                consent_id: consent_id.to_string(),
+            }
+        } else if e.is_product_not_ready() {
+            // Plaid has not finished its first pull of the Item: the same
+            // read succeeds once it has.
+            DomainError::TemporarilyUnavailable {
+                message: "Plaid has not finished its first pull of this Item's transactions".into(),
+            }
+        } else {
+            plaid_to_domain(e)
+        }
+    }
+}
+
 impl RawTransactionIntegration for PlaidIntegration {
     type Page = PlaidRawPage;
 
@@ -1122,6 +1212,16 @@ impl RawTransactionIntegration for PlaidIntegration {
             .checked_add_days(chrono::Days::new(1))
             .unwrap_or(end_date);
 
+        // Plaid pulls recent history first and the rest later, and
+        // `/transactions/get` returns whatever is loaded without saying
+        // which. A read that starts in that gap would return a short
+        // history as if it were complete, so the first page waits for the
+        // historical pull.
+        if options.page.is_none() {
+            self.require_history_loaded(consent_id, account_id, consent_token)
+                .await?;
+        }
+
         let op_label = ProviderOpLabel {
             provider: "plaid".into(),
             operation: "load_raw".into(),
@@ -1149,39 +1249,7 @@ impl RawTransactionIntegration for PlaidIntegration {
             .get_or_create(&op_label)
             .observe(api_start.elapsed().as_secs_f64());
 
-        let response = result.map_err(|e| {
-            if let Some(class) = plaid_error_status_class(&e) {
-                self.metrics
-                    .provider_api_errors_total
-                    .get_or_create(&ProviderErrorLabel {
-                        provider: "plaid".into(),
-                        operation: "load_raw".into(),
-                        status_class: class.to_string(),
-                    })
-                    .inc();
-            }
-            if e.is_item_login_required() {
-                self.metrics
-                    .provider_auth_failures_total
-                    .get_or_create(&ProviderReasonLabel {
-                        provider: "plaid".into(),
-                        reason: "item_login_required".into(),
-                    })
-                    .inc();
-                DomainError::ReauthorizationRequired {
-                    consent_id: consent_id.to_string(),
-                }
-            } else if e.is_product_not_ready() {
-                // Plaid has not finished its first pull of the Item: the
-                // same read succeeds once it has.
-                DomainError::TemporarilyUnavailable {
-                    message: "Plaid has not finished its first pull of this Item's transactions"
-                        .into(),
-                }
-            } else {
-                plaid_to_domain(e)
-            }
-        })?;
+        let response = result.map_err(|e| self.raw_error_to_domain(e, consent_id))?;
 
         let returned = response.transactions.len() as u64;
         let read = offset.saturating_add(returned);
@@ -2882,8 +2950,39 @@ mod tests {
         }
     }
 
+    /// What `/transactions/sync` answers to the status question of a raw read.
+    fn update_status_body(status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "accounts": [],
+            "added": [],
+            "modified": [],
+            "removed": [],
+            "next_cursor": "status-cursor",
+            "has_more": false,
+            "request_id": "req-status-1",
+            "transactions_update_status": status
+        })
+    }
+
+    /// Mount the status answer of a raw read on `server`.
+    async fn mount_update_status(server: &wiremock::MockServer, status: &str, calls: u64) {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("POST"))
+            .and(path("/transactions/sync"))
+            .and(body_partial_json(serde_json::json!({
+                "count": 1,
+                "options": { "account_id": "acct-1" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(update_status_body(status)))
+            .expect(calls)
+            .mount(server)
+            .await;
+    }
+
     /// A raw read asks `/transactions/get` for the range one day wider on
-    /// each side, keeps both directions, and never calls `/transactions/sync`.
+    /// each side and keeps both directions. It asks `/transactions/sync`
+    /// for the Item's status once, before the first page only.
     #[tokio::test]
     async fn test_load_raw_reads_the_range_page_by_page() {
         use serde_json::json;
@@ -2891,12 +2990,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/transactions/sync"))
-            .respond_with(ResponseTemplate::new(500))
-            .expect(0)
-            .mount(&server)
-            .await;
+        mount_update_status(&server, "HISTORICAL_UPDATE_COMPLETE", 1).await;
         Mock::given(method("POST"))
             .and(path("/transactions/get"))
             .and(body_partial_json(json!({
@@ -2977,29 +3071,77 @@ mod tests {
             ("ITEM_ERROR", "PRODUCT_NOT_READY", "unavailable"),
             ("API_ERROR", "INTERNAL_SERVER_ERROR", "provider"),
         ] {
+            // The same mapping applies whichever of the two calls fails.
+            for failing in ["/transactions/sync", "/transactions/get"] {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .and(path(failing))
+                    .respond_with(
+                        ResponseTemplate::new(400)
+                            .set_body_json(plaid_error_body(error_type, error_code, "nope")),
+                    )
+                    .mount(&server)
+                    .await;
+                if failing == "/transactions/get" {
+                    mount_update_status(&server, "HISTORICAL_UPDATE_COMPLETE", 1).await;
+                }
+                let integration = make_integration(&server.uri(), "US");
+
+                let err = integration
+                    .load_raw("consent-1", "acct-1", "access-token", raw_options(None))
+                    .await
+                    .unwrap_err();
+
+                let got = match err {
+                    DomainError::ReauthorizationRequired { .. } => "reauthorization",
+                    DomainError::TemporarilyUnavailable { .. } => "unavailable",
+                    DomainError::ProviderError { .. } => "provider",
+                    _ => "other",
+                };
+                assert_eq!(got, expect, "{error_code} from {failing}");
+            }
+        }
+    }
+
+    /// Until Plaid has pulled the full history a raw read is refused as
+    /// temporarily unavailable, and `/transactions/get` is not asked: it
+    /// would return the part already loaded as if it were the whole range.
+    /// An unknown status does not hold the read back.
+    #[tokio::test]
+    async fn test_load_raw_waits_for_the_historical_pull() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for (status, served) in [
+            ("NOT_READY", false),
+            ("INITIAL_UPDATE_COMPLETE", false),
+            ("HISTORICAL_UPDATE_COMPLETE", true),
+            ("TRANSACTIONS_UPDATE_STATUS_UNKNOWN", true),
+        ] {
             let server = MockServer::start().await;
+            mount_update_status(&server, status, 1).await;
             Mock::given(method("POST"))
                 .and(path("/transactions/get"))
-                .respond_with(
-                    ResponseTemplate::new(400)
-                        .set_body_json(plaid_error_body(error_type, error_code, "nope")),
-                )
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    transactions_get_response_body(vec![("out", "acct-1", 12.34)], 1),
+                ))
+                .expect(u64::from(served))
                 .mount(&server)
                 .await;
             let integration = make_integration(&server.uri(), "US");
 
-            let err = integration
+            let result = integration
                 .load_raw("consent-1", "acct-1", "access-token", raw_options(None))
-                .await
-                .unwrap_err();
+                .await;
 
-            let got = match err {
-                DomainError::ReauthorizationRequired { .. } => "reauthorization",
-                DomainError::TemporarilyUnavailable { .. } => "unavailable",
-                DomainError::ProviderError { .. } => "provider",
-                _ => "other",
-            };
-            assert_eq!(got, expect, "{error_code}");
+            if served {
+                assert_eq!(result.expect(status).records.len(), 1, "{status}");
+            } else {
+                assert!(
+                    matches!(result, Err(DomainError::TemporarilyUnavailable { .. })),
+                    "{status}: {result:?}"
+                );
+            }
         }
     }
 
