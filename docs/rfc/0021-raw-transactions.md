@@ -224,6 +224,18 @@ Error mapping follows the sync path: `ITEM_LOGIN_REQUIRED` is
 `ReauthorizationRequired`, and `PRODUCT_NOT_READY` is
 `TemporarilyUnavailable`, because Plaid has not finished its first pull.
 
+**Plaid's historical pull.** Plaid loads an Item's recent history first
+and the rest later, and `/transactions/get` returns whatever is loaded
+without saying which. A read in that gap would return a short history as
+if it were the whole range. So before the first page the read asks for
+the Item's `transactions_update_status`, and answers
+`TemporarilyUnavailable` until it is `HISTORICAL_UPDATE_COMPLETE`. A
+caller that retries gets the range once the pull is complete.
+
+The status is only reported by `/transactions/sync`. The read makes one
+such call with no cursor and a single record, and drops the cursor it
+returns. The stored stream of RFC-0020 is neither read nor written.
+
 **Offset paging.** Yapily and Plaid page by offset over a list that can
 change between pages. The orchestrator drops an id it has already sent in
 the same call. A transaction that moves across a page boundary in the other
@@ -287,12 +299,11 @@ provider payloads are never persisted" and the single `plaid_sync` exception
   consistent enough for display and is not a basis for reconciliation.
 - **Shorter history than asked.** The provider returns what it has. The
   response does not say that the range was cut.
-- **A first pull still in progress.** Plaid loads recent history first
-  and older history later. Once it stops answering `PRODUCT_NOT_READY`, a
-  read can return only the recent part of the range until the historical
-  pull is complete, and nothing in the response says so. A caller that
-  reads right after authorization can get a shorter history than a later
-  read of the same range. Not verified against the live service.
+- **Plaid's update status can be unknown.** The read waits for Plaid's
+  historical pull (see "Plaid" above). When Plaid reports the status as
+  unknown the read is served, and it can then hold only the part of the
+  range that is loaded. The behaviour of the status is taken from Plaid's
+  documentation and is not verified against the live service.
 - **Teller's stop rule.** Paging stops after the first page that holds a
   record older than the range, as in the sync. A back-dated record among
   newer ones ends the read before older pages that are still in range.
