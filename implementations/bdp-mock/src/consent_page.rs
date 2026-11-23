@@ -26,7 +26,7 @@ use volo_http::server::route::{get, Router};
 use volo_http::server::{IntoResponse, Redirect};
 use volo_http::utils::Extension;
 
-use bdp_core::consent::{ConsentErrorCode, ConsentRecordState};
+use bdp_core::consent::{ConsentErrorCode, ConsentRecord, ConsentRecordState};
 use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
 use bdp_metrics::http_limits::{with_request_limits, CALLBACK_BODY_LIMIT};
@@ -155,6 +155,23 @@ fn plain_text(status: StatusCode, body: &'static str) -> Response {
         .header(X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(body.into())
         .expect("static headers are valid")
+}
+
+/// The success redirect back to the client of an authorized consent.
+fn authorized_redirect(consent_id: &str, record: &ConsentRecord<MockProviderData>) -> Response {
+    match build_client_redirect(
+        record.redirect_url.as_str(),
+        consent_id,
+        &record.installation_id,
+        true,
+        None,
+    ) {
+        Ok(url) => Redirect::found(&url).into_response(),
+        Err(e) => {
+            warn!(consent_id, error = %e, "Failed to build client redirect");
+            plain_text(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR)
+        }
+    }
 }
 
 // ── Consent page handler ───────────────────────────────────────────────
@@ -326,9 +343,32 @@ where
     updated.provider_data.consent_id = Some(consent_id.clone());
     updated.set_authorized(now, expires_at);
 
-    if let Err(e) = state.store.update(updated).await {
-        warn!(consent_id, error = %e, "Failed to update consent record");
-        return plain_text(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR);
+    match state
+        .store
+        .update_if_unchanged(updated, record.updated_at)
+        .await
+    {
+        Ok(true) => {}
+        // A duplicate authorize may have won the write.
+        Ok(false) => {
+            return match state.store.get_by_id(consent_id).await {
+                Ok(Some(current)) if matches!(current.state, ConsentRecordState::Authorized(_)) => {
+                    info!(
+                        consent_id,
+                        "Mock consent authorized by a duplicate request — re-emitting redirect"
+                    );
+                    authorized_redirect(consent_id, &current)
+                }
+                _ => {
+                    warn!(consent_id, "Consent changed while it was being authorized");
+                    plain_text(StatusCode::CONFLICT, "Consent changed, try again")
+                }
+            };
+        }
+        Err(e) => {
+            warn!(consent_id, error = %e, "Failed to update consent record");
+            return plain_text(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR);
+        }
     }
 
     // Parse consent_id as UUID for data store operations
@@ -462,9 +502,21 @@ where
         // error paths) which `?`-propagate update errors. Leaving the record in
         // `AwaitingAuthorization` while telling the client `user_cancelled`
         // would be a silent inconsistency.
-        if let Err(e) = state.store.update(updated).await {
-            warn!(consent_id, error = %e, "Failed to mark consent as cancelled");
-            return plain_text(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR);
+        match state
+            .store
+            .update_if_unchanged(updated, record.updated_at)
+            .await
+        {
+            Ok(true) => {}
+            // No longer pending: handled like the non-pending branch below.
+            Ok(false) => info!(
+                consent_id,
+                "Consent changed while it was being cancelled, leaving it as it is"
+            ),
+            Err(e) => {
+                warn!(consent_id, error = %e, "Failed to mark consent as cancelled");
+                return plain_text(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR);
+            }
         }
     } else {
         info!(consent_id, status = ?record.status(), "Mock cancel hit with non-pending status — honoring click in redirect, leaving record untouched");
@@ -491,10 +543,9 @@ where
 mod tests {
     use super::*;
 
-    use bdp_core::consent::{
-        AwaitingAuthorizationConsentState, ConsentRecord, ConsentRecordStatus,
-    };
+    use bdp_core::consent::{AwaitingAuthorizationConsentState, ConsentRecordStatus};
     use bdp_core::integration::bank_identifier::BankIdentifierScheme;
+    use bdp_core::integration::error::DomainError;
     use bdp_kv_store::NamespaceConfig;
     use bdp_kv_store_inmemory::{InMemoryBackend, InMemoryNamespace};
     use bdp_store::ConsentStoreKv;
@@ -681,6 +732,141 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FOUND);
         assert!(location(&response).contains("errorMessage=USER_CANCELLED"));
         assert_eq!(status_of(&state).await, ConsentRecordStatus::Error);
+    }
+
+    /// A store whose conditional writes always lose, to the record it holds
+    /// if any, as when another request changes the consent meanwhile.
+    struct LosingStore(Arc<TestStore>, Option<ConsentRecord<MockProviderData>>);
+
+    impl ConsentStore<MockProviderData> for LosingStore {
+        async fn save(&self, record: ConsentRecord<MockProviderData>) -> Result<(), DomainError> {
+            self.0.save(record).await
+        }
+        async fn get_by_id(
+            &self,
+            consent_id: &str,
+        ) -> Result<Option<ConsentRecord<MockProviderData>>, DomainError> {
+            self.0.get_by_id(consent_id).await
+        }
+        async fn find_pending_by_installation_and_institution(
+            &self,
+            installation_id: &str,
+            institution_id: &str,
+        ) -> Result<Option<ConsentRecord<MockProviderData>>, DomainError> {
+            self.0
+                .find_pending_by_installation_and_institution(installation_id, institution_id)
+                .await
+        }
+        async fn update(&self, record: ConsentRecord<MockProviderData>) -> Result<(), DomainError> {
+            self.0.update(record).await
+        }
+        async fn update_if_unchanged(
+            &self,
+            _record: ConsentRecord<MockProviderData>,
+            _expected_updated_at: chrono::DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            if let Some(winner) = &self.1 {
+                self.0.update(winner.clone()).await?;
+            }
+            Ok(false)
+        }
+        async fn delete(&self, consent_id: &str) -> Result<(), DomainError> {
+            ConsentStore::<MockProviderData>::delete(&*self.0, consent_id).await
+        }
+        async fn list_all(&self) -> Result<Vec<ConsentRecord<MockProviderData>>, DomainError> {
+            self.0.list_all().await
+        }
+        async fn find_by<F>(
+            &self,
+            predicate: F,
+        ) -> Result<Option<ConsentRecord<MockProviderData>>, DomainError>
+        where
+            F: Fn(&ConsentRecord<MockProviderData>) -> bool + Send + Sync,
+        {
+            self.0.find_by(predicate).await
+        }
+        async fn set_provider_ref(
+            &self,
+            provider_ref: &str,
+            consent_id: &str,
+        ) -> Result<(), DomainError> {
+            ConsentStore::<MockProviderData>::set_provider_ref(&*self.0, provider_ref, consent_id)
+                .await
+        }
+        async fn get_by_provider_ref(
+            &self,
+            provider_ref: &str,
+        ) -> Result<Option<ConsentRecord<MockProviderData>>, DomainError> {
+            self.0.get_by_provider_ref(provider_ref).await
+        }
+        async fn delete_provider_ref(&self, provider_ref: &str) -> Result<(), DomainError> {
+            ConsentStore::<MockProviderData>::delete_provider_ref(&*self.0, provider_ref).await
+        }
+    }
+
+    fn losing(
+        state: &ConsentPageState<TestStore>,
+        winner: Option<ConsentRecord<MockProviderData>>,
+    ) -> Arc<ConsentPageState<LosingStore>> {
+        Arc::new(ConsentPageState {
+            store: Arc::new(LosingStore(Arc::clone(&state.store), winner)),
+            data_store: Arc::clone(&state.data_store),
+            generation_config: state.generation_config.clone(),
+            consent_config: state.consent_config.clone(),
+            bank_name: state.bank_name.clone(),
+            consent_public_url: state.consent_public_url.clone(),
+            url_signing_key: state.url_signing_key,
+        })
+    }
+
+    #[tokio::test]
+    async fn authorize_that_loses_the_write_leaves_the_consent_as_it_is() {
+        let state = state_with_pending_consent().await;
+        let query = link_query(Utc::now().timestamp() + 60);
+
+        let response = handle_authorize(Extension(losing(&state, None)), Query(query))
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            status_of(&state).await,
+            ConsentRecordStatus::AwaitingAuthorization
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_that_loses_to_a_duplicate_authorize_redirects_with_success() {
+        let state = state_with_pending_consent().await;
+        let mut winner: ConsentRecord<MockProviderData> =
+            state.store.get_by_id(CONSENT_ID).await.unwrap().unwrap();
+        winner.set_authorized(Utc::now(), Utc::now() + Duration::days(90));
+        let query = link_query(Utc::now().timestamp() + 60);
+
+        let response = handle_authorize(Extension(losing(&state, Some(winner))), Query(query))
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert!(location(&response).contains("success=true"));
+        assert_eq!(status_of(&state).await, ConsentRecordStatus::Authorized);
+    }
+
+    #[tokio::test]
+    async fn cancel_that_loses_the_write_leaves_the_consent_as_it_is() {
+        let state = state_with_pending_consent().await;
+        let query = link_query(Utc::now().timestamp() + 60);
+
+        let response = handle_cancel(Extension(losing(&state, None)), Query(query))
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert!(location(&response).contains("errorMessage=USER_CANCELLED"));
+        assert_eq!(
+            status_of(&state).await,
+            ConsentRecordStatus::AwaitingAuthorization
+        );
     }
 
     #[tokio::test]
