@@ -1534,6 +1534,40 @@ async fn test_an_added_then_removed_key_is_removed_when_committed() {
     assert!(matches!(&output[0].change, TransactionChange::Removed { id, .. } if id == "seeded"));
 }
 
+/// A key added, removed and added again in one sync is proved as an `Added`
+/// when the tree lacks it and as a `Modified` when the tree holds it.
+#[tokio::test]
+async fn test_a_key_added_again_after_a_removal_is_proved_by_what_the_tree_holds() {
+    let added_again = |id: &str| {
+        let mut again = make_tx(id);
+        again.content_hash = [0x77; 32];
+        vec![
+            TransactionChange::Added(make_tx(id)),
+            TransactionChange::Removed {
+                id: id.into(),
+                id_hash: id_hash(id),
+            },
+            TransactionChange::Added(again),
+        ]
+    };
+    let store = make_store();
+    seed_store(Arc::clone(&store), "seeded").await;
+
+    let output = run_from_seed(
+        store,
+        [added_again("seeded"), added_again("fresh")].concat(),
+    )
+    .await;
+
+    assert_eq!(output.len(), 2);
+    assert!(
+        matches!(&output[0].change, TransactionChange::Modified(t) if t.id == "seeded" && t.content_hash == [0x77; 32])
+    );
+    assert!(
+        matches!(&output[1].change, TransactionChange::Added(t) if t.id == "fresh" && t.content_hash == [0x77; 32])
+    );
+}
+
 /// A store that counts lease renewals.
 struct CountingHeads {
     inner: Arc<TestHeads>,

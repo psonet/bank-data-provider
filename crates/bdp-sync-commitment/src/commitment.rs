@@ -273,16 +273,15 @@ where
 /// an `Added` carrying the later record (the committed tree still lacks
 /// the key); an `Added` followed by a `Removed` stays a `Removed` (the
 /// `Added` may re-report a committed key, and `prove_batch` drops the
-/// removal of a key the tree lacks); a `Removed` or
-/// `Modified` followed by an `Added` becomes a `Modified` (the key *is* in
-/// the committed tree, and an `Added` would take a membership `prev_proof`
-/// that the validator checks as an absence proof).
+/// removal of a key the tree lacks); an `Added` after a `Removed` or a
+/// `Modified` stays an `Added`, which `prove_batch` proves as a `Modified`
+/// when the committed tree holds the key.
 ///
-/// The adapter cannot produce those last two sequences today — `diff_page`
+/// The adapter cannot produce that last sequence today — `diff_page`
 /// reports `Added` only for keys absent from the previous snapshot, and
-/// `Removed` changes are appended after every page — so the mapping is
-/// defensive: it keeps the table total over what the enum allows rather
-/// than over what one producer emits.
+/// `Removed` changes are appended after every page — so the table is kept
+/// total over what the enum allows rather than over what one producer
+/// emits.
 pub fn coalesce_changes<F: PrimeField>(changes: Vec<TransactionChange>) -> Vec<TransactionChange>
 where
     TransactionChange: CommitmentSupport<F>,
@@ -304,10 +303,6 @@ where
                     (Some(TransactionChange::Added(_)), TransactionChange::Modified(tx)) => {
                         Some(TransactionChange::Added(tx))
                     }
-                    (
-                        Some(TransactionChange::Removed { .. } | TransactionChange::Modified(_)),
-                        TransactionChange::Added(tx),
-                    ) => Some(TransactionChange::Modified(tx)),
                     (_, later) => Some(later),
                 };
             }
@@ -851,25 +846,26 @@ mod tests {
         assert!(matches!(&out[2], TransactionChange::Removed { id, .. } if id == "c"));
     }
 
-    /// A re-creation within one sync must not claim the key was absent from
-    /// the committed tree: the validator would check the membership
-    /// `prev_proof` of an `Added` as an absence proof and reject it. The
-    /// adapter cannot emit these sequences today (see `coalesce_changes`).
+    /// A re-creation within one sync stays an `Added`: only `prove_batch`
+    /// knows whether the committed tree holds the key.
     #[test]
-    fn coalesce_removed_or_modified_then_added_becomes_modified() {
+    fn coalesce_removed_or_modified_then_added_stays_added() {
         let out = coalesce_changes::<Fr>(vec![
             removed("a"),
             TransactionChange::Added(tx("a", 2)),
             TransactionChange::Modified(tx("b", 1)),
             TransactionChange::Added(tx("b", 2)),
+            TransactionChange::Added(tx("c", 1)),
+            removed("c"),
+            TransactionChange::Added(tx("c", 2)),
         ]);
-        assert_eq!(out.len(), 2);
-        assert!(
-            matches!(&out[0], TransactionChange::Modified(t) if t.id == "a" && t.content_hash == [2; 32])
-        );
-        assert!(
-            matches!(&out[1], TransactionChange::Modified(t) if t.id == "b" && t.content_hash == [2; 32])
-        );
+        assert_eq!(out.len(), 3);
+        for (change, id) in out.iter().zip(["a", "b", "c"]) {
+            assert!(
+                matches!(change, TransactionChange::Added(t) if t.id == id && t.content_hash == [2; 32]),
+                "{id}"
+            );
+        }
     }
 
     #[test]
