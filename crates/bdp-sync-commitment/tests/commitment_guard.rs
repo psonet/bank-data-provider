@@ -1388,6 +1388,221 @@ impl SyncCommitmentStore<VerkleTreeState> for FailingWrites {
             message: "the write failed".into(),
         })
     }
+
+    async fn version(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+    ) -> Result<Option<u64>, DomainError> {
+        self.0.version(consent_id, account_id, cursor).await
+    }
+
+    async fn store_if_version(
+        &self,
+        _consent_id: &str,
+        _account_id: &str,
+        _cursor: &str,
+        _state: &VerkleTreeState,
+        _expected: Option<u64>,
+    ) -> Result<bool, DomainError> {
+        Err(DomainError::Internal {
+            message: "the write failed".into(),
+        })
+    }
+}
+
+/// A store where a stale write lands right after the cursor's version is
+/// first read, as from a sync that lost the lease with its write in flight.
+struct StaleWriteLands(Arc<TestStore>, std::sync::Mutex<Option<VerkleTreeState>>);
+
+impl SyncCommitmentStore<VerkleTreeState> for StaleWriteLands {
+    async fn load(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+    ) -> Result<Option<VerkleTreeState>, DomainError> {
+        self.0.load(consent_id, account_id, cursor).await
+    }
+
+    async fn store(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+        state: &VerkleTreeState,
+    ) -> Result<(), DomainError> {
+        self.0.store(consent_id, account_id, cursor, state).await
+    }
+
+    async fn version(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+    ) -> Result<Option<u64>, DomainError> {
+        let version = self.0.version(consent_id, account_id, cursor).await?;
+        let stale = self.1.lock().unwrap().take();
+        if let Some(stale) = stale {
+            self.0.store(consent_id, account_id, cursor, &stale).await?;
+        }
+        Ok(version)
+    }
+
+    async fn store_if_version(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+        state: &VerkleTreeState,
+        expected: Option<u64>,
+    ) -> Result<bool, DomainError> {
+        self.0
+            .store_if_version(consent_id, account_id, cursor, state, expected)
+            .await
+    }
+}
+
+/// The lease holder writes over a stale state write that landed first, so
+/// the cursor holds the state its head names.
+#[tokio::test]
+async fn test_the_lease_holder_writes_over_a_stale_state_write() {
+    let (store, heads) = (make_store(), make_heads());
+    let mut stale = VerkleSyncCommitment::new();
+    stale.insert_element(&TransactionChange::Added(make_tx("stale")));
+    let holder = TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
+        Arc::new(MockIntegration::with_cursor(added("held"), "cursor-1")),
+        Arc::new(StaleWriteLands(
+            Arc::clone(&store),
+            std::sync::Mutex::new(Some(stale.to_state())),
+        )),
+        Arc::clone(&heads),
+        LEASE,
+        Arc::new(Metrics::new()),
+    );
+
+    let out = holder.load_changes("c", "a", "t", options()).await.unwrap();
+
+    let BatchLoadingState::Finished(summary) = out.state else {
+        panic!("finished")
+    };
+    assert_eq!(summary.sequence, 1);
+    assert_eq!(
+        stored_root(&store, "cursor-1").await,
+        summary.commitment_root.as_ref()
+    );
+}
+
+/// The root of the tree state stored under `cursor`.
+async fn stored_root(store: &TestStore, cursor: &str) -> Vec<u8> {
+    let state = store
+        .load("c", "a", cursor)
+        .await
+        .unwrap()
+        .expect("state under the cursor");
+    VerkleSyncCommitment::from_state(state)
+        .unwrap()
+        .root()
+        .as_ref()
+        .to_vec()
+}
+
+/// A store that parks a conditional state write until released, after its
+/// version read and lease re-check.
+struct ParkedWrite {
+    inner: Arc<TestStore>,
+    gate: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    entered: tokio::sync::Notify,
+}
+
+impl SyncCommitmentStore<VerkleTreeState> for ParkedWrite {
+    async fn load(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+    ) -> Result<Option<VerkleTreeState>, DomainError> {
+        self.inner.load(consent_id, account_id, cursor).await
+    }
+
+    async fn store(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+        state: &VerkleTreeState,
+    ) -> Result<(), DomainError> {
+        self.inner
+            .store(consent_id, account_id, cursor, state)
+            .await
+    }
+
+    async fn version(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+    ) -> Result<Option<u64>, DomainError> {
+        self.inner.version(consent_id, account_id, cursor).await
+    }
+
+    async fn store_if_version(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+        state: &VerkleTreeState,
+        expected: Option<u64>,
+    ) -> Result<bool, DomainError> {
+        self.entered.notify_one();
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(released) = gate {
+            let _ = released.await;
+        }
+        self.inner
+            .store_if_version(consent_id, account_id, cursor, state, expected)
+            .await
+    }
+}
+
+/// A sync whose lease is taken over between its lease re-check and its state
+/// write is refused the write: the state of the sync that took over stays.
+#[tokio::test]
+async fn test_a_state_write_landing_after_a_takeover_is_refused() {
+    let (store, heads) = (make_store(), make_heads());
+    let (release_stale, gate) = tokio::sync::oneshot::channel();
+    let parked = Arc::new(ParkedWrite {
+        inner: Arc::clone(&store),
+        gate: std::sync::Mutex::new(Some(gate)),
+        entered: tokio::sync::Notify::new(),
+    });
+    let stale = TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
+        Arc::new(MockIntegration::with_cursor(added("stale"), "cursor-1")),
+        Arc::clone(&parked),
+        Arc::clone(&heads),
+        std::time::Duration::from_secs(0),
+        Arc::new(Metrics::new()),
+    );
+    let stale_task =
+        tokio::spawn(async move { stale.load_changes("c", "a", "t", options()).await });
+    parked.entered.notified().await;
+
+    let start = After::StartDate(Utc::now());
+    let fresh = sync_from(&store, &heads, start, added("fresh"), "cursor-1").await;
+    assert_eq!(fresh.sequence, 1);
+
+    release_stale.send(()).unwrap();
+    let err = stale_task.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, DomainError::TemporarilyUnavailable { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        stored_root(&store, "cursor-1").await,
+        fresh.commitment_root.as_ref()
+    );
+    assert_eq!(head_sequence(&heads).await, 1);
 }
 
 /// A failed state write leaves the head where it was, so the cursor the head

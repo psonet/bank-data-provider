@@ -489,6 +489,51 @@ where
     T: SyncCommitment + SyncCommitmentState + 'static,
     TransactionChange: CommitmentSupport<T::F>,
 {
+    /// Store `state` under `cursor` as the lease holder: a write from a sync
+    /// that lost the lease is refused, or written over if it landed first.
+    async fn store_state_as_holder(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+        state: &T::State,
+        handle: &mut HeadHandle,
+    ) -> Result<(), DomainError> {
+        const ATTEMPTS: u8 = 3;
+        for _ in 0..ATTEMPTS {
+            // Read before the lease re-check: a write that lands after a
+            // takeover then finds the cursor at another version.
+            let held = self
+                .sync_state_store
+                .version(consent_id, account_id, cursor)
+                .await?;
+            // Re-check the lease right before the write: state stored under
+            // a cursor is what the next sync from it extends.
+            self.head_store
+                .renew(
+                    consent_id,
+                    account_id,
+                    handle,
+                    unix_now(),
+                    self.lease_secs(),
+                )
+                .await?;
+            if self
+                .sync_state_store
+                .store_if_version(consent_id, account_id, cursor, state, held)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(DomainError::TemporarilyUnavailable {
+            message: format!(
+                "the state of this cursor of consent {consent_id} account {account_id} kept \
+                 changing; retry"
+            ),
+        })
+    }
+
     async fn load_changes_leased(
         &self,
         consent_id: &str,
@@ -691,19 +736,7 @@ where
                     .head
                     .take()
                     .expect("lease taken on the first page");
-                // Re-check the lease right before the write: state stored under
-                // a cursor is what the next sync from it extends.
-                self.head_store
-                    .renew(
-                        consent_id,
-                        account_id,
-                        &mut handle,
-                        unix_now(),
-                        self.lease_secs(),
-                    )
-                    .await?;
-                self.sync_state_store
-                    .store(consent_id, account_id, &cursor, &state)
+                self.store_state_as_holder(consent_id, account_id, &cursor, &state, &mut handle)
                     .await?;
 
                 // RFC-0012: advance the account's head under our lease. A

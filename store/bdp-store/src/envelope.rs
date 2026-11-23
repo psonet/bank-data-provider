@@ -945,13 +945,29 @@ impl<S: KvStore> KvStore for EnvelopeKvStore<S> {
         let stored = self.encode(key, value).await?;
         match self.inner.put_if_version(key, expected, &stored).await? {
             CasOutcome::Conflict {
-                current: Some(Versioned { value, version }),
-            } => Ok(CasOutcome::Conflict {
-                current: Some(Versioned {
-                    value: self.decode(key, value).await?,
-                    version,
+                current:
+                    Some(Versioned {
+                        value: held,
+                        version,
+                    }),
+            } => match self.decode_or_absent(key, held).await? {
+                Some(value) => Ok(CasOutcome::Conflict {
+                    current: Some(Versioned { value, version }),
                 }),
-            }),
+                // An erased record reads as absent, so a write that expected
+                // absence replaces it.
+                None if expected.is_none() => {
+                    match self
+                        .inner
+                        .put_if_version(key, Some(version), &stored)
+                        .await?
+                    {
+                        replaced @ CasOutcome::Stored { .. } => Ok(replaced),
+                        CasOutcome::Conflict { .. } => Ok(CasOutcome::Conflict { current: None }),
+                    }
+                }
+                None => Ok(CasOutcome::Conflict { current: None }),
+            },
             other => Ok(other),
         }
     }
@@ -1341,6 +1357,13 @@ mod tests {
         let store = sealed(&b, reboot, SealStrategy::Epoch);
         assert_eq!(store.get(b"s-1").await.unwrap(), None);
         assert_eq!(store.get(b"s-30").await.unwrap().unwrap(), b"day thirty");
+        // Absent to a conditional write too: one expecting absence replaces it.
+        let replaced = store.put_if_version(b"s-1", None, b"again").await.unwrap();
+        assert!(
+            matches!(replaced, CasOutcome::Stored { .. }),
+            "{replaced:?}"
+        );
+        assert_eq!(store.get(b"s-1").await.unwrap().unwrap(), b"again");
     }
 
     #[tokio::test]
