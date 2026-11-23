@@ -381,6 +381,30 @@ where
                 consent_id: consent_id.to_string(),
             })
     }
+
+    /// Write a refreshed `record`, or return the stored one when the consent
+    /// changed since `read_at`: a refresh never overwrites a newer write.
+    async fn write_refreshed(
+        &self,
+        consent_id: &str,
+        record: ConsentRecord<P::ProviderData>,
+        read_at: DateTime<Utc>,
+    ) -> Result<ConsentRecord<P::ProviderData>, DomainError> {
+        if self
+            .store
+            .update_if_unchanged(record.clone(), read_at)
+            .await?
+        {
+            return Ok(record);
+        }
+        debug!(consent_id, "Consent changed while it was being refreshed");
+        self.store
+            .get_by_id(consent_id)
+            .await?
+            .ok_or_else(|| DomainError::ConsentNotFound {
+                consent_id: consent_id.to_string(),
+            })
+    }
 }
 
 // ── Domain mapping helpers ──────────────────────────────────────────────────
@@ -722,6 +746,7 @@ where
             )
         {
             debug!(consent_id, "Force-refreshing consent status from provider");
+            let read_at = record.updated_at;
 
             match self
                 .provider
@@ -786,7 +811,7 @@ where
                         // leave the local state untouched and just restamp.
                         ConsentRecordStatus::AwaitingAuthorization => record.updated_at = now,
                     }
-                    self.store.update(record.clone()).await?;
+                    record = self.write_refreshed(consent_id, record, read_at).await?;
                 }
                 // Translate reauth signals into a status transition instead of
                 // propagating as a gRPC error.
@@ -798,7 +823,7 @@ where
                         "Provider signalled reauthorization required",
                     );
                     record.set_reauthorization_required(Utc::now());
-                    self.store.update(record.clone()).await?;
+                    record = self.write_refreshed(consent_id, record, read_at).await?;
                 }
                 Err(err) => return Err(err),
             }
@@ -985,6 +1010,7 @@ where
         // 4. Request reauthorization at provider; provider may return updated
         //    provider_data carrying per-reauthorization state (e.g. a fresh
         //    Plaid link_token needed by the post-redirect callback).
+        let read_at = record.updated_at;
         let (result, updated_provider_data) =
             self.provider.recover(&record.provider_data, locale).await?;
 
@@ -999,7 +1025,9 @@ where
             String::new(),
             result.authorization_url_expires_at.unwrap_or_else(Utc::now),
         );
-        self.store.update(record).await?;
+        if !self.store.update_if_unchanged(record, read_at).await? {
+            return Err(changed_while(consent_id, "recovered"));
+        }
 
         info!(consent_id, "Consent recovery initiated");
 
@@ -1131,6 +1159,7 @@ where
             }
 
             // 5. Delegate to provider
+            let read_at = record.updated_at;
             let (mut result, updated_provider_data) = self
                 .provider
                 .extend_consent(&record.provider_data, user_confirmed_at)
@@ -1163,7 +1192,9 @@ where
                 record.updated_at = now;
             }
 
-            self.store.update(record).await?;
+            if !self.store.update_if_unchanged(record, read_at).await? {
+                return Err(changed_while(consent_id, "extended"));
+            }
 
             info!(consent_id, "Consent extended");
             Ok(result)
@@ -2784,6 +2815,157 @@ mod tests {
             "{result:?}"
         );
         assert!(store.record.lock().expect("lock poisoned").is_none());
+    }
+
+    /// A store holding an authorized consent, and its revocation by another
+    /// request, for a provider mock to run in the middle of its call.
+    fn store_with_concurrent_revoke() -> (Arc<MockStore>, impl Fn() + Send + 'static) {
+        let mut record = make_record(ConsentRecordStatus::Authorized);
+        record.features = vec![ConsentFeature::Extension];
+        let mut revoked = record.clone();
+        revoked.set_revoked(record.updated_at + Duration::seconds(1));
+        let store = Arc::new(MockStore::with_record(record));
+        let concurrent = Arc::clone(&store);
+        (store, move || {
+            *concurrent.record.lock().expect("lock poisoned") = Some(revoked.clone());
+        })
+    }
+
+    fn service_over(
+        provider: MockProvider,
+        store: &Arc<MockStore>,
+    ) -> ConsentServiceOrchestrator<MockProvider, MockStore> {
+        ConsentServiceOrchestrator::new(
+            Arc::new(provider),
+            Arc::clone(store),
+            300,
+            Arc::new(Metrics::new()),
+        )
+    }
+
+    async fn assert_still_revoked(store: &MockStore) {
+        let stored = store
+            .get_by_id("c-1")
+            .await
+            .expect("store read")
+            .expect("consent exists");
+        assert_eq!(stored.status(), ConsentRecordStatus::Revoked);
+        assert_eq!(stored.provider_data.token, None);
+    }
+
+    #[tokio::test]
+    async fn test_get_consent_force_refresh_never_overwrites_a_concurrent_revoke() {
+        let (store, revoke) = store_with_concurrent_revoke();
+        let mut provider = MockProvider::new();
+        provider
+            .expect_refresh_consent_status()
+            .times(1)
+            .returning(move |_| {
+                revoke();
+                Box::pin(async { Ok(pending_authorized()) })
+            });
+
+        let info = service_over(provider, &store)
+            .get_consent("c-1", true)
+            .await
+            .expect("get_consent succeeds");
+
+        assert_eq!(info.status, ConsentStatus::Revoked);
+        assert_still_revoked(&store).await;
+    }
+
+    #[tokio::test]
+    async fn test_get_consent_force_refresh_reauth_error_never_overwrites_a_concurrent_revoke() {
+        let (store, revoke) = store_with_concurrent_revoke();
+        let mut provider = MockProvider::new();
+        provider
+            .expect_refresh_consent_status()
+            .times(1)
+            .returning(move |_| {
+                revoke();
+                Box::pin(async {
+                    Err(DomainError::ReauthorizationRequired {
+                        consent_id: "c-1".to_string(),
+                    })
+                })
+            });
+
+        let info = service_over(provider, &store)
+            .get_consent("c-1", true)
+            .await
+            .expect("get_consent succeeds");
+
+        assert_eq!(info.status, ConsentStatus::Revoked);
+        assert_still_revoked(&store).await;
+    }
+
+    #[tokio::test]
+    async fn test_recover_consent_never_overwrites_a_concurrent_revoke() {
+        let (store, revoke) = store_with_concurrent_revoke();
+        let mut provider = MockProvider::new();
+        provider
+            .expect_consent_access_token()
+            .returning(|_| Some("token".to_string()));
+        provider.expect_recover().times(1).returning(move |_, _| {
+            revoke();
+            Box::pin(async {
+                Ok((
+                    ConsentRecoverResult {
+                        consent_id: "c-1".to_string(),
+                        authorization_url: "https://bank.example.com/reauth".to_string(),
+                        authorization_url_expires_at: None,
+                    },
+                    TestProviderData {
+                        token: Some("token".to_string()),
+                    },
+                ))
+            })
+        });
+
+        let result = service_over(provider, &store)
+            .recover_consent("c-1", "en")
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(DomainError::TemporarilyUnavailable { .. })
+        ));
+        assert_still_revoked(&store).await;
+    }
+
+    #[tokio::test]
+    async fn test_extend_consent_never_overwrites_a_concurrent_revoke() {
+        let (store, revoke) = store_with_concurrent_revoke();
+        let mut provider = MockProvider::new();
+        provider
+            .expect_extend_consent()
+            .times(1)
+            .returning(move |_, _| {
+                revoke();
+                Box::pin(async {
+                    Ok((
+                        ConsentExtendResult {
+                            consent_id: "c-1".to_string(),
+                            reconfirm_by: None,
+                            authorization_url: None,
+                            authorization_url_expires_at: None,
+                        },
+                        TestProviderData {
+                            token: Some("token".to_string()),
+                        },
+                    ))
+                })
+            });
+
+        let result = service_over(provider, &store)
+            .extend_consent("c-1", Utc::now())
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(DomainError::TemporarilyUnavailable { .. })
+        ));
+        assert_still_revoked(&store).await;
     }
 
     // ── get_auth_token tests ────────────────────────────────────────────
