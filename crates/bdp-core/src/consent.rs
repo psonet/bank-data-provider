@@ -643,13 +643,17 @@ where
                 "Pending consent has expired authorization URL, transitioning to Expired"
             );
 
-            // Clean up provider_ref index entry before expiring.
+            let expired_consent_id = pending.consent_id.clone();
+            let read_at = pending.updated_at;
+            pending.set_expired(Utc::now());
+            if !self.store.update_if_unchanged(pending, read_at).await? {
+                return Err(changed_while(&expired_consent_id, "expired"));
+            }
+
+            // Clean up the provider_ref index entry of the expired consent.
             if let Some(provider_ref) = stale_provider_ref {
                 self.store.delete_provider_ref(&provider_ref).await?;
             }
-
-            pending.set_expired(Utc::now());
-            self.store.update(pending).await?;
         }
 
         // 2. Delegate to provider for bank API calls
@@ -2112,6 +2116,8 @@ mod tests {
         record: Mutex<Option<ConsentRecord<TestProviderData>>>,
         has_pending: Mutex<bool>,
         saved: Mutex<Option<ConsentRecord<TestProviderData>>>,
+        /// Replaces `record` right after the pending lookup answers.
+        written_after_lookup: Mutex<Option<ConsentRecord<TestProviderData>>>,
     }
 
     impl MockStore {
@@ -2120,14 +2126,14 @@ mod tests {
                 record: Mutex::new(None),
                 has_pending: Mutex::new(false),
                 saved: Mutex::new(None),
+                written_after_lookup: Mutex::new(None),
             }
         }
 
         fn with_record(record: ConsentRecord<TestProviderData>) -> Self {
             Self {
                 record: Mutex::new(Some(record)),
-                has_pending: Mutex::new(false),
-                saved: Mutex::new(None),
+                ..Self::empty()
             }
         }
 
@@ -2156,11 +2162,20 @@ mod tests {
             _installation_id: &str,
             _institution_id: &str,
         ) -> Result<Option<ConsentRecord<TestProviderData>>, DomainError> {
-            if *self.has_pending.lock().expect("lock poisoned") {
-                Ok(self.record.lock().expect("lock poisoned").clone())
-            } else {
-                Ok(None)
+            if !*self.has_pending.lock().expect("lock poisoned") {
+                return Ok(None);
             }
+            let mut record = self.record.lock().expect("lock poisoned");
+            let found = record.clone();
+            if let Some(written) = self
+                .written_after_lookup
+                .lock()
+                .expect("lock poisoned")
+                .take()
+            {
+                *record = Some(written);
+            }
+            Ok(found)
         }
 
         async fn update(&self, record: ConsentRecord<TestProviderData>) -> Result<(), DomainError> {
@@ -3222,6 +3237,41 @@ mod tests {
         // The old pending consent should have been transitioned to Expired.
         let old = store.get_by_id("c-old").await.unwrap().unwrap();
         assert_eq!(old.status(), ConsentRecordStatus::Expired);
+    }
+
+    /// A callback authorizes the pending consent right after it was found
+    /// expired: the authorization stands and the request is retried.
+    #[tokio::test]
+    async fn test_initialize_consent_never_expires_a_consent_authorized_meanwhile() {
+        let mut pending = make_record(ConsentRecordStatus::AwaitingAuthorization);
+        pending.set_awaiting_authorization(
+            Utc::now() - Duration::seconds(600),
+            String::new(),
+            Utc::now() - Duration::seconds(60),
+        );
+        let mut authorized = pending.clone();
+        authorized.provider_data.token = Some("granted-token".to_string());
+        authorized.set_authorized(Utc::now(), pending_expiry());
+        let store = Arc::new(MockStore::with_record(pending).with_pending());
+        *store.written_after_lookup.lock().expect("lock poisoned") = Some(authorized);
+        // MockProvider panics on any call: the provider must not be asked.
+        let service = service_over(MockProvider::new(), &store);
+
+        let result = service
+            .initialize_consent("TESTBANK", "US", "inst-1", "https://example.com", "en")
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(DomainError::TemporarilyUnavailable { .. })
+        ));
+        let stored = store
+            .get_by_id("c-1")
+            .await
+            .expect("store read")
+            .expect("consent exists");
+        assert_eq!(stored.status(), ConsentRecordStatus::Authorized);
+        assert_eq!(stored.provider_data.token.as_deref(), Some("granted-token"));
     }
 
     #[tokio::test]
