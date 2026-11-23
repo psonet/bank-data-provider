@@ -28,6 +28,7 @@
   "max_accepted_deviation_bps": 500,
   "require_reference_check": true,
   "require_refuse_mode": false,
+  "fingerprint_calendar": { "genesis_secs": 1767225600, "day_secs": 86400 },
   "release_signers": [
     { "public_key": "6f7e91328ae122e13e952dcb8aead1ccaa7c8d5c87357021dfa68f528aae41ad", "label": "psonet release signing key (2026-09-04); measurements count only from fragments it signed" }
   ]
