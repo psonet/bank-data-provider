@@ -222,8 +222,9 @@ pub struct CommitteeHandle {
 /// map clears the cofactor), which is the other half of what makes the
 /// pairing check in [`verify_handle`] meaningful: both of its arguments
 /// are in the subgroup, one from here and one from
-/// `deserialize_compressed`.
-fn hash_to_g1(msg: &[u8], dst: &[u8]) -> Result<G1Affine, SealError> {
+/// `deserialize_compressed`. It is also the `H1` of the fingerprint OPRF
+/// ([`crate::oprf`]), under that protocol's own tag.
+pub(crate) fn hash_to_g1(msg: &[u8], dst: &[u8]) -> Result<G1Affine, SealError> {
     let hasher = MapToCurveBasedHasher::<
         G1Projective,
         DefaultFieldHasher<Sha256, 128>,
