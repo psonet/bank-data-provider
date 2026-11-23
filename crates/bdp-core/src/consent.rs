@@ -115,13 +115,15 @@ pub struct ErasureReport {
     pub snapshots: usize,
     pub sync_states: usize,
     pub sync_heads: usize,
-    pub plaid_sync: usize,
+    /// Entries of the provider's own namespaces.
+    pub extra: usize,
 }
 
 /// Removes everything a consent left behind in the sync stores: its
-/// snapshots, tree states, sync heads and held Plaid changes for every
-/// account (RFC-0014, design OQ-K5, RFC-0020). Object-safe so a binary can
-/// hand it to the consent service whatever the backend.
+/// snapshots, tree states and sync heads for every account, and what the
+/// provider keeps in its own namespaces (RFC-0014, design OQ-K5).
+/// Object-safe so a binary can hand it to the consent service whatever the
+/// backend.
 pub trait ConsentStateEraser: Send + Sync {
     fn erase_consent<'a>(
         &'a self,
@@ -752,7 +754,7 @@ where
                         snapshots = erased.snapshots,
                         sync_states = erased.sync_states,
                         sync_heads = erased.sync_heads,
-                        plaid_sync = erased.plaid_sync,
+                        extra = erased.extra,
                         "Erased the sync state of a consent with no record",
                     );
                 }
@@ -793,7 +795,7 @@ where
                 snapshots = erased.snapshots,
                 sync_states = erased.sync_states,
                 sync_heads = erased.sync_heads,
-                plaid_sync = erased.plaid_sync,
+                extra = erased.extra,
                 "Consent sync state erased",
             );
         }
@@ -3083,7 +3085,7 @@ mod tests {
                         snapshots: 2,
                         sync_states: 2,
                         sync_heads: 1,
-                        plaid_sync: 1,
+                        extra: 1,
                     })
                 })
             }

@@ -26,7 +26,7 @@ use bdp_plaid::config::{ConfigRoot, PlaidConfig, StoreConfig};
 use bdp_plaid::{
     callback_router, webhook_router_raw, JwkKeyCache, PlaidCallbackHandler, PlaidClient,
     PlaidDateRangeFilter, PlaidIntegration, PlaidProviderData, PlaidSyncStoreKv,
-    PlaidWebhookHandler,
+    PlaidWebhookHandler, PLAID_SYNC_NAMESPACE,
 };
 use bdp_reference_rate::{reference_certs_router, ChainStore, KvChainStore};
 use bdp_store::{open_stores_and_run, RunWithStores, SealedStores};
@@ -74,7 +74,6 @@ fn store_namespaces(retention: Duration) -> Vec<NamespaceConfig> {
         NamespaceConfig::new("snapshots").with_ttl(retention),
         NamespaceConfig::new("sync_state").with_ttl(retention),
         NamespaceConfig::new("sync_heads"),
-        NamespaceConfig::new("plaid_sync").with_ttl(retention),
         NamespaceConfig::new("instances"),
         NamespaceConfig::new("reference_certs"), // RFC-0018: observed bank certificate chains
         NamespaceConfig::new("store_meta"),
@@ -147,9 +146,13 @@ async fn run_server<S>(
 
     // Path B pipeline: PlaidDateRangeFilter → commitment → prover → orchestrator.
     // No TransactionSyncAdapter: account states live in plaid_sync (RFC-0020).
+    let plaid_sync = stores
+        .extra
+        .remove(PLAID_SYNC_NAMESPACE)
+        .expect("plaid_sync is wired as an extra namespace");
     let date_filter = Arc::new(PlaidDateRangeFilter::new(
         Arc::clone(&client),
-        Arc::new(PlaidSyncStoreKv::new(stores.plaid_sync)),
+        Arc::new(PlaidSyncStoreKv::new(plaid_sync)),
         cursor_keys.clone(),
         Arc::clone(&metrics),
     ));
@@ -390,6 +393,7 @@ async fn main() {
     open_stores_and_run(
         config.store.clone(),
         &store_namespaces(retention),
+        &[NamespaceConfig::new(PLAID_SYNC_NAMESPACE).with_ttl(retention)],
         config.tee.store_envelope.clone(),
         &quarantine,
         config.tee.heartbeat_secs,

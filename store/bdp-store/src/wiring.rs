@@ -11,6 +11,7 @@
 //! namespace names are fixed here, so the binaries and [`SealedStores`]
 //! cannot drift.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +25,9 @@ use tracing::info;
 
 use crate::config::StoreConfig;
 
-use crate::envelope::{EnvelopeConfig, EnvelopeKeyring, EnvelopeKvStore, EnvelopeRuntime};
+use crate::envelope::{
+    EnvelopeConfig, EnvelopeKeyring, EnvelopeKvStore, EnvelopeRuntime, SealStrategy,
+};
 use crate::{
     CommitmentStoreKv, ConsentStoreKv, Heartbeat, KvConsentEraser, SnapshotStoreKv, SyncHeadStoreKv,
 };
@@ -41,9 +44,6 @@ pub const NS_SNAPSHOTS: &str = "snapshots";
 pub const NS_SYNC_STATE: &str = "sync_state";
 /// Per-account sync heads (sealed, `seed`: losing one breaks the chain).
 pub const NS_SYNC_HEADS: &str = "sync_heads";
-/// Per-account Plaid changes received and not yet delivered, by cursor
-/// (RFC-0020; sealed, `epoch`).
-pub const NS_PLAID_SYNC: &str = "plaid_sync";
 /// Instance heartbeats (RFC-0012; plaintext).
 pub const NS_INSTANCES: &str = "instances";
 /// Certificate chains the central-bank reference sources presented, by the
@@ -56,14 +56,13 @@ pub const NS_REFERENCE_CERTS: &str = "reference_certs";
 pub const NS_STORE_META: &str = crate::envelope::META_NAMESPACE;
 
 /// The namespaces [`wire_sealed_stores`] opens, in the order it opens them.
-pub const NAMESPACES: [&str; 10] = [
+pub const NAMESPACES: [&str; 9] = [
     NS_CONSENT_RECORDS,
     NS_PENDING_INDEX,
     NS_PROVIDER_REF_INDEX,
     NS_SNAPSHOTS,
     NS_SYNC_STATE,
     NS_SYNC_HEADS,
-    NS_PLAID_SYNC,
     NS_INSTANCES,
     NS_REFERENCE_CERTS,
     NS_STORE_META,
@@ -94,9 +93,9 @@ pub struct SealedStores<S, State> {
     /// the reference sources presented, for `bdp_reference_rate::KvChainStore`
     /// and the `/tee/reference-certs/{leaf}` endpoint.
     pub reference_certs: EnvelopeKvStore<S>,
-    /// The `plaid_sync` namespace (RFC-0020), for the Plaid provider's
-    /// account sync state store.
-    pub plaid_sync: EnvelopeKvStore<S>,
+    /// The provider's own namespaces, by name: the `extra` list
+    /// [`wire_sealed_stores`] was given, each sealed under `epoch`.
+    pub extra: BTreeMap<String, EnvelopeKvStore<S>>,
 }
 
 impl<S: std::fmt::Debug, State> std::fmt::Debug for SealedStores<S, State> {
@@ -118,19 +117,34 @@ impl<S: std::fmt::Debug, State> std::fmt::Debug for SealedStores<S, State> {
 /// envelope under `keyring` with the strategy `envelope_config` gives it;
 /// the binary fills the keyring once its enclave has booted. A heartbeat
 /// is built only when `heartbeat_secs > 0`.
+///
+/// `extra` names the provider's own namespaces, keyed `{consent_id}:…`:
+/// they are erased with the consent and always sealed under `epoch`.
 pub fn wire_sealed_stores<S, State>(
     open: impl Fn(&str) -> Result<S, KvError>,
     keyring: &EnvelopeKeyring,
     envelope_config: &EnvelopeConfig,
     quarantine: &Quarantine,
     heartbeat_secs: u32,
+    extra: &[&str],
 ) -> Result<SealedStores<S, State>, KvError>
 where
     S: KvStore + Clone + 'static,
 {
-    envelope_config
-        .validate(&NAMESPACES)
-        .map_err(KvError::Backend)?;
+    let known: Vec<&str> = NAMESPACES.iter().chain(extra).copied().collect();
+    envelope_config.validate(&known).map_err(KvError::Backend)?;
+    let mut envelope_config = envelope_config.clone();
+    for &name in extra {
+        let configured = envelope_config
+            .namespaces
+            .insert(name.to_string(), SealStrategy::Epoch);
+        if configured.is_some_and(|strategy| strategy != SealStrategy::Epoch) {
+            return Err(KvError::Backend(format!(
+                "tee.store_envelope.namespaces: {name} is a provider namespace and is always \
+                 epoch-sealed; remove it"
+            )));
+        }
+    }
     // The epoch rows live in `store_meta`, sealed by the keyring itself.
     keyring.attach_meta(Arc::new(open(NS_STORE_META)?));
     let sealed = |name: &str| -> Result<EnvelopeKvStore<S>, KvError> {
@@ -141,6 +155,10 @@ where
             envelope_config.strategy(name),
         ))
     };
+    let extra = extra
+        .iter()
+        .map(|&name| Ok((name.to_string(), sealed(name)?)))
+        .collect::<Result<BTreeMap<_, _>, KvError>>()?;
     let consent_store = Arc::new(ConsentStoreKv::new(
         sealed(NS_CONSENT_RECORDS)?,
         sealed(NS_PENDING_INDEX)?,
@@ -154,7 +172,7 @@ where
         sealed(NS_SNAPSHOTS)?,
         sealed(NS_SYNC_STATE)?,
         sealed(NS_SYNC_HEADS)?,
-        sealed(NS_PLAID_SYNC)?,
+        extra.values().cloned().collect(),
     ));
     let heartbeat = if heartbeat_secs > 0 {
         Some((
@@ -165,7 +183,6 @@ where
         None
     };
     let reference_certs = sealed(NS_REFERENCE_CERTS)?;
-    let plaid_sync = sealed(NS_PLAID_SYNC)?;
     Ok(SealedStores {
         consent_store,
         snapshot_store,
@@ -175,7 +192,7 @@ where
         eraser,
         heartbeat,
         reference_certs,
-        plaid_sync,
+        extra,
     })
 }
 
@@ -206,29 +223,36 @@ pub trait RunWithStores {
 /// travels inside [`SealedStores::envelope`], for the enclave to fill once
 /// it has booted (RFC-0010).
 ///
+/// `extra` declares the provider's own namespaces: they are opened on the
+/// backend too and wired as [`wire_sealed_stores`] describes.
+///
 /// Startup boundary: a backend that will not open is a startup failure, so
 /// this panics with the operator-facing message rather than returning.
 pub async fn open_stores_and_run<R: RunWithStores>(
     store: StoreConfig,
     namespaces: &[NamespaceConfig],
+    extra: &[NamespaceConfig],
     envelope_config: EnvelopeConfig,
     quarantine: &Quarantine,
     heartbeat_secs: u32,
     run: R,
 ) {
+    let namespaces: Vec<NamespaceConfig> = namespaces.iter().chain(extra).cloned().collect();
+    let extra: Vec<&str> = extra.iter().map(|ns| ns.name.as_str()).collect();
     // RFC-0010: the namespaces are sealed under keys the enclave derives
     // once it has booted; the keyring is filled then.
     let keyring = EnvelopeKeyring::new();
     match store {
         StoreConfig::InMemory => {
             info!("Using in-memory stores (data will not persist across restarts)");
-            let backend = InMemoryBackend::open(namespaces);
+            let backend = InMemoryBackend::open(&namespaces);
             let stores = wire_sealed_stores(
                 |name| Ok(backend.namespace(name)),
                 &keyring,
                 &envelope_config,
                 quarantine,
                 heartbeat_secs,
+                &extra,
             )
             .expect("failed to open the in-memory store namespaces");
             run.run(stores).await;
@@ -248,7 +272,7 @@ pub async fn open_stores_and_run<R: RunWithStores>(
                 .connect(&connection_string)
                 .await
                 .expect("failed to connect to PostgreSQL");
-            let backend = SqlKvStore::open(Arc::new(pool), namespaces)
+            let backend = SqlKvStore::open(Arc::new(pool), &namespaces)
                 .await
                 .expect("failed to initialize SQL store");
             let stores = wire_sealed_stores(
@@ -257,6 +281,7 @@ pub async fn open_stores_and_run<R: RunWithStores>(
                 &envelope_config,
                 quarantine,
                 heartbeat_secs,
+                &extra,
             )
             .expect("failed to open the SQL store namespaces");
             run.run(stores).await;
@@ -267,15 +292,25 @@ pub async fn open_stores_and_run<R: RunWithStores>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::envelope::SealStrategy;
+
+    const EXTRA: &str = "provider_state";
+
+    fn shared() -> Vec<NamespaceConfig> {
+        NAMESPACES
+            .iter()
+            .map(|n| NamespaceConfig::new(*n))
+            .collect()
+    }
+
+    fn backend() -> InMemoryBackend {
+        let mut configs = shared();
+        configs.push(NamespaceConfig::new(EXTRA));
+        InMemoryBackend::open(&configs)
+    }
 
     #[test]
     fn wires_every_namespace_and_the_heartbeat_only_when_asked() {
-        let configs: Vec<NamespaceConfig> = NAMESPACES
-            .iter()
-            .map(|n| NamespaceConfig::new(*n))
-            .collect();
-        let backend = InMemoryBackend::open(&configs);
+        let backend = backend();
         let keyring = EnvelopeKeyring::new();
         let config = EnvelopeConfig::default();
         let quarantine = Quarantine::new();
@@ -285,18 +320,21 @@ mod tests {
             &config,
             &quarantine,
             5,
+            &[],
         )
         .expect("wired");
         assert_eq!(
             with.heartbeat.as_ref().map(|(_, every)| *every),
             Some(Duration::from_secs(5))
         );
+        assert!(with.extra.is_empty());
         let without: SealedStores<_, ()> = wire_sealed_stores(
             |n| Ok(backend.namespace(n)),
             &keyring,
             &config,
             &quarantine,
             0,
+            &[],
         )
         .expect("wired");
         assert!(without.heartbeat.is_none());
@@ -305,7 +343,6 @@ mod tests {
             SealStrategy::None,
             "certificate chains are public and stored as such"
         );
-        assert_eq!(without.plaid_sync.strategy(), SealStrategy::Epoch);
 
         let mut bad = EnvelopeConfig::default();
         bad.namespaces.insert("typo".into(), SealStrategy::None);
@@ -315,11 +352,78 @@ mod tests {
             &bad,
             &quarantine,
             0,
+            &[],
         )
         .err()
         .expect("refused")
         .to_string();
         assert!(err.contains("typo"), "{err}");
+    }
+
+    #[test]
+    fn seals_an_extra_namespace_under_epoch_and_refuses_any_other_strategy() {
+        let backend = backend();
+        let keyring = EnvelopeKeyring::new();
+        let quarantine = Quarantine::new();
+        let wire = |config: &EnvelopeConfig| {
+            wire_sealed_stores::<_, ()>(
+                |n| Ok(backend.namespace(n)),
+                &keyring,
+                config,
+                &quarantine,
+                0,
+                &[EXTRA],
+            )
+        };
+
+        let mut config = EnvelopeConfig::default();
+        let stores = wire(&config).expect("wired");
+        assert_eq!(
+            stores.extra.keys().collect::<Vec<_>>(),
+            vec![EXTRA],
+            "only the namespaces asked for"
+        );
+        assert_eq!(stores.extra[EXTRA].strategy(), SealStrategy::Epoch);
+        assert_eq!(
+            stores.envelope.config().strategy(EXTRA),
+            SealStrategy::Epoch
+        );
+
+        config.namespaces.insert(EXTRA.into(), SealStrategy::Epoch);
+        assert!(wire(&config).is_ok());
+
+        for strategy in [SealStrategy::None, SealStrategy::Seed] {
+            config.namespaces.insert(EXTRA.into(), strategy);
+            let err = wire(&config).err().expect("refused").to_string();
+            assert!(
+                err.contains("provider_state is a provider namespace"),
+                "{err}"
+            );
+        }
+    }
+
+    struct ExpectExtra;
+
+    impl RunWithStores for ExpectExtra {
+        type State = ();
+
+        async fn run<S: KvStore + Clone + 'static>(self, stores: SealedStores<S, ()>) {
+            assert_eq!(stores.extra.keys().collect::<Vec<_>>(), vec![EXTRA]);
+        }
+    }
+
+    #[tokio::test]
+    async fn opens_the_extra_namespaces_on_the_backend() {
+        open_stores_and_run(
+            StoreConfig::InMemory,
+            &shared(),
+            &[NamespaceConfig::new(EXTRA)],
+            EnvelopeConfig::default(),
+            &Quarantine::new(),
+            0,
+            ExpectExtra,
+        )
+        .await;
     }
 }
 

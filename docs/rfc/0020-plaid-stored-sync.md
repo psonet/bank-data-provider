@@ -269,9 +269,9 @@ exist only inside the enclave.
 
 ### Stage 2 — The store — *implemented*
 
-- The `plaid_sync` namespace, sealed and wired like `reference_certs`
-  (RFC-0018).
-- The namespace added to every provider's namespace list.
+- The `plaid_sync` namespace, declared by the Plaid binary alone as an
+  extra namespace of the shared store wiring, which seals it under `epoch`
+  and erases it with the consent.
 - The consent eraser.
 - The classification documents.
 

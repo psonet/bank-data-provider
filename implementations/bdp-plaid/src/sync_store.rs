@@ -10,6 +10,8 @@ use tracing::warn;
 
 use crate::sync_state::AccountSyncState;
 
+pub const PLAID_SYNC_NAMESPACE: &str = "plaid_sync";
+
 const MAGIC: &[u8; 4] = b"BDPS";
 const VERSION: u8 = 1;
 

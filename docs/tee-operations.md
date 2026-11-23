@@ -1372,7 +1372,7 @@ today's epoch key, or none.
 
 ### 6.4 Epoch keys and erasure (RFC-0014)
 
-The `epoch` namespaces (`snapshots`, `sync_state`, `plaid_sync` by default) are sealed
+The `epoch` namespaces (`snapshots` and `sync_state` by default, Plaid's `plaid_sync` always) are sealed
 under a key that changes every UTC day and is **erased by deleting it**:
 
 - **A day's key is created on first use.** The first instance to seal on a
@@ -1434,7 +1434,8 @@ not swept mid-flow. Deletion goes through the same path as
 `DeleteConsent`: the provider is told, and the consent's snapshots, tree
 states, sync heads, held Plaid changes and pending-index entry are erased
 with the record (`Consent sync state erased snapshots=… sync_states=…
-sync_heads=… plaid_sync=…`).
+sync_heads=… extra=…`, where `extra` counts the provider's own
+namespaces: `plaid_sync` for Plaid).
 Authorized consents are never touched.
 
 The janitor is **off by default** (`enabled = false`): consent-service
@@ -2584,7 +2585,7 @@ tee {
       sync_heads         = "seed"
       snapshots          = "epoch"
       sync_state         = "epoch"
-      plaid_sync         = "epoch"
+      plaid_sync         = "epoch"             # Plaid binary only (the others refuse the key); always "epoch"
       instances          = "none"
     }
   }
@@ -2673,8 +2674,8 @@ commitment {
 | Erased records skipped | `skipped records sealed under an erased epoch erased=…` (a scan) |
 | Another deployment's store (startup failure) | `epoch:<day> is sealed under wrap key … but this deployment's is …: the enclave identity changed, or this store belongs to another deployment` |
 | Bad envelope config (startup failure) | `tee.store_envelope.namespaces names an unknown namespace …`, `… store_meta holds the epoch rows and is always sealed`, `tee.store_envelope.epoch_retention_days must be at least 1` |
-| Consent erased | `Consent sync state erased … snapshots=… sync_states=… sync_heads=… plaid_sync=…` |
-| Consent with no record erased | `Erased the sync state of a consent with no record … snapshots=… sync_states=… sync_heads=… plaid_sync=…` |
+| Consent erased | `Consent sync state erased … snapshots=… sync_states=… sync_heads=… extra=…` |
+| Consent with no record erased | `Erased the sync state of a consent with no record … snapshots=… sync_states=… sync_heads=… extra=…` |
 | Retention | `consent retention janitor started (RFC-0014)`, `Consent deleted by retention … reason=…` |
 | Retention failed on one consent | `Retention could not delete consent consent_id=… reason=… error=…` (the sweep goes on; the next one retries) |
 | Retention policy refused (startup failure) | `Invalid \`consent.retention\` config (RFC-0014): consent.retention.terminal_days must be at least 1`; the janitor's own backstop is `consent retention janitor not started: invalid policy` |
