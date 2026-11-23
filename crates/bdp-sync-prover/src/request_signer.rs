@@ -1,6 +1,8 @@
 //! The enclave's authorisation of the requests it sends the deduplication
-//! service: a claim page (`0x16`) and a seal proposal (`0x17`), laid out in
-//! `bdp_seal_codec::request`.
+//! service: a seal proposal (`0x17`, laid out in `bdp_seal_codec::request`),
+//! a page of blinded points to evaluate (`0x18`) and a claim of the
+//! fingerprints it computed from the answer (`0x19`; both laid out by the
+//! service's own `fp-canonical`, RFC-0020).
 //!
 //! The service verifies each signature under the request's `enclave_pk` and
 //! then requires that key to be an active L2 `EnclaveRegistry` deployment of
@@ -91,7 +93,7 @@ impl RequestSignError {
 /// Signs the requests this deployment sends the deduplication service, as
 /// its enclave, once the deployment is registered (see the module docs).
 ///
-/// A narrow seam over [`EnclaveOperations`]: it signs under the two request
+/// A narrow seam over [`EnclaveOperations`]: it signs under the three request
 /// tags and nothing else, so the stages that send requests hold no general
 /// signing capability over the enclave key.
 #[derive(Clone)]
@@ -154,11 +156,21 @@ impl RequestSigner {
         }
     }
 
-    /// Sign one claim page: `body` is the page's
-    /// `bdp_seal_codec::request::ClaimPageFields::to_bytes`, which the
-    /// fingerprint client rebuilds from the request it is about to send.
-    pub fn sign_claim_page(&self, body: &[u8]) -> Result<RequestSignature, RequestSignError> {
-        self.sign(SigningTag::ClaimPage, body)
+    /// Sign one page of blinded points: `body` is what follows the tag in
+    /// the service's `evaluate_page_message`, which the fingerprint client
+    /// rebuilds from the request it is about to send.
+    pub fn sign_evaluate_page(&self, body: &[u8]) -> Result<RequestSignature, RequestSignError> {
+        self.sign(SigningTag::EvaluatePage, body)
+    }
+
+    /// Sign one claim of computed fingerprints: `body` is what follows the
+    /// tag in the service's `fingerprint_claim_message`, likewise rebuilt
+    /// from the request.
+    pub fn sign_fingerprint_claim(
+        &self,
+        body: &[u8],
+    ) -> Result<RequestSignature, RequestSignError> {
+        self.sign(SigningTag::FingerprintClaim, body)
     }
 
     /// Sign one seal proposal.
@@ -336,7 +348,10 @@ mod tests {
 
     use ed25519_dalek::{Signature, VerifyingKey};
 
-    use bdp_seal_codec::request::{ClaimPageFields, SealRequestFields};
+    use bdp_seal_codec::domain::{
+        tagged_message, TAG_EVALUATE_PAGE, TAG_FINGERPRINT_CLAIM, TAG_SEAL_REQUEST,
+    };
+    use bdp_seal_codec::request::SealRequestFields;
 
     use super::test_util::{registered_signer, registered_slot, StandInEnclave};
     use super::*;
@@ -362,8 +377,9 @@ mod tests {
     }
 
     /// The signature verifies, under the key the request names, over exactly
-    /// the bytes the service rebuilds: `DST ‖ 0x17 ‖ body` for a seal and
-    /// `DST ‖ 0x16 ‖ body` for a page.
+    /// the bytes the service rebuilds: `DST ‖ 0x17 ‖ body` for a seal,
+    /// `DST ‖ 0x18 ‖ body` for an evaluate page and `DST ‖ 0x19 ‖ body` for
+    /// a fingerprint claim.
     #[test]
     fn test_signatures_verify_over_the_service_bytes() {
         let signer = registered_signer(enclave(), &attester());
@@ -378,28 +394,28 @@ mod tests {
         )
         .unwrap();
 
-        let page = ClaimPageFields {
-            attester: &address,
-            loader_context: &[0xC7; 32],
-            items: &[],
-        };
-        let sig = signer.sign_claim_page(&page.to_bytes()).unwrap();
+        let page = signer.sign_evaluate_page(b"body").unwrap();
         key.verify_strict(
-            &page.signing_message(),
-            &Signature::from_bytes(&sig.signature),
+            &tagged_message(TAG_EVALUATE_PAGE, b"body"),
+            &Signature::from_bytes(&page.signature),
         )
         .unwrap();
-        // The tags keep the two statements apart: a page signature is no
-        // seal signature over the same body.
-        assert!(key
-            .verify_strict(
-                &bdp_seal_codec::domain::tagged_message(
-                    bdp_seal_codec::domain::TAG_SEAL_REQUEST,
-                    &page.to_bytes()
-                ),
-                &Signature::from_bytes(&sig.signature)
-            )
-            .is_err());
+        let claim = signer.sign_fingerprint_claim(b"body").unwrap();
+        key.verify_strict(
+            &tagged_message(TAG_FINGERPRINT_CLAIM, b"body"),
+            &Signature::from_bytes(&claim.signature),
+        )
+        .unwrap();
+        // The tags keep the statements apart: a page signature is neither a
+        // claim nor a seal signature over the same body.
+        for other in [TAG_FINGERPRINT_CLAIM, TAG_SEAL_REQUEST] {
+            assert!(key
+                .verify_strict(
+                    &tagged_message(other, b"body"),
+                    &Signature::from_bytes(&page.signature)
+                )
+                .is_err());
+        }
     }
 
     /// Unregistered, nothing is signed: the service would refuse it, and a
@@ -414,7 +430,11 @@ mod tests {
             Err(RequestSignError::Unregistered)
         );
         assert_eq!(
-            signer.sign_claim_page(b"page"),
+            signer.sign_evaluate_page(b"page"),
+            Err(RequestSignError::Unregistered)
+        );
+        assert_eq!(
+            signer.sign_fingerprint_claim(b"claim"),
             Err(RequestSignError::Unregistered)
         );
     }

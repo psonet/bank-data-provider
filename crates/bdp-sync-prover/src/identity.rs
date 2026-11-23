@@ -16,8 +16,9 @@
 //!                          ‖ evidence_digest                                    (RFC-0018)
 //! RA_TLS          0x14   report_data = SHA-512(DST ‖ 0x14 ‖ SHA-256(tls_pk) ‖ rm_digest)
 //! ATTESTER_BINDING 0x15  sig = Ed25519(DST ‖ 0x15 ‖ attester_address)
-//! CLAIM_PAGE      0x16   sig = Ed25519(DST ‖ 0x16 ‖ claim_page_payload)
 //! SEAL_REQUEST    0x17   sig = Ed25519(DST ‖ 0x17 ‖ seal_request_payload)
+//! EVALUATE_PAGE   0x18   sig = Ed25519(DST ‖ 0x18 ‖ evaluate_page_payload)
+//! FINGERPRINT_CLAIM 0x19 sig = Ed25519(DST ‖ 0x19 ‖ fingerprint_claim_payload)
 //! REGISTRATION    0x21   sig = secp256k1_recoverable_attester(
 //!                              keccak256(DST ‖ 0x21 ‖ registration_payload))
 //!
@@ -86,14 +87,17 @@ pub enum SigningTag {
     /// key, so `report_data` covers it transitively and no other attester can
     /// claim the deployment.
     AttesterBinding = codec_domain::TAG_ATTESTER_BINDING,
-    /// The enclave's authorisation of one claim page it sends the
-    /// deduplication service: `Ed25519(DST ‖ 0x16 ‖ claim_page_payload)`
-    /// (`bdp_seal_codec::request::ClaimPageFields`).
-    ClaimPage = codec_domain::TAG_CLAIM_PAGE,
     /// The enclave's authorisation of one seal proposal it sends the
     /// deduplication service: `Ed25519(DST ‖ 0x17 ‖ seal_request_payload)`
     /// (`bdp_seal_codec::request::SealRequestFields`).
     SealRequest = codec_domain::TAG_SEAL_REQUEST,
+    /// The enclave's authorisation of one page of blinded points it sends
+    /// the deduplication service to evaluate (RFC-0020):
+    /// `Ed25519(DST ‖ 0x18 ‖ evaluate_page_payload)`.
+    EvaluatePage = codec_domain::TAG_EVALUATE_PAGE,
+    /// The enclave's authorisation of one claim of the fingerprints it
+    /// computed (RFC-0020): `Ed25519(DST ‖ 0x19 ‖ fingerprint_claim_payload)`.
+    FingerprintClaim = codec_domain::TAG_FINGERPRINT_CLAIM,
     /// The attester key's certification of an enclave key (design §2.2).
     /// Signed by the SRA's **attester** (secp256k1 wallet) key, not the
     /// enclave key, and over `keccak256` of the tagged message rather than
@@ -277,8 +281,9 @@ mod tests {
         assert_eq!(SigningTag::SyncCommitment.as_byte(), 0x13);
         assert_eq!(SigningTag::RaTls.as_byte(), 0x14);
         assert_eq!(SigningTag::AttesterBinding.as_byte(), 0x15);
-        assert_eq!(SigningTag::ClaimPage.as_byte(), 0x16);
         assert_eq!(SigningTag::SealRequest.as_byte(), 0x17);
+        assert_eq!(SigningTag::EvaluatePage.as_byte(), 0x18);
+        assert_eq!(SigningTag::FingerprintClaim.as_byte(), 0x19);
         assert_eq!(SigningTag::DeploymentRegistration.as_byte(), 0x21);
         assert_eq!(DOMAIN_SEPARATOR, b"bdp-enclave-v1");
     }

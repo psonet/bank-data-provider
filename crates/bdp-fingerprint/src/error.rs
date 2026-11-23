@@ -1,17 +1,17 @@
 //! Client errors.
 //!
-//! Every variant here means the same thing to the sync pipeline: this page has no
-//! fingerprints. [`FingerprintError::is_retryable`] decides whether the sync
+//! Every variant here means the same thing to the sync pipeline: the records
+//! of the failed request have no fingerprints. [`FingerprintError::is_retryable`] decides whether the sync
 //! fails for a retry or serves the page without them; the other distinctions
 //! exist for metrics and for telling an operator whether to look at the
 //! service, the network, or this code.
 
 use thiserror::Error;
 
-/// A failed fingerprint computation.
+/// A failed call to the fingerprint service.
 ///
 /// Every variant is a failure of the call itself. What a record may *not* be
-/// sent for is not represented here: [`Unsendable`](crate::Unsendable) covers
+/// fingerprinted for is not represented here: [`Unsendable`](crate::Unsendable) covers
 /// that, at construction, so it can never reach the wire.
 #[derive(Debug, Error)]
 pub enum FingerprintError {
@@ -52,7 +52,8 @@ pub enum FingerprintError {
         message: String,
     },
 
-    /// The response omitted a record that was requested.
+    /// The response omitted a record that was requested: an evaluation
+    /// shorter than the page, or a claim answer without an item's result.
     #[error("fingerprint service response is missing request item {index} of {of}")]
     MissingResult {
         /// The record's position among the request's items; its id is the
@@ -62,15 +63,26 @@ pub enum FingerprintError {
         of: usize,
     },
 
-    /// A returned fingerprint was not a 32-byte field element.
-    #[error("fingerprint for request item {index} of {of} is {len} bytes, expected 32")]
-    MalformedFingerprint {
+    /// The response holds more results than the request has items: an
+    /// evaluation longer than the page, or a claim answer naming an item
+    /// twice.
+    #[error("fingerprint service response holds {got} results for {of} request items")]
+    SurplusResult {
+        /// How many results the response carried.
+        got: usize,
+        /// How many items the request carried.
+        of: usize,
+    },
+
+    /// An evaluated point cannot be unblinded: it is not a compressed point
+    /// of the prime-order subgroup, or it is the identity. The point's bytes
+    /// are not repeated here.
+    #[error("evaluation of request item {index} of {of} is not a point of the group")]
+    MalformedEvaluation {
         /// The record's position among the request's items.
         index: usize,
         /// How many items the request carried.
         of: usize,
-        /// The length actually received.
-        len: usize,
     },
 
     /// A seal proposal did not authenticate as an active enclave of the
@@ -115,11 +127,24 @@ impl FingerprintError {
     /// about, if it is about one.
     pub fn request_item(&self) -> Option<usize> {
         match self {
-            Self::MissingResult { index, .. } | Self::MalformedFingerprint { index, .. } => {
+            Self::MissingResult { index, .. } | Self::MalformedEvaluation { index, .. } => {
                 Some(*index)
             }
             _ => None,
         }
+    }
+
+    /// Whether the service answered, but not with one usable result per
+    /// request item. Such an answer may be a service that broke mid-answer,
+    /// so the caller asks again a bounded number of times before it fails
+    /// the sync.
+    pub fn is_incomplete_answer(&self) -> bool {
+        matches!(
+            self,
+            Self::MissingResult { .. }
+                | Self::SurplusResult { .. }
+                | Self::MalformedEvaluation { .. }
+        )
     }
 
     /// A short stable label, for metric dimensions.
@@ -130,13 +155,14 @@ impl FingerprintError {
             Self::Timeout { .. } => "timeout",
             Self::Status { code, .. } => code,
             Self::MissingResult { .. } => "missing_result",
-            Self::MalformedFingerprint { .. } => "malformed_fingerprint",
+            Self::SurplusResult { .. } => "surplus_result",
+            Self::MalformedEvaluation { .. } => "malformed_evaluation",
             Self::EnclaveRejected { .. } => "enclave_rejected",
             Self::SealRejected { .. } => "seal_rejected",
         }
     }
 
-    /// Whether retrying the same page later could plausibly succeed.
+    /// Whether retrying the same request later could plausibly succeed.
     ///
     /// The default is **retryable**, and only failures retrying demonstrably
     /// cannot fix are excluded. That asymmetry is deliberate, because the two
@@ -158,11 +184,13 @@ impl FingerprintError {
     /// That is the case this default exists for.
     pub fn is_retryable(&self) -> bool {
         match self {
-            // A result left out or cut short may be a service that broke
-            // mid-answer; served, the page would lose every record on it.
+            // A result left out, repeated or unusable may be a service that
+            // broke mid-answer; served, the page would lose every record of
+            // the request.
             Self::Timeout { .. }
             | Self::MissingResult { .. }
-            | Self::MalformedFingerprint { .. } => true,
+            | Self::SurplusResult { .. }
+            | Self::MalformedEvaluation { .. } => true,
             // The service considered the request and refused it on its merits.
             // An identical request gets an identical answer, so repeating it
             // only spends the caller's retry budget.
@@ -226,13 +254,8 @@ mod tests {
             "fingerprint service response is missing request item 3 of 5"
         );
         assert_eq!(
-            FingerprintError::MalformedFingerprint {
-                index: 3,
-                of: 5,
-                len: 31
-            }
-            .to_string(),
-            "fingerprint for request item 3 of 5 is 31 bytes, expected 32"
+            FingerprintError::MalformedEvaluation { index: 3, of: 5 }.to_string(),
+            "evaluation of request item 3 of 5 is not a point of the group"
         );
     }
 }

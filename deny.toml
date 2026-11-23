@@ -139,4 +139,10 @@ allow-git = [
   # through. Pinned to a rev on the psonet fork, which is upstream with a
   # rustls-only reqwest; moving to an upstream release retires the entry.
   "https://github.com/psonet/popsigner",
+  # fp-client — the fingerprint service's client contract (RFC-0020): its
+  # generated `fingerprint.v2` clients, canonical preimage, calendar and
+  # signed layouts, taken without its `blind` feature; pinned to a commit
+  # until its first release. A private repository, reached like
+  # pso-cbr-providers.
+  "https://github.com/psonet/fingerprint-service-next",
 ]

@@ -241,6 +241,9 @@ fn skip_reason_to_proto(reason: Option<NotFingerprinted>) -> ProtoFingerprintSki
         Some(NotFingerprinted::UnsupportedCurrency) => {
             ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_UNSUPPORTED_CURRENCY
         }
+        Some(NotFingerprinted::UnsupportedBankIdentifier) => {
+            ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_UNSUPPORTED_BANK_IDENTIFIER
+        }
         Some(NotFingerprinted::ClaimedElsewhere) => {
             ProtoFingerprintSkipReason::FINGERPRINT_SKIP_REASON_CLAIMED_ELSEWHERE
         }

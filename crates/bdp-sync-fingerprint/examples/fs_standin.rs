@@ -1,25 +1,29 @@
 //! A one-process stand-in for the fingerprint service, for BDP/TEE end-to-end
 //! runs where the real four-node committee is not the thing under test.
 //!
-//! What it does, the way the real service does it: authenticates every claim
-//! page and every seal — the enclave's Ed25519 signature over the bytes it
-//! rebuilds from the request, under `enclave_pk`, which must be one of the
-//! configured deployments of the declared attester (its stand-in for L2's
-//! `EnclaveRegistry`) — answers every claim `FIRST` with a fingerprint derived
-//! from the item id, keeps the won fingerprints per cursor, and on `SealBatch`
-//! checks the declared `count` and `f_fold` against its own pool and certifies
-//! the batch with a stand-in BLS committee (one key, its own tag), naming the
-//! requested pool's epoch as the one that certified it (handle v4, RFC-0019).
-//! It refuses no epoch: every item is claimed. A seal request proposes an attempt: the identical
+//! What it does, the way the real service does it: authenticates every
+//! evaluate page, every claim and every seal — the enclave's Ed25519
+//! signature over the bytes it rebuilds from the request, under `enclave_pk`,
+//! which must be one of the configured deployments of the declared attester
+//! (its stand-in for L2's `EnclaveRegistry`) — evaluates each blinded point
+//! under one fixed key, whatever the epoch, so a re-delivered record maps to
+//! the same fingerprint across restarts; answers every claimed fingerprint
+//! `FIRST` and keeps the won fingerprints per cursor and epoch; and on
+//! `SealBatch` checks the declared `count` and `f_fold` against its own pool
+//! and certifies the batch with a stand-in BLS committee (one key, its own
+//! tag), naming the requested pool's epoch as the one that certified it
+//! (handle v4, RFC-0019). It refuses no epoch: every point is evaluated and
+//! every item claimed. A seal request proposes an attempt: the identical
 //! request gets the same certificate back, a new `seal_id` over the pool as
 //! it stands is a sibling attempt (a sync re-run from the same cursor), and
 //! the same `seal_id` with other contents is refused. `GetSealedBatch`
 //! returns an attempt's certificate, by `seal_id` or the latest.
 //!
-//! What it is not: a committee. One key signs, nothing is replicated, nothing
-//! survives a restart. The enclave verifies its certificates under the key
-//! each seal discloses and the CLI checks the sync's `settle_sig`; the key's
-//! legitimacy is L2's check, which this run does not make.
+//! What it is not: a committee. One key evaluates and one signs, neither is
+//! secret, nothing is replicated, nothing survives a restart. The enclave
+//! verifies its certificates under the key each seal discloses and the CLI
+//! checks the sync's `settle_sig`; the key's legitimacy is L2's check, which
+//! this run does not make.
 //!
 //! ```text
 //! FS_STANDIN_LISTEN=0.0.0.0:9443 FS_STANDIN_ENCLAVES=<enclave_pk>=<attester>,… \
@@ -36,25 +40,36 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use bdp_fingerprint::net::pso::transaction_fingerprinting::common::v1::{
-    DedupRejectedError, EnclaveRejectedError,
+use bdp_fingerprint::client::wire_epoch_entry;
+use bdp_fingerprint::common::{DedupRejectedError, EnclaveRejectedError};
+use bdp_fingerprint::v2::{
+    claim_batch_response::ItemResult, ClaimBatchRequest, ClaimBatchResponse,
+    ComputeBatchFingerprintRequest, ComputeBatchFingerprintResponse, DedupStatus,
+    EpochEntry as WireEpochEntry, EpochRefusal, EvaluateBlindedRequest, EvaluateBlindedResponse,
+    EvaluationService, EvaluationServiceServer, FingerprintService, FingerprintServiceServer,
+    GetEpochRequest, GetEpochResponse, GetSealedBatchRequest, GetSealedBatchResponse,
+    SealBatchRequest, SealBatchResponse, SealState,
 };
-use bdp_fingerprint::net::pso::transaction_fingerprinting::fingerprint::v2::{
-    compute_batch_fingerprint_response::ItemFingerprint, ComputeBatchFingerprintRequest,
-    ComputeBatchFingerprintResponse, DedupStatus, EpochEntry as WireEpochEntry, Fingerprint,
-    FingerprintService, FingerprintServiceServer, GetEpochRequest, GetEpochResponse,
-    GetSealedBatchRequest, GetSealedBatchResponse, SealBatchRequest, SealBatchResponse, SealState,
-};
-use bdp_seal_codec::request::{ClaimPageFields, ClaimPageItem, SealRequestFields};
+use bdp_fingerprint::BLINDED_POINT_LEN;
+use bdp_seal_codec::request::SealRequestFields;
 use bdp_sync_prover::fold::FoldAccumulator;
+use bdp_sync_prover::oprf::stand_in::StandInKey;
 use bdp_sync_prover::seal::handle_message;
 use bdp_sync_prover::seal::stand_in::StandInCommittee;
+use fp_client::enclave::{evaluate_page_message, fingerprint_claim_message};
 use pilota::pb::well_known_types::any::Any;
 use pilota::pb::{Message, PbMessage};
 use pilota::{Bytes, FastStr};
-use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 use volo_grpc::{Code, Request, Response, Status};
+
+/// The seed of the key every blinded point is evaluated under. Fixed, so a
+/// record's fingerprint is the same in every run of the stand-in.
+const EVALUATION_KEY_SEED: u64 = 0x5E;
+
+/// A claim pool: the cursor and the key epoch its fingerprints were claimed
+/// under.
+type PoolKey = ([u8; 32], u32);
 
 /// A proposed seal attempt: the answer, and the attester, seal id, count and
 /// fold it was made for.
@@ -62,15 +77,17 @@ type Sealed = (SealBatchResponse, [u8; 20], [u8; 32], u64, [u8; 32]);
 
 #[derive(Clone)]
 struct StandIn {
+    /// The key every epoch's points are evaluated under.
+    key: Arc<StandInKey>,
     committee: Arc<StandInCommittee>,
     /// The deployments it accepts requests from: enclave key → attester.
     enclaves: Arc<HashMap<[u8; 32], [u8; 20]>>,
     /// `false`: requests are accepted without checking their signature.
     authenticate: bool,
-    /// The distinct fingerprints each cursor won.
-    pool: Arc<Mutex<HashMap<[u8; 32], BTreeSet<[u8; 32]>>>>,
-    /// The attempts proposed per cursor, in order.
-    sealed: Arc<Mutex<HashMap<[u8; 32], Vec<Sealed>>>>,
+    /// The distinct fingerprints each pool won.
+    pool: Arc<Mutex<HashMap<PoolKey, BTreeSet<[u8; 32]>>>>,
+    /// The attempts proposed per pool, in order.
+    sealed: Arc<Mutex<HashMap<PoolKey, Vec<Sealed>>>>,
 }
 
 impl StandIn {
@@ -106,20 +123,20 @@ impl StandIn {
     /// it; its `sig_prev` is not a previous committee's signature, so L2
     /// would not.
     fn epoch_entry(&self, epoch: u32) -> WireEpochEntry {
-        (&self.committee.epoch_entry_for(epoch)).into()
+        wire_epoch_entry(&self.committee.epoch_entry_for(epoch))
     }
 
-    fn fold_of(&self, ctx: &[u8; 32]) -> (u64, [u8; 32]) {
+    fn fold_of(&self, pool: &PoolKey) -> (u64, [u8; 32]) {
         let won = self
             .pool
             .lock()
             .expect("lock poisoned")
-            .get(ctx)
+            .get(pool)
             .cloned()
             .unwrap_or_default();
         let mut fold = FoldAccumulator::new();
         for f in &won {
-            fold.add(f, ctx);
+            fold.add(f, &pool.0);
         }
         (won.len() as u64, fold.root_bytes())
     }
@@ -213,84 +230,104 @@ fn fixed<const N: usize>(bytes: &[u8], field: &str) -> Result<[u8; N], Status> {
         .map_err(|_| Status::invalid_argument(format!("{field} is not {N} bytes")))
 }
 
+impl EvaluationService for StandIn {
+    async fn evaluate_blinded(
+        &self,
+        req: Request<EvaluateBlindedRequest>,
+    ) -> Result<Response<EvaluateBlindedResponse>, Status> {
+        let req = req.into_inner();
+        let attester = fixed::<20>(req.attester.as_ref(), "attester")?;
+        let blinded = req
+            .blinded
+            .iter()
+            .map(|point| fixed::<BLINDED_POINT_LEN>(point.as_ref(), "blinded"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let message =
+            evaluate_page_message(req.l2_chain_id, &attester, req.fs_epoch, blinded.iter());
+        self.authenticate(&message, &attester, &req.enclave_pk, &req.page_sig)?;
+
+        // A point that is malformed, outside the subgroup or the identity is
+        // evaluated under no key.
+        let evaluated = blinded
+            .iter()
+            .map(|point| {
+                self.key
+                    .evaluate(point)
+                    .map(|evaluated| Bytes::copy_from_slice(&evaluated))
+                    .map_err(|e| Status::invalid_argument(format!("blinded: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        info!(
+            fs_epoch = req.fs_epoch,
+            points = evaluated.len(),
+            "evaluate page"
+        );
+        Ok(Response::new(EvaluateBlindedResponse {
+            evaluated,
+            refusal: EpochRefusal::EPOCH_REFUSAL_UNSPECIFIED,
+            _unknown_fields: Default::default(),
+        }))
+    }
+}
+
 impl FingerprintService for StandIn {
+    /// The service's contract carries the RPC; the provider never calls
+    /// it.
     async fn compute_batch_fingerprint(
         &self,
-        req: Request<ComputeBatchFingerprintRequest>,
+        _: Request<ComputeBatchFingerprintRequest>,
     ) -> Result<Response<ComputeBatchFingerprintResponse>, Status> {
+        Err(Status::new(Code::Unimplemented, "the blinded path only"))
+    }
+
+    async fn claim_batch(
+        &self,
+        req: Request<ClaimBatchRequest>,
+    ) -> Result<Response<ClaimBatchResponse>, Status> {
         let req = req.into_inner();
         let attester = fixed::<20>(req.attester.as_ref(), "attester")?;
         let ctx = fixed::<32>(req.loader_context.as_ref(), "loader_context")?;
-        let items: Vec<ClaimPageItem<'_>> = req
-            .transaction_batch
+        let fingerprints = req
+            .items
             .iter()
-            .map(|item| {
-                let data = item.transaction_data.as_ref();
-                let amount = data.and_then(|d| d.amount.as_ref());
-                ClaimPageItem {
-                    item_id: item.item_id.as_str(),
-                    bank_identifier: data.map_or("", |d| d.bank_identifier.as_str()),
-                    currency: amount.map_or(0, |a| u32::try_from(a.currency.inner()).unwrap_or(0)),
-                    units: amount.map_or(0, |a| a.units),
-                    atto: amount.map_or(0, |a| a.atto),
-                    settlement_date: data.map_or(0, |d| d.settlement_date),
-                    direction: data.map_or(0, |d| u8::try_from(d.direction.inner()).unwrap_or(0)),
-                }
-            })
-            .collect();
-        let message = ClaimPageFields {
-            attester: &attester,
-            loader_context: &ctx,
-            items: &items,
-        }
-        .signing_message();
-        self.authenticate(&message, &attester, &req.enclave_pk, &req.page_sig)?;
+            .map(|item| fixed::<32>(item.fingerprint.as_ref(), "fingerprint"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let message = fingerprint_claim_message(
+            req.l2_chain_id,
+            &attester,
+            &ctx,
+            req.fs_epoch,
+            req.items
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .zip(&fingerprints),
+        );
+        self.authenticate(&message, &attester, &req.enclave_pk, &req.claim_sig)?;
 
-        let results: Vec<ItemFingerprint> = req
-            .transaction_batch
+        let results: Vec<ItemResult> = req
+            .items
             .iter()
-            .map(|item| {
-                // Distinct per item id, reproducible across restarts of this
-                // process: a re-delivered record maps to the same fingerprint.
-                let f: [u8; 32] = Sha256::new()
-                    .chain_update(b"fs-standin-v1")
-                    .chain_update(item.item_id.as_bytes())
-                    .finalize()
-                    .into();
-                ItemFingerprint {
-                    item_id: item.item_id.clone(),
-                    fingerprint: Some(Fingerprint {
-                        fingerprint: f.to_vec().into(),
-                        compact_fingerprint: Default::default(),
-                        _unknown_fields: Default::default(),
-                    }),
-                    dedup_status: DedupStatus::DEDUP_STATUS_FIRST,
-                    winning_context: Default::default(),
-                    // One pool: the stand-in holds no calendar.
-                    fs_epoch: self.committee.epoch,
-                    refusal: Default::default(),
-                }
+            .map(|item| ItemResult {
+                item_id: item.item_id.clone(),
+                dedup_status: DedupStatus::DEDUP_STATUS_FIRST,
+                winning_context: Default::default(),
             })
             .collect();
         {
             let mut pool = self.pool.lock().expect("lock poisoned");
-            let won = pool.entry(ctx).or_default();
-            for result in &results {
-                if let Some(f) = &result.fingerprint {
-                    if let Ok(f) = <[u8; 32]>::try_from(f.fingerprint.as_ref()) {
-                        won.insert(f);
-                    }
-                }
-            }
+            let won = pool.entry((ctx, req.fs_epoch)).or_default();
+            won.extend(fingerprints);
             info!(
                 ctx = hex::encode(ctx),
+                fs_epoch = req.fs_epoch,
                 items = results.len(),
                 won = won.len(),
-                "claim page"
+                "claim"
             );
         }
-        Ok(Response::new(ComputeBatchFingerprintResponse {
+        Ok(Response::new(ClaimBatchResponse {
             results,
+            refusal: EpochRefusal::EPOCH_REFUSAL_UNSPECIFIED,
             _unknown_fields: Default::default(),
         }))
     }
@@ -317,11 +354,12 @@ impl FingerprintService for StandIn {
 
         // A known attempt: the identical tuple gets the same certificate, the
         // same id with other contents is a conflict.
+        let pool = (ctx, req.fs_epoch);
         let attempts = self
             .sealed
             .lock()
             .expect("lock poisoned")
-            .get(&ctx)
+            .get(&pool)
             .cloned()
             .unwrap_or_default();
         if let Some((response, by, _, count, fold)) = attempts
@@ -341,14 +379,14 @@ impl FingerprintService for StandIn {
         }
         if attempts.first().is_some_and(|(_, by, ..)| *by != attester) {
             return Err(dedup_rejected(
-                "the cursor's first attempt named another attester (seal conflict)",
+                "the pool's first attempt named another attester (seal conflict)",
             ));
         }
 
-        let (count, fold) = self.fold_of(&ctx);
+        let (count, fold) = self.fold_of(&pool);
         if req.count != count || f_fold != fold {
             return Err(dedup_rejected(
-                "the declared count or fold is not this cursor's finalized claims",
+                "the declared count or fold is not this pool's finalized claims",
             ));
         }
 
@@ -356,11 +394,12 @@ impl FingerprintService for StandIn {
         self.sealed
             .lock()
             .expect("lock poisoned")
-            .entry(ctx)
+            .entry(pool)
             .or_default()
             .push((response.clone(), attester, id, req.count, f_fold));
         info!(
             ctx = hex::encode(ctx),
+            fs_epoch = req.fs_epoch,
             attester = format!("0x{}", hex::encode(attester)),
             count,
             "SealBatch certified"
@@ -378,7 +417,7 @@ impl FingerprintService for StandIn {
             .sealed
             .lock()
             .expect("lock poisoned")
-            .get(&ctx)
+            .get(&(ctx, req.fs_epoch))
             .cloned()
             .unwrap_or_default();
         let record = if req.seal_id.is_empty() {
@@ -475,7 +514,7 @@ async fn main() {
     if !authenticate {
         warn!("FS_STANDIN_AUTHENTICATE=false: every request is accepted unauthenticated");
     } else if enclaves.is_empty() {
-        warn!("FS_STANDIN_ENCLAVES is empty: every claim page and seal will be refused");
+        warn!("FS_STANDIN_ENCLAVES is empty: every evaluate page, claim and seal will be refused");
     }
     info!(
         listen,
@@ -483,10 +522,11 @@ async fn main() {
         enclaves = enclaves.len(),
         fs_epoch = committee.epoch,
         group_key = hex::encode(committee.group_key()),
-        "fs-standin ready — serving FingerprintService v2 (claims FIRST, seals certified by one stand-in key)"
+        "fs-standin ready — serving fingerprint.v2 (points evaluated under one fixed key, claims FIRST, seals certified by one stand-in key)"
     );
 
     let service = StandIn {
+        key: Arc::new(StandInKey::new(EVALUATION_KEY_SEED)),
         committee: Arc::new(committee),
         enclaves: Arc::new(enclaves),
         authenticate,
@@ -498,7 +538,11 @@ async fn main() {
         .expect("bind FS_STANDIN_LISTEN");
     volo_grpc::server::Server::new()
         .add_service(
-            volo_grpc::server::ServiceBuilder::new(FingerprintServiceServer::new(service)).build(),
+            volo_grpc::server::ServiceBuilder::new(FingerprintServiceServer::new(service.clone()))
+                .build(),
+        )
+        .add_service(
+            volo_grpc::server::ServiceBuilder::new(EvaluationServiceServer::new(service)).build(),
         )
         .run(volo::net::incoming::DefaultIncoming::from(listener))
         .await

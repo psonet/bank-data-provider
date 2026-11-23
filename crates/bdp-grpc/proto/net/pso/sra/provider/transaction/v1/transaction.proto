@@ -74,6 +74,11 @@ enum FingerprintSkipReason {
   // refused or could not judge (RFC-0018). A record belongs in a settlement
   // batch only when it can be settled, so the provider did not claim it.
   FINGERPRINT_SKIP_REASON_NOT_SETTLEABLE = 11;
+
+  // A bank identifier the fingerprint preimage cannot hold: not
+  // scheme-prefixed, or with an empty scheme or value. No party can
+  // fingerprint the record consistently.
+  FINGERPRINT_SKIP_REASON_UNSUPPORTED_BANK_IDENTIFIER = 12;
 }
 
 enum TransactionStatus {

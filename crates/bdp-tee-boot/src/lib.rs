@@ -39,7 +39,7 @@ pub enum BootError {
     /// so the attester key has no use on this host; refusing to start is
     /// what makes a stale setting — and the key it points at — visible.
     #[error(
-        "fingerprint.attester_key_file ({path}) is no longer used: claim pages and seal          proposals are signed by the enclave. Remove the setting, and the attester key from          this host; the key is needed only where the deployment is registered"
+        "fingerprint.attester_key_file ({path}) is no longer used: every request to the          deduplication service is signed by the enclave. Remove the setting, and the attester key from          this host; the key is needed only where the deployment is registered"
     )]
     RetiredAttesterKeyFile { path: String },
     /// The `tee` section did not yield a usable sealing key.

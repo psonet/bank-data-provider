@@ -1,4 +1,4 @@
-//! Which records may be sent to the fingerprint service.
+//! Which records may be fingerprinted.
 //!
 //! Two rules, and neither reads a clock:
 //!
@@ -11,16 +11,17 @@
 //!
 //! # No age filter
 //!
-//! How old a record may be is the service's rule, applied per record by its
-//! consensus clock: an item whose key epoch is past its retention comes back
-//! refused (`CLAIM_REFUSAL_EPOCH_EXPIRED`), and so does one whose epoch the
-//! service does not serve yet (`CLAIM_REFUSAL_EPOCH_AHEAD`), while the rest of
-//! the page is claimed. The second is never this rule's [`Ineligible::FutureDated`]:
-//! it says the service's time lags, and the pipeline stage fails the sync on
-//! it for a retry. The provider used to approximate the first with a
-//! wall-clock age filter of its own, conservative by up to six days because
-//! the service publishes no calendar, and the two disagreed at the edges and
-//! under any clock skew. The service's answer is now the one that counts.
+//! How old a record may be is the service's rule, applied per key epoch by
+//! its consensus clock: a request for an epoch past its retention comes back
+//! refused (`EPOCH_REFUSAL_EXPIRED`), and so does one for an epoch the
+//! service does not serve yet (`EPOCH_REFUSAL_AHEAD`), while the page's other
+//! epochs are claimed. The second is never this rule's
+//! [`Ineligible::FutureDated`]: it says the service's time lags, and the
+//! pipeline stage fails the sync on it for a retry. The enclave derives a
+//! record's epoch from the deployment's calendar, but which epochs are
+//! served is a question of the service's own applied time, which no
+//! wall-clock filter here could answer without disagreeing with it at the
+//! edges and under any clock skew.
 
 use chrono::{DateTime, Utc};
 
@@ -58,8 +59,8 @@ impl Ineligible {
     }
 }
 
-/// Decide whether one record may be sent, returning its settlement instant as Unix
-/// seconds — the form the wire wants — when it may.
+/// Decide whether one record may be fingerprinted, returning its settlement
+/// instant as Unix seconds — the form the preimage wants — when it may.
 ///
 /// `end_timestamp` is the request's: the end of the local day the sync settles
 /// under. A record settled exactly at it is inside the window.
@@ -76,12 +77,12 @@ pub fn check(
         return Err(Ineligible::FutureDated { after_end_secs });
     }
 
-    // A pre-1970 instant is nonsensical, but the wire field is unsigned, so
-    // clamp rather than wrap.
+    // A pre-1970 instant is nonsensical, but the preimage field is unsigned,
+    // so clamp rather than wrap.
     Ok(settlement.timestamp().max(0).unsigned_abs())
 }
 
-/// Whether a settlement instant may be sent — [`check`] without the converted
+/// Whether a settlement instant may be fingerprinted — [`check`] without the converted
 /// value, for callers that only need the predicate.
 pub fn is_eligible(settlement: Option<DateTime<Utc>>, end_timestamp: DateTime<Utc>) -> bool {
     check(settlement, end_timestamp).is_ok()
@@ -119,8 +120,8 @@ mod tests {
 
     #[test]
     fn age_is_the_services_rule_not_this_one() {
-        // A year old: the service refuses it per record if its epoch is past
-        // retention; this side sends it.
+        // A year old: the service refuses its epoch if that is past
+        // retention; this side asks.
         let end = at(1_800_000_000);
         assert!(is_eligible(Some(end - Duration::days(365)), end));
     }
