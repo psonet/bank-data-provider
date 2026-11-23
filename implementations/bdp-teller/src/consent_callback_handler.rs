@@ -311,7 +311,10 @@ where
         if !self.store.update_if_unchanged(record, read_at).await? {
             // A duplicate submit of this enrollment may have won the write; the
             // consent then holds this enrollment, so it must not be deleted.
-            if let Ok(Some(current)) = self.store.get_by_id(consent_id).await {
+            let current = self.store.get_by_id(consent_id).await.inspect_err(|e| {
+                warn!(%consent_id, %enrollment_id, error = %e, "Teller callback: consent unreadable after a lost write, the enrollment is left in place");
+            })?;
+            if let Some(current) = current {
                 if current.status() == ConsentRecordStatus::Authorized
                     && current.provider_data.enrollment_id.as_ref() == Some(&enrollment_id)
                 {
@@ -594,6 +597,8 @@ fn html_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use bdp_core::consent::{
         AwaitingAuthorizationConsentState, ConsentRecord, ConsentRecordState, ConsentStore,
@@ -915,7 +920,12 @@ mod tests {
     /// A store whose conditional writes always lose, as when the consent is
     /// revoked while the callback runs. The record it holds, if any, is
     /// stored first, as by the concurrent request that won.
-    struct LosingStore(Arc<TestStore>, Option<ConsentRecord<TellerProviderData>>);
+    struct LosingStore(
+        Arc<TestStore>,
+        Option<ConsentRecord<TellerProviderData>>,
+        /// Set by the lost write: reads fail from then on.
+        Option<AtomicBool>,
+    );
 
     impl ConsentStore<TellerProviderData> for LosingStore {
         async fn save(&self, record: ConsentRecord<TellerProviderData>) -> Result<(), DomainError> {
@@ -925,6 +935,15 @@ mod tests {
             &self,
             consent_id: &str,
         ) -> Result<Option<ConsentRecord<TellerProviderData>>, DomainError> {
+            if self
+                .2
+                .as_ref()
+                .is_some_and(|lost| lost.load(Ordering::SeqCst))
+            {
+                return Err(DomainError::Internal {
+                    message: "store unavailable".into(),
+                });
+            }
             self.0.get_by_id(consent_id).await
         }
         async fn find_pending_by_installation_and_institution(
@@ -949,6 +968,9 @@ mod tests {
         ) -> Result<bool, DomainError> {
             if let Some(winner) = &self.1 {
                 self.0.update(winner.clone()).await?;
+            }
+            if let Some(lost) = &self.2 {
+                lost.store(true, Ordering::SeqCst);
             }
             Ok(false)
         }
@@ -992,6 +1014,7 @@ mod tests {
     async fn callback_losing_the_write(
         consent_id: &str,
         winner: Option<ConsentRecord<TellerProviderData>>,
+        unreadable: bool,
         deletes: u64,
     ) -> (Arc<TestStore>, Result<String, DomainError>) {
         use wiremock::matchers::{method, path};
@@ -1026,7 +1049,11 @@ mod tests {
             .await
             .expect("seed the pending consent");
         let handler = TellerConnectHandler::new(
-            Arc::new(LosingStore(Arc::clone(&inner), winner)),
+            Arc::new(LosingStore(
+                Arc::clone(&inner),
+                winner,
+                unreadable.then(AtomicBool::default),
+            )),
             Arc::new(TellerClient::new_without_cert(&server.uri())),
             "app_test".to_string(),
             "sandbox".to_string(),
@@ -1058,7 +1085,7 @@ mod tests {
     /// enrollment it validated, so no live Teller access is left behind.
     #[tokio::test]
     async fn callback_that_loses_the_write_deletes_the_enrollment() {
-        let (inner, result) = callback_losing_the_write("c-lost", None, 1).await;
+        let (inner, result) = callback_losing_the_write("c-lost", None, false, 1).await;
 
         assert!(result.is_err(), "{result:?}");
         let stored: ConsentRecord<TellerProviderData> =
@@ -1071,7 +1098,7 @@ mod tests {
     #[tokio::test]
     async fn duplicate_callback_that_loses_the_write_keeps_the_enrollment() {
         let winner = authorized_record("c-dup", "test-token", "enr_1");
-        let (store, result) = callback_losing_the_write("c-dup", Some(winner), 0).await;
+        let (store, result) = callback_losing_the_write("c-dup", Some(winner), false, 0).await;
 
         assert_eq!(
             result.expect("the success redirect"),
@@ -1095,7 +1122,7 @@ mod tests {
     #[tokio::test]
     async fn callback_that_loses_the_write_to_another_enrollment_deletes_its_own() {
         let winner = authorized_record("c-other", "other-token", "enr_2");
-        let (store, result) = callback_losing_the_write("c-other", Some(winner), 1).await;
+        let (store, result) = callback_losing_the_write("c-other", Some(winner), false, 1).await;
 
         assert!(
             matches!(
@@ -1113,6 +1140,19 @@ mod tests {
             .expect("store read")
             .expect("consent kept");
         assert_eq!(stored.provider_data.enrollment_id.as_deref(), Some("enr_2"));
+    }
+
+    /// A store that cannot be read after the lost write cannot rule out a
+    /// duplicate submit holding the enrollment, so the enrollment is kept.
+    #[tokio::test]
+    async fn callback_that_loses_the_write_and_cannot_read_keeps_the_enrollment() {
+        let winner = authorized_record("c-unread", "test-token", "enr_1");
+        let (_, result) = callback_losing_the_write("c-unread", Some(winner), true, 0).await;
+
+        assert!(
+            matches!(result, Err(DomainError::Internal { .. })),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
