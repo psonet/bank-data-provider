@@ -887,6 +887,8 @@ mod tests {
             max_deviation_bps: 500,
             reference_mode: bdp_sync_prover::manifest::ReferenceMode::Warn,
             lookback_days: 10,
+            fingerprint_genesis_secs: 1_767_225_600,
+            fingerprint_day_secs: 86_400,
         };
         let enclave = LocalEnclave::new(SealingKey::new([0x42; 32]), manifest).unwrap();
         let rm = *enclave.rm_digest();
@@ -1142,6 +1144,8 @@ mod tests {
             max_deviation_bps: 500,
             reference_mode: bdp_sync_prover::manifest::ReferenceMode::Warn,
             lookback_days: 10,
+            fingerprint_genesis_secs: 1_767_225_600,
+            fingerprint_day_secs: 86_400,
         };
         let enclave = LocalEnclave::new([9u8; 32].into(), manifest).expect("enclave");
         let pk = enclave.public_key();

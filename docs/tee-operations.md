@@ -826,7 +826,9 @@ are the same bytes the transaction below submits.
   list (and so the hosts the adapters fetch from — a new build of the
   adapters can move one), `max_deviation_bps`, `mode` and
   `lookback_days` (RFC-0018). `window_days`, `max_route_len` and
-  `refresh_interval_secs` are not disclosed and change nothing here.
+  `refresh_interval_secs` are not disclosed and change nothing here;
+- the fingerprint epoch calendar: `fingerprint.calendar.genesis_secs` and
+  `day_secs` (RFC-0020).
 
 Nothing about the deduplication committee is in the manifest (RFC-0015),
 so a committee key rotation never requires a re-signed registration.
@@ -1137,7 +1139,11 @@ Verification order, as the CLI does it and as a consumer should:
    and, when `require_refuse_mode`, the mode `refuse` (RFC-0018). The
    manifest also discloses the rate service (`exchange_rate_endpoint`,
    `exchange_rate_pins`), which the CLI prints and no policy field judges
-   yet.
+   yet. It discloses the fingerprint epoch calendar
+   (`fingerprint_genesis_secs`, `fingerprint_day_secs`; RFC-0020), which
+   the CLI prints and a policy with `fingerprint_calendar` set holds to
+   the network's: a deployment on another calendar computes fingerprints
+   that deduplicate against nothing.
 7. **Continuity.** Keep the last `(sequence, commitment_root)` accepted
    for the account and require the next commitment to carry
    `sequence + 1` with that root as its `prev_commitment_root`
@@ -1955,6 +1961,24 @@ fingerprint {
 }
 ```
 
+The epoch calendar is the service's and has to be configured to match it
+(RFC-0020):
+
+```hocon
+fingerprint {
+  calendar {
+    genesis_secs = 1767225600                           # required: the Unix second epoch 0 begins at
+    day_secs = 86400                                    # the default; shorter only on a test cluster
+  }
+}
+```
+
+It decides which epoch key a record's fingerprint is evaluated under. A
+deployment on another calendar than the service's starts and serves, and
+its fingerprints deduplicate against nothing, so the manifest discloses
+both values (`fingerprint_genesis_secs`, `fingerprint_day_secs`). A missing
+`genesis_secs` or a zero `day_secs` stops the process at startup.
+
 The retired `fingerprint.attester_key_file` stops the process at startup
 if it is still set: remove it, and the attester key from the host.
 
@@ -2679,6 +2703,9 @@ fingerprint {                                  # RFC-0015: no committee is confi
   attester = "0x…"                             # the attester the deployment is registered
                                                # under; no key here — the enclave signs
                                                # claim pages and seals (section 9.5)
+  calendar {                                   # RFC-0020: the service's epoch calendar,
+    genesis_secs = 1767225600                  # disclosed in the manifest (section 9.1)
+  }
 }
 
 commitment {

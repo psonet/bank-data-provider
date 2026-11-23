@@ -110,6 +110,11 @@ fingerprint {
     tls_enabled = true                     # optional, defaults to false (plaintext)
     attester = "0x…"                       # required — this SRA's address, 20 bytes of hex
 
+    calendar {
+        genesis_secs = 1767225600          # required — the network's epoch-0 instant, Unix seconds
+        day_secs = 86400                   # optional, defaults to 86400; zero is refused
+    }
+
     # optional — canonical values, rarely set
     timeout_secs = 10
     seal_attempts = 3
@@ -121,6 +126,16 @@ key — the key that signs this deployment's registration, RFC-0008 — written
 as hex with or without `0x`, in any case. The key itself is not configured
 here: requests are signed by the enclave the registration certifies. L2's per-attester Ed25519 consensus
 key is the attester node's own identity and is not used here.
+
+`calendar` is the fingerprint service's epoch calendar (RFC-0020): the
+instant its epoch 0 begins and the length of one of its days. It decides
+which epoch key a record's fingerprint is evaluated under, so both values
+are the network's and are disclosed in the runtime manifest
+(`fingerprint_genesis_secs`, `fingerprint_day_secs`); a verifier's policy
+can name the calendar and refuse any other. `genesis_secs` has no default
+because a wrong one fails silently: the fingerprints deduplicate against
+nothing. `day_secs` is 86 400 except on a test cluster that compresses the
+calendar.
 
 There is no on/off switch and no `Default` impl, and the providers' embedded
 `default.conf` supplies no endpoint either: a deployment that omits this

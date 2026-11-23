@@ -2706,6 +2706,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         max_deviation_bps: u32,
         reference_mode: u8,
         lookback_days: u32,
+        fingerprint_genesis_secs: u64,
+        fingerprint_day_secs: u32,
     }
     impl DisclosedManifest {
         fn fields(&self) -> ManifestFields<'_> {
@@ -2728,6 +2730,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 max_deviation_bps: self.max_deviation_bps,
                 reference_mode: self.reference_mode,
                 lookback_days: self.lookback_days,
+                fingerprint_genesis_secs: self.fingerprint_genesis_secs,
+                fingerprint_day_secs: self.fingerprint_day_secs,
             }
         }
     }
@@ -3071,6 +3075,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                                 max_deviation_bps: m.max_deviation_bps,
                                 reference_mode: u8::try_from(m.reference_mode).unwrap_or(u8::MAX),
                                 lookback_days: m.lookback_days,
+                                fingerprint_genesis_secs: m.fingerprint_genesis_secs,
+                                fingerprint_day_secs: m.fingerprint_day_secs,
                             });
                     match commitment
                         .reference_evidence
@@ -3565,6 +3571,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     REFERENCE_MODE_REFUSE => "refuse".to_string(),
                     other => format!("unknown ({other})"),
                 }
+            );
+            // RFC-0020: the fingerprint epoch calendar.
+            eprintln!(
+                "    fp calendar:    genesis {}; day {} s",
+                m.fingerprint_genesis_secs, m.fingerprint_day_secs
             );
             match source_policy.evaluate(&fields) {
                 Ok(()) if require_production => eprintln!("  Source policy:  production \u{2713}"),

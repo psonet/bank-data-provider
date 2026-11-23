@@ -108,6 +108,8 @@ pub fn verify_peer_certificate(
         max_deviation_bps: m.max_deviation_bps,
         reference_mode: m.reference_mode.as_byte(),
         lookback_days: m.lookback_days,
+        fingerprint_genesis_secs: m.fingerprint_genesis_secs,
+        fingerprint_day_secs: m.fingerprint_day_secs,
     };
     let rm_digest = manifest_digest(&fields)?;
     let expected_report_data = ra_tls_report_data(&public_key, &rm_digest);

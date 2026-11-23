@@ -771,6 +771,12 @@ where
                                 summary.runtime_manifest.reference_mode.as_byte(),
                             ),
                             lookback_days: summary.runtime_manifest.lookback_days,
+                            // RFC-0020 (schema 8): the fingerprint epoch
+                            // calendar.
+                            fingerprint_genesis_secs: summary
+                                .runtime_manifest
+                                .fingerprint_genesis_secs,
+                            fingerprint_day_secs: summary.runtime_manifest.fingerprint_day_secs,
                             _unknown_fields: Default::default(),
                         }),
                         // RFC-0018: what the session's reference checks used,

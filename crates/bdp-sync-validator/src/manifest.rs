@@ -34,6 +34,8 @@
 //! ‖ u32le(max_deviation_bps)                             (schema 7)
 //! ‖ reference_mode (1 byte: 0 warn, 1 refuse)            (schema 7)
 //! ‖ u32le(lookback_days)                                 (schema 7)
+//! ‖ u64le(fingerprint_genesis_secs)                      (schema 8, RFC-0020)
+//! ‖ u32le(fingerprint_day_secs)                          (schema 8)
 //! ```
 
 use std::collections::BTreeMap;
@@ -48,7 +50,7 @@ use crate::domain::push_len_prefixed;
 // ── Constants ────────────────────────────────────────────────────────────
 
 /// Version of the canonical form this verifier understands.
-pub const MANIFEST_SCHEMA_VERSION: u16 = 7;
+pub const MANIFEST_SCHEMA_VERSION: u16 = 8;
 
 /// Provider name of the mock data source.
 pub const MOCK_PROVIDER: &str = "mock";
@@ -107,6 +109,12 @@ pub struct ManifestFields<'a> {
     /// How many days before a record's settlement day a reference row may
     /// be dated (RFC-0018 carry-forward bound).
     pub lookback_days: u32,
+    /// Unix time, in seconds, at which epoch 0 of the fingerprint
+    /// service's calendar begins (RFC-0020).
+    pub fingerprint_genesis_secs: u64,
+    /// Length of one day of the fingerprint service's calendar in seconds
+    /// (RFC-0020).
+    pub fingerprint_day_secs: u32,
 }
 
 impl ManifestFields<'_> {
@@ -148,6 +156,8 @@ impl ManifestFields<'_> {
         out.extend_from_slice(&self.max_deviation_bps.to_le_bytes());
         out.push(self.reference_mode);
         out.extend_from_slice(&self.lookback_days.to_le_bytes());
+        out.extend_from_slice(&self.fingerprint_genesis_secs.to_le_bytes());
+        out.extend_from_slice(&self.fingerprint_day_secs.to_le_bytes());
         out
     }
 
@@ -298,6 +308,12 @@ pub enum SourceViolation {
     /// The policy requires the reference check and lists no accepted
     /// sources: without a list any bank an operator names would pass.
     NoAcceptedReferenceSources,
+    /// The fingerprint epoch calendar, as `(genesis_secs, day_secs)`, is
+    /// not the one the policy names (RFC-0020).
+    FingerprintCalendarMismatch {
+        expected: (u64, u32),
+        actual: (u64, u32),
+    },
 }
 
 impl fmt::Display for SourceViolation {
@@ -376,6 +392,11 @@ impl fmt::Display for SourceViolation {
             Self::NoAcceptedReferenceSources => f.write_str(
                 "the policy lists no accepted reference sources (reference_sources) while requiring the check",
             ),
+            Self::FingerprintCalendarMismatch { expected, actual } => write!(
+                f,
+                "fingerprint calendar (genesis {}, day of {} s) is not the expected (genesis {}, day of {} s)",
+                actual.0, actual.1, expected.0, expected.1
+            ),
         }
     }
 }
@@ -446,6 +467,10 @@ pub struct SourcePolicy {
     pub reference_sources: BTreeMap<String, String>,
     /// Reject `reference_mode = warn` (RFC-0018).
     pub require_refuse_mode: bool,
+    /// The network's fingerprint epoch calendar as `(genesis_secs,
+    /// day_secs)` (RFC-0020). `None` means no calendar rule; otherwise a
+    /// manifest that discloses another is rejected.
+    pub fingerprint_calendar: Option<(u64, u32)>,
 }
 
 /// The production jurisdiction → scheme table (RFC-0016): which
@@ -503,6 +528,7 @@ impl SourcePolicy {
             require_reference_check: false,
             reference_sources: BTreeMap::new(),
             require_refuse_mode: false,
+            fingerprint_calendar: None,
         }
     }
 
@@ -554,6 +580,7 @@ impl SourcePolicy {
             require_reference_check: true,
             reference_sources: BTreeMap::new(),
             require_refuse_mode: false,
+            fingerprint_calendar: None,
         }
     }
 
@@ -693,6 +720,14 @@ impl SourcePolicy {
             }
         }
 
+        // RFC-0020: the calendar the fingerprints were computed under.
+        if let Some(expected) = self.fingerprint_calendar {
+            let actual = (m.fingerprint_genesis_secs, m.fingerprint_day_secs);
+            if actual != expected {
+                violations.push(SourceViolation::FingerprintCalendarMismatch { expected, actual });
+            }
+        }
+
         if violations.is_empty() {
             Ok(())
         } else {
@@ -756,7 +791,7 @@ mod tests {
 
     fn teller_prod() -> ManifestFields<'static> {
         ManifestFields {
-            schema_version: 7,
+            schema_version: 8,
             provider: "teller",
             build_profile: "release",
             effective_base_url: "https://api.teller.io",
@@ -774,12 +809,14 @@ mod tests {
             max_deviation_bps: 500,
             reference_mode: REFERENCE_MODE_WARN,
             lookback_days: 10,
+            fingerprint_genesis_secs: 1_767_225_600,
+            fingerprint_day_secs: 86_400,
         }
     }
 
     fn mock() -> ManifestFields<'static> {
         ManifestFields {
-            schema_version: 7,
+            schema_version: 8,
             provider: "mock",
             build_profile: "release",
             effective_base_url: "",
@@ -797,6 +834,8 @@ mod tests {
             max_deviation_bps: 500,
             reference_mode: REFERENCE_MODE_WARN,
             lookback_days: 10,
+            fingerprint_genesis_secs: 1_767_225_600,
+            fingerprint_day_secs: 86_400,
         }
     }
 
@@ -822,6 +861,8 @@ mod tests {
             max_deviation_bps: 500,
             reference_mode: ReferenceMode::Warn,
             lookback_days: 10,
+            fingerprint_genesis_secs: 1_767_225_600,
+            fingerprint_day_secs: 86_400,
         };
         let ours = teller_prod();
         assert_eq!(ours.canonical_bytes(), theirs.canonical_bytes());
@@ -848,20 +889,20 @@ mod tests {
         ));
 
         let future = ManifestFields {
-            schema_version: 8,
+            schema_version: 9,
             ..m.clone()
         };
         assert!(matches!(
             verify_manifest_digest(&future, &future.digest()),
-            Err(ManifestVerificationError::UnsupportedSchema { version: 8 })
+            Err(ManifestVerificationError::UnsupportedSchema { version: 9 })
         ));
         let past = ManifestFields {
-            schema_version: 6,
+            schema_version: 7,
             ..m.clone()
         };
         assert!(matches!(
             verify_manifest_digest(&past, &past.digest()),
-            Err(ManifestVerificationError::UnsupportedSchema { version: 6 })
+            Err(ManifestVerificationError::UnsupportedSchema { version: 7 })
         ));
     }
 
@@ -1021,6 +1062,41 @@ mod tests {
         };
         assert_eq!(policy.evaluate(&european), Ok(()));
         assert_eq!(SourcePolicy::permissive().evaluate(&mismatch), Ok(()));
+    }
+
+    /// RFC-0020: a policy that names the network's calendar refuses a
+    /// manifest that discloses another genesis or another day length; one
+    /// that names none checks neither.
+    #[test]
+    fn test_policy_refuses_another_fingerprint_calendar() {
+        let mut policy = production();
+        assert_eq!(policy.fingerprint_calendar, None);
+        let compressed = ManifestFields {
+            fingerprint_day_secs: 60,
+            ..teller_prod()
+        };
+        assert_eq!(policy.evaluate(&compressed), Ok(()));
+
+        policy.fingerprint_calendar = Some((1_767_225_600, 86_400));
+        assert_eq!(policy.evaluate(&teller_prod()), Ok(()));
+        assert_eq!(
+            policy.evaluate(&compressed),
+            Err(vec![SourceViolation::FingerprintCalendarMismatch {
+                expected: (1_767_225_600, 86_400),
+                actual: (1_767_225_600, 60),
+            }])
+        );
+        let moved = ManifestFields {
+            fingerprint_genesis_secs: 1_767_225_601,
+            ..teller_prod()
+        };
+        assert_eq!(
+            policy.evaluate(&moved),
+            Err(vec![SourceViolation::FingerprintCalendarMismatch {
+                expected: (1_767_225_600, 86_400),
+                actual: (1_767_225_601, 86_400),
+            }])
+        );
     }
 
     #[test]

@@ -151,9 +151,10 @@ fn manifest_reference_mode(mode: bdp_exchange_rate::ReferenceMode) -> ReferenceM
 /// The runtime-manifest values only the provider knows (design §4.5).
 ///
 /// Everything else the manifest carries — the sealing-key disclosure, the
-/// peer measurements, the SRS digest, the exchange-rate service and the
-/// reference policy (RFC-0018) — is the same for every provider and is
-/// filled in by [`boot_prover`].
+/// peer measurements, the SRS digest, the exchange-rate service, the
+/// reference policy (RFC-0018) and the fingerprint epoch calendar
+/// (RFC-0020) — is the same for every provider and is filled in by
+/// [`boot_prover`].
 #[derive(Debug, Clone)]
 pub struct ProviderManifest {
     /// The provider name the source policy matches on ("plaid", "mock", …).
@@ -328,6 +329,8 @@ pub async fn boot_prover<B>(
         max_deviation_bps: reference_policy.max_deviation_bps,
         reference_mode: manifest_reference_mode(reference_policy.mode),
         lookback_days: reference_policy.lookback_days,
+        fingerprint_genesis_secs: fingerprint.calendar.genesis_secs,
+        fingerprint_day_secs: fingerprint.calendar.day_secs.get(),
     };
 
     let boot = boot_tee(
@@ -579,6 +582,8 @@ mod tests {
                 max_deviation_bps: 500,
                 reference_mode: ReferenceMode::Warn,
                 lookback_days: 10,
+                fingerprint_genesis_secs: 1_767_225_600,
+                fingerprint_day_secs: 86_400,
             },
         )
         .expect("a non-zero sealing key")

@@ -61,7 +61,7 @@ the fingerprint on each change -- rides alongside, unsigned.
 
 ## Runtime manifest
 
-`RuntimeManifest` (schema 7) is what the enclave discloses about the
+`RuntimeManifest` (schema 8) is what the enclave discloses about the
 configuration the launch measurement does not fix; its digest is bound in
 the boot IDENTITY report and covered by every `SyncCommitment` signature.
 
@@ -84,6 +84,8 @@ the boot IDENTITY report and covered by every `SyncCommitment` signature.
 | `max_deviation_bps` | Reference tolerance in basis points (RFC-0018) | 7 |
 | `reference_mode` | `warn` (0) or `refuse` (1) (RFC-0018) | 7 |
 | `lookback_days` | Carry-forward bound of the reference check: the oldest a route's row may be before the settlement day (RFC-0018) | 7 |
+| `fingerprint_genesis_secs` | Unix second at which epoch 0 of the fingerprint service's calendar begins (RFC-0020) | 8 |
+| `fingerprint_day_secs` | Length of one day of that calendar in seconds; 86 400 outside test clusters (RFC-0020) | 8 |
 
 The canonical encoding is in `manifest.rs`; `bdp-sync-validator`
 re-implements it from wire fields and cross-checks the bytes in its tests.

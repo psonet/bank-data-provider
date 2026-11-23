@@ -238,6 +238,8 @@ pub mod test_util {
                 max_deviation_bps: 500,
                 reference_mode: ReferenceMode::Warn,
                 lookback_days: 10,
+                fingerprint_genesis_secs: 1_767_225_600,
+                fingerprint_day_secs: 86_400,
             };
             let rm_digest = manifest.digest();
             let public_key = key.verifying_key().to_bytes();

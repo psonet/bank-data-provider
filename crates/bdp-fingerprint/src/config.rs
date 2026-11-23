@@ -10,6 +10,11 @@
 //!     attester = "0x1234…"                    # required — this SRA's L2 address
 //!                                             #            (its wallet key's Ethereum address)
 //!
+//!     calendar {
+//!         genesis_secs = 1767225600           # required — the network's epoch-0 instant
+//!         day_secs = 86400                    # optional, defaults to 86400
+//!     }
+//!
 //!     # optional — these have canonical values and are rarely set
 //!     timeout_secs = 10
 //!     seal_attempts = 3
@@ -23,7 +28,7 @@
 //! }
 //! ```
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use bdp_misc::endpoint::endpoint_host;
 use serde::{Deserialize, Deserializer};
@@ -34,6 +39,9 @@ const DEFAULT_TIMEOUT_SECS: NonZeroU64 = NonZeroU64::new(10).expect("non-zero");
 /// Seal proposals per claim pool and sync when unset.
 const DEFAULT_SEAL_ATTEMPTS: u32 = 3;
 
+/// Length of a calendar day in seconds when unset.
+const DEFAULT_DAY_SECS: NonZeroU32 = NonZeroU32::new(86_400).expect("non-zero");
+
 /// Connection settings for the fingerprint service.
 ///
 /// There is no on/off switch: fingerprinting is part of the sync pipeline, not an
@@ -43,9 +51,10 @@ const DEFAULT_SEAL_ATTEMPTS: u32 = 3;
 ///
 /// # No default endpoint, and no `Default` impl
 ///
-/// [`endpoint`](Self::endpoint) and [`attester`](Self::attester) are
-/// **required**: a deployment that omits them fails to start, naming the
-/// missing key. That is deliberate, and the absence of a `Default` impl is what
+/// [`endpoint`](Self::endpoint), [`attester`](Self::attester) and the
+/// [`calendar`](Self::calendar)'s genesis are **required**: a deployment
+/// that omits them fails to start, naming the missing key. That is
+/// deliberate, and the absence of a `Default` impl is what
 /// enforces it — with one, this type could be `#[serde(default)]` at its use
 /// site and a missing `fingerprint` section would silently resolve to some
 /// placeholder address, fingerprinting nothing and reporting no error. The
@@ -121,6 +130,14 @@ pub struct FingerprintConfig {
     #[serde(deserialize_with = "de_attester")]
     pub attester: [u8; 20],
 
+    /// The fingerprint service's epoch calendar (RFC-0020). **Required**,
+    /// for its [`genesis_secs`](CalendarConfig::genesis_secs).
+    ///
+    /// Disclosed in the runtime manifest as `fingerprint_genesis_secs` and
+    /// `fingerprint_day_secs`, so a verifier can refuse a deployment that
+    /// runs another calendar than its network's.
+    pub calendar: CalendarConfig,
+
     /// Per-call deadline in seconds. Strictly positive: a zero would time
     /// every call out at once, so it is refused when the file is read.
     ///
@@ -176,6 +193,32 @@ pub struct FingerprintConfig {
     pub retired_attester_key_file: Option<String>,
 }
 
+/// The fingerprint service's epoch calendar (RFC-0020): the instant its
+/// epoch 0 begins and the length of one of its days.
+///
+/// The calendar decides which epoch a settlement instant falls in, and so
+/// which key a record's fingerprint is evaluated under. Both values are the
+/// network's, not the deployment's: a calendar that differs from the
+/// service's yields fingerprints that deduplicate against nothing and
+/// raises no error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct CalendarConfig {
+    /// Unix time, in seconds, at which epoch 0 begins. **Required.**
+    ///
+    /// No default, for the reason the endpoint has none: any placeholder
+    /// would start cleanly and be wrong without an error to show for it.
+    pub genesis_secs: u64,
+
+    /// Length of one calendar day in seconds. Strictly positive: a calendar
+    /// of zero-length days has no epochs, so zero is refused when the file
+    /// is read.
+    ///
+    /// Defaults to 86 400, which every network runs. A shorter day exists
+    /// for test clusters that compress the calendar.
+    #[serde(default = "default_day_secs")]
+    pub day_secs: NonZeroU32,
+}
+
 /// Extra TLS settings for the connection to the fingerprint service.
 ///
 /// Needed only by a service the platform's root certificates cannot verify, or
@@ -228,6 +271,10 @@ fn default_seal_attempts() -> u32 {
     DEFAULT_SEAL_ATTEMPTS
 }
 
+fn default_day_secs() -> NonZeroU32 {
+    DEFAULT_DAY_SECS
+}
+
 /// Refuse zero proposals: a provider that never proposed would fail every
 /// sync that claims a record.
 fn de_seal_attempts<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
@@ -243,12 +290,14 @@ fn de_seal_attempts<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D
 
 impl FingerprintConfig {
     /// A configuration for one `host:port` endpoint, with every optional field
-    /// at its default — plaintext, and the zero attester.
+    /// at its default — plaintext, the zero attester, and a calendar whose
+    /// genesis is the Unix epoch.
     ///
     /// The endpoint is the one thing a caller must supply, mirroring what the
-    /// config file requires. The attester defaults to the zero address, which
-    /// is fine for tests and wrong for a deployment — hence no `Default` impl
-    /// and no serde default for the real field.
+    /// config file requires. The attester defaults to the zero address and
+    /// the calendar's genesis to zero, which is fine for tests and wrong for
+    /// a deployment — hence no `Default` impl and no serde default for the
+    /// real fields.
     ///
     /// The endpoint is checked the way the config-file path checks it, so
     /// there is no way to hold a config this type would have refused to read.
@@ -264,6 +313,10 @@ impl FingerprintConfig {
             endpoint,
             tls_enabled: false,
             attester: [0u8; 20],
+            calendar: CalendarConfig {
+                genesis_secs: 0,
+                day_secs: DEFAULT_DAY_SECS,
+            },
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             seal_attempts: DEFAULT_SEAL_ATTEMPTS,
             tls: None,
@@ -343,7 +396,7 @@ mod tests {
     #[test]
     fn a_zero_deadline_is_refused() {
         let err = serde_json::from_str::<FingerprintConfig>(
-            r#"{"endpoint":"fs.internal:9090","attester":"0x00112233445566778899aabbccddeeff00112233","timeout_secs":0}"#,
+            r#"{"endpoint":"fs.internal:9090","attester":"0x00112233445566778899aabbccddeeff00112233","calendar":{"genesis_secs":1767225600},"timeout_secs":0}"#,
         )
         .expect_err("zero is refused");
         assert!(err.to_string().contains("nonzero"), "{err}");
@@ -353,27 +406,29 @@ mod tests {
     fn the_endpoint_is_required_but_the_knobs_are_not() {
         // Only the required keys: the optional fields fall back to canonical values.
         let cfg: FingerprintConfig = serde_json::from_str(
-            r#"{"endpoint":"fs.internal:9090","attester":"0x00112233445566778899aabbccddeeff00112233"}"#,
+            r#"{"endpoint":"fs.internal:9090","attester":"0x00112233445566778899aabbccddeeff00112233","calendar":{"genesis_secs":1767225600}}"#,
         )
         .expect("minimal config");
         assert_eq!(cfg.endpoint, "fs.internal:9090");
         assert_eq!(cfg.attester[0], 0x00);
         assert_eq!(cfg.attester[19], 0x33);
+        assert_eq!(cfg.calendar.genesis_secs, 1_767_225_600);
+        assert_eq!(cfg.calendar.day_secs, DEFAULT_DAY_SECS);
         assert_eq!(cfg.timeout_secs, DEFAULT_TIMEOUT_SECS);
         assert_eq!(cfg.seal_attempts, DEFAULT_SEAL_ATTEMPTS);
     }
 
     #[test]
     fn seal_attempts_are_at_least_one() {
-        let attester = r#""attester":"0x00112233445566778899aabbccddeeff00112233""#;
+        let required = r#""attester":"0x00112233445566778899aabbccddeeff00112233","calendar":{"genesis_secs":1767225600}"#;
         let five: FingerprintConfig = serde_json::from_str(&format!(
-            r#"{{"endpoint":"h:1",{attester},"seal_attempts":5}}"#
+            r#"{{"endpoint":"h:1",{required},"seal_attempts":5}}"#
         ))
         .expect("five attempts");
         assert_eq!(five.seal_attempts, 5);
 
         let err = serde_json::from_str::<FingerprintConfig>(&format!(
-            r#"{{"endpoint":"h:1",{attester},"seal_attempts":0}}"#
+            r#"{{"endpoint":"h:1",{required},"seal_attempts":0}}"#
         ))
         .expect_err("zero attempts");
         assert!(
@@ -404,6 +459,46 @@ mod tests {
     }
 
     #[test]
+    fn a_calendar_without_its_genesis_is_a_startup_error_naming_the_key() {
+        // A genesis that resolved to some default would evaluate every
+        // record under the wrong epoch's key and report no error.
+        let required = r#""endpoint":"fs.internal:9090","attester":"0x00112233445566778899aabbccddeeff00112233""#;
+
+        let err = serde_json::from_str::<FingerprintConfig>(&format!(r#"{{{required}}}"#))
+            .expect_err("calendar is required");
+        assert!(
+            err.to_string().contains("calendar"),
+            "error should name the key: {err}"
+        );
+
+        let err = serde_json::from_str::<FingerprintConfig>(&format!(
+            r#"{{{required},"calendar":{{"day_secs":86400}}}}"#
+        ))
+        .expect_err("genesis_secs is required");
+        assert!(
+            err.to_string().contains("genesis_secs"),
+            "error should name the key: {err}"
+        );
+    }
+
+    #[test]
+    fn a_zero_length_day_is_refused() {
+        let required = r#""endpoint":"fs.internal:9090","attester":"0x00112233445566778899aabbccddeeff00112233""#;
+
+        let compressed: FingerprintConfig = serde_json::from_str(&format!(
+            r#"{{{required},"calendar":{{"genesis_secs":1767225600,"day_secs":60}}}}"#
+        ))
+        .expect("a compressed day");
+        assert_eq!(compressed.calendar.day_secs.get(), 60);
+
+        let err = serde_json::from_str::<FingerprintConfig>(&format!(
+            r#"{{{required},"calendar":{{"genesis_secs":1767225600,"day_secs":0}}}}"#
+        ))
+        .expect_err("zero is refused");
+        assert!(err.to_string().contains("nonzero"), "{err}");
+    }
+
+    #[test]
     fn an_endpoint_that_names_no_destination_is_a_startup_error() {
         // Each of these would start the process and then reach nothing.
         let attester = r#""attester":"0x00112233445566778899aabbccddeeff00112233""#;
@@ -429,10 +524,10 @@ mod tests {
 
     #[test]
     fn tls_is_off_unless_the_flag_says_otherwise() {
-        let attester = r#""attester":"0x00112233445566778899aabbccddeeff00112233""#;
+        let required = r#""attester":"0x00112233445566778899aabbccddeeff00112233","calendar":{"genesis_secs":1767225600}"#;
 
         let plaintext: FingerprintConfig = serde_json::from_str(&format!(
-            r#"{{"endpoint":"fingerprint.example:8443",{attester}}}"#
+            r#"{{"endpoint":"fingerprint.example:8443",{required}}}"#
         ))
         .expect("an endpoint without the flag");
         assert!(!plaintext.uses_tls(), "plaintext unless asked for");
@@ -440,7 +535,7 @@ mod tests {
 
         // What a service behind an ingress needs, in full.
         let secured: FingerprintConfig = serde_json::from_str(&format!(
-            r#"{{"endpoint":"fingerprint.example:8443","tls_enabled":true,{attester}}}"#
+            r#"{{"endpoint":"fingerprint.example:8443","tls_enabled":true,{required}}}"#
         ))
         .expect("an endpoint with the flag");
         assert!(secured.uses_tls());
@@ -456,11 +551,11 @@ mod tests {
     #[test]
     fn an_attester_is_accepted_with_or_without_the_prefix_and_never_malformed() {
         let bare: FingerprintConfig = serde_json::from_str(
-            r#"{"endpoint":"h:1","attester":"00112233445566778899aabbccddeeff00112233"}"#,
+            r#"{"endpoint":"h:1","attester":"00112233445566778899aabbccddeeff00112233","calendar":{"genesis_secs":1767225600}}"#,
         )
         .expect("a bare hex address");
         let prefixed: FingerprintConfig = serde_json::from_str(
-            r#"{"endpoint":"h:1","attester":"0x00112233445566778899aabbccddeeff00112233"}"#,
+            r#"{"endpoint":"h:1","attester":"0x00112233445566778899aabbccddeeff00112233","calendar":{"genesis_secs":1767225600}}"#,
         )
         .expect("a 0x-prefixed address");
         assert_eq!(bare.attester, prefixed.attester);
