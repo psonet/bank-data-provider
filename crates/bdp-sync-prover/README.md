@@ -90,6 +90,21 @@ the boot IDENTITY report and covered by every `SyncCommitment` signature.
 The canonical encoding is in `manifest.rs`; `bdp-sync-validator`
 re-implements it from wire fields and cross-checks the bytes in its tests.
 
+## The fingerprint OPRF
+
+`oprf` is the client half of the fingerprint protocol (RFC-0020), run in the
+enclave on the arkworks BLS12-381 stack the committee handle is verified
+with: hash a record's canonical preimage to G1 under the service's tag
+(`seal`'s RFC 9380 hash-to-curve), blind it under a fresh non-zero scalar
+from the operating system's generator, decode the service's evaluation —
+refusing one that is malformed, outside the prime-order subgroup or the
+identity — unblind it, and finalize the compressed point into the
+fingerprint with the BN254 Poseidon2 of `fold`. The scalar is wiped when its
+`Blinding` is dropped and the unblinded point never leaves `finalize`. The
+module is pinned to the fingerprint service's frozen vectors
+(`preimage → P → [k]P → F`). `RequestSigner` signs the two requests around it
+(tags `0x18` and `0x19`) beside the seal proposal (`0x17`).
+
 ## Dependencies
 
 | Dependency | Purpose |

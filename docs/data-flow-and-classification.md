@@ -240,6 +240,21 @@ routes and rows a sync's checks used travel with its commitment as
 evidence; neither says anything about a record beyond the pairs and days
 the sync converted.
 
+A third derived value travels beside a claimed change: its deduplication
+`fingerprint` (RFC-0020), computed in the enclave from the record's bank
+identifier, amount, direction and settlement instant, and never persisted.
+What leaves the enclave to obtain it is, per key epoch of a page, one
+**blinded** curve point per record — uniform in the group whatever the
+record is — and then, to record the claim, the batch context, the epoch and
+each record's provider-issued `id` with its fingerprint. No field of the
+transaction is sent: not the identifier, the amount or the instant, and not
+the canonical preimage they are encoded into. The fingerprint service so
+learns how many records of which key epoch a page of a batch holds, their
+ids and their fingerprints. The blinding scalar and the unblinded point
+exist in memory for one evaluation and are neither logged nor stored. Both
+requests are signed by the enclave key and name the attester and the L2
+chain id.
+
 ### 3.3 Transaction Changes
 
 Transaction changes are produced in one of two ways depending on the
@@ -555,6 +570,10 @@ Four namespaces hold operational state with no PII or PFI:
   for the upstream and the runtime manifest discloses the bundle's
   digests as `upstream_pins`, so a verifier can check which CAs the
   deployment reaches the provider through (RFC-0016).
+- The fingerprint service is reached over gRPC, with TLS when
+  `fingerprint.tls_enabled` is set. The requests hold no transaction field
+  either way (RFC-0020, section 3.2): a plaintext link exposes blinded
+  points, record ids and fingerprints.
 - No PII or PFI is included in URL query parameters or path segments.
 
 ---
@@ -580,6 +599,8 @@ Four namespaces hold operational state with no PII or PFI:
 | Central-bank certificate chains | Metadata (public documents) | Yes | Yes (`/tee/reference-certs/{leaf}`) | `reference_certs` |
 | Transaction changes | PFI | No | Yes (gRPC stream) | Memory only |
 | Raw transactions and their direction (RFC-0021) | PFI | No | Yes (gRPC stream, unsigned) | Memory only |
+| Deduplication fingerprint | Opaque Hashes | No | Yes (gRPC stream; to the fingerprint service with the record's `id`) | Memory only |
+| Blinded points | Cryptographic Material | No | Yes (to the fingerprint service) | Memory only |
 | Ed25519 signatures | Cryptographic Material | No | Yes (gRPC stream) | Memory only |
 | Attestation report | Cryptographic Material | No | Yes (gRPC stream) | Memory only |
 | Enclave public key | Cryptographic Material | No | Yes (gRPC stream) | Memory only |

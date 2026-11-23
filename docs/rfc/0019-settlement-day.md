@@ -8,6 +8,13 @@
 - **Revises**: RFC-0015 — where the seal's and the settlement's
   `worldwide_day` come from, the handle message (v3), and the signing epoch
   (`fs_epoch`); the adapters' cursor integrity keys
+- **Revised by**: [RFC-0020](0020-enclave-side-fingerprint.md) — where a
+  claim refusal is reported (per request, as `EpochRefusal` on
+  `EvaluateBlinded` and `ClaimBatch`, each naming one key epoch, in place
+  of the per-item `ClaimRefusal` on `ComputeBatchFingerprint`) and who
+  derives a record's key epoch (the enclave, from the deployment's
+  calendar). Where this RFC and RFC-0020 differ on those points, RFC-0020
+  holds.
 
 ## Problem Statement
 
@@ -130,7 +137,10 @@ key epoch at a time. An epoch the service refuses (past its retention, or
 ahead of the applying block's epoch plus one) refuses its own items only: each
 carries a refusal instead of a fingerprint, and the page's other epochs are
 claimed. Today the refusal fails the whole page, which is why the provider
-filters by its own clock first.
+filters by its own clock first. (RFC-0020: the provider sends one request
+per key epoch, so the refusal is the request's, `EpochRefusal`, on the
+evaluation or on the claim; the page's other epochs are requests of their
+own.)
 
 The service judges an epoch against the day of the last block it applied, and
 a node keeps no applied day across a restart. Until it applies its first
@@ -157,7 +167,9 @@ the batch it asked to seal (`SealBatchRequest.fs_epoch`), and the epoch entry
 delivered with a certificate is that epoch's. The certificate the service
 stores is the group key and the handle signature, with no epoch of its own.
 `ItemFingerprint.fs_epoch` (a record's settlement epoch) and
-`SealBatchRequest.fs_epoch` (the requested pool) stay. A seal then holds
+`SealBatchRequest.fs_epoch` (the requested pool) stay. (RFC-0020: a record's
+settlement epoch is the enclave's, named as `fs_epoch` on the evaluation
+and the claim.) A seal then holds
 nothing derived from processing time: the pool epoch, the count, the fold,
 and a handle under the pool's own key.
 
@@ -216,10 +228,13 @@ the adapter keeps it for the next sync: Plaid's date filter already holds such
 records back, and every adapter must. `FUTURE_DATED` means only this. The
 age bound is the service's per-record refusal (F2): an item refused as
 `CLAIM_REFUSAL_EPOCH_EXPIRED` is delivered as `SETTLED_TOO_LONG_AGO`.
+(RFC-0020: the refusal is per key epoch, `EPOCH_REFUSAL_EXPIRED` on either
+call, and every record of that epoch is delivered so.)
 `MAX_SETTLEMENT_AGE_DAYS` and the wall-clock filter go. A filter looser than
 the service's window may stay, to spare calls.
 
-An item refused as `CLAIM_REFUSAL_EPOCH_AHEAD` is never early. No record
+An item refused as `CLAIM_REFUSAL_EPOCH_AHEAD` (RFC-0020: a key epoch
+refused as `EPOCH_REFUSAL_AHEAD` on either call) is never early. No record
 settled after `end_timestamp` is sent, `end_timestamp` lies at most B5's
 tolerance past the provider's clock, and the service is dealt the next
 epoch's key `rollover_lead_days` before that epoch opens. The refusal
@@ -437,4 +452,7 @@ RFC carries over, so no component reads an older format.
    `fs_epoch` its settlement epoch; the page's other epochs are claimed.
    The provider reports `EPOCH_EXPIRED` as `SETTLED_TOO_LONG_AGO` and fails
    the sync with `UNAVAILABLE` on `EPOCH_AHEAD`, which can only mean the
-   service's applied time lags (B4).
+   service's applied time lags (B4). (RFC-0020: the provider reads the
+   refusal off `EvaluateBlindedResponse.refusal` and
+   `ClaimBatchResponse.refusal`, an `EpochRefusal` with the same two
+   values, and maps it the same way.)

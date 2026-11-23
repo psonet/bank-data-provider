@@ -1,8 +1,11 @@
 # bdp-fingerprint
 
-Client for the cross-provider deduplication fingerprint service. Computes a
-fingerprint for each pulled record by calling the service once per page, so
-the value is produced where the record data already is.
+Client for the cross-provider deduplication fingerprint service. A record's
+fingerprint is computed in the enclave (RFC-0020): this crate builds the
+canonical preimage a record is fingerprinted from, has the service evaluate
+the blinded points the enclave derives from it, and records the fingerprints
+the enclave finalizes from the answer. The service is sent no transaction
+field: an evaluate page is points, a claim is record ids and fingerprints.
 
 The pipeline stage that uses it is
 [`bdp-sync-fingerprint`](../bdp-sync-fingerprint/). This crate classifies
@@ -17,13 +20,15 @@ graph TD
     STAGE["TransactionSyncFingerprinter<br/><i>bdp-sync-fingerprint</i>"]
     CLIENT["FingerprintClient<br/><i>bdp-fingerprint</i>"]
     ELIG["eligibility<br/><i>settlement window</i>"]
-    IDL["Vendored IDL<br/><i>proto/</i>"]
+    CONTRACT["fp-client<br/><i>the service's contract:<br/>wire types, canonical preimage,<br/>calendar, signed layouts</i>"]
+    OPRF["oprf<br/><i>bdp-sync-prover:<br/>blind, unblind, finalize</i>"]
     FS["Fingerprint Service"]
 
     STAGE --> ELIG
+    STAGE --> OPRF
     STAGE --> CLIENT
-    CLIENT --> IDL
-    CLIENT -->|"one call per page"| FS
+    CLIENT --> CONTRACT
+    CLIENT -->|"per key epoch of a page:<br/>EvaluateBlinded, then ClaimBatch"| FS
 
     style CLIENT fill:#e1f5fe,stroke:#0288d1
 ```
@@ -32,22 +37,60 @@ graph TD
 
 | Module | Purpose |
 |--------|---------|
-| `client` | The client and its wire mapping (`FingerprintClient`, `DedupVerdict`, `RecordFingerprint`), the signed claim page (`UnsignedClaimPage`, `ClaimPage`) and the batch seal (`SealProposal`, `SealAnswer`) |
-| `config` | Connection and window settings, deserialized from the app config |
-| `eligibility` | Which records may be sent, and why that filter is load-bearing |
+| `client` | The client and its wire mapping (`FingerprintClient`, `DedupVerdict`, `RecordFingerprint`), a record's canonical preimage (`FingerprintRequestItem`), the signed evaluate page (`UnsignedEvaluatePage`, `EvaluatePage`) and fingerprint claim (`UnsignedFingerprintClaim`, `FingerprintClaim`), and the batch seal (`SealProposal`, `SealAnswer`) |
+| `config` | Connection settings, the attester, the L2 chain id and the epoch calendar, deserialized from the app config |
+| `eligibility` | Which records may be fingerprinted, and why that filter is load-bearing |
 | `error` | Failure classification, for metrics and for telling an operator where to look |
+
+## The claim path
+
+One evaluation and one claim per key epoch of a page (RFC-0020). A request
+names one epoch, so the pipeline stage groups a page's records by the epoch
+`pool_epoch` derives from each settlement instant on the configured calendar.
+
+| Step | Where |
+|------|-------|
+| `canonical(tx)`: `FingerprintRequestItem::new`, with the service's own `fp-canonical` | here, in the enclave |
+| `H1`, blind | `bdp_sync_prover::oprf`, in the enclave |
+| `evaluate_blinded`: the committee evaluates the blinded points | the service |
+| unblind, finalize to `F` | `bdp_sync_prover::oprf`, in the enclave |
+| `claim_batch`: record `(ctx, pool_epoch, F)`, first or duplicate | the service |
+
+`evaluate_blinded` answers one evaluated point per blinded point, in the
+page's order; whether each is a point of the group is the unblinding's check.
+`claim_batch` answers one `DedupVerdict` per item, in the claim's order. An
+answer that leaves an item out or holds more results than items is an error
+for the whole request (`MissingResult`, `SurplusResult`), retryable. An
+evaluation records nothing: a sync that fails between the two calls has
+claimed nothing, and its retry blinds again.
+
+A record's direction is always debit in the preimage, its bank identifier is
+normalised by `fp-canonical`, and a record whose identifier is not
+scheme-prefixed, or whose currency the service's enum does not know, cannot
+be built into an item at all (`Unsendable`).
 
 ## Authenticated requests
 
-A claim page and a seal proposal both write to the service's replicated
-state, so the service accepts each only with the **enclave's** Ed25519
-signature over it (`bdp_seal_codec::request`), under the request's
-`enclave_pk`, which must be an active L2 `EnclaveRegistry` deployment of the
-request's `attester`. This client holds no key. `UnsignedClaimPage` builds a
-page for the wire and rebuilds the bytes to sign from that request
+An evaluation applies the epoch's key to the points it is handed, and a
+claim and a seal proposal both write to the service's replicated state, so
+the service accepts each only with the **enclave's** Ed25519 signature over
+it, under the request's `enclave_pk`, which must be an active L2
+`EnclaveRegistry` deployment of the request's `attester`:
+
+```text
+evaluate page = "bdp-enclave-v1" ‖ 0x18 ‖ u64le(l2_chain_id) ‖ attester(20)
+              ‖ u32le(fs_epoch) ‖ u32le(n) ‖ n × blinded(48)
+claim         = "bdp-enclave-v1" ‖ 0x19 ‖ u64le(l2_chain_id) ‖ attester(20)
+              ‖ ctx(32) ‖ u32le(fs_epoch) ‖ u32le(n) ‖ n × ( lp(item_id) ‖ F(32) )
+```
+
+Both layouts are built by the service's own `fp-canonical`
+(`evaluate_page_message`, `fingerprint_claim_message`), called here, where
+the transport already is; the seal's is `bdp_seal_codec::request`. This
+client holds no key. `UnsignedEvaluatePage` and `UnsignedFingerprintClaim`
+build a request for the wire and rebuild the bytes to sign from that request
 (`signing_body`), the way the service rebuilds them from what it receives,
-so what is signed is what is sent; `signed` attaches the caller's signature
-and `compute_batch` sends it.
+so what is signed is what is sent; `signed` attaches the caller's signature.
 
 A refusal is `PERMISSION_DENIED` with `EnclaveRejectedError`. A service that
 cannot check the enclave because its view of L2 is unavailable answers
@@ -86,18 +129,19 @@ and the two have entirely different fixes.
 
 ## Eligibility
 
-Two rules decide what is sent, and neither reads a clock (RFC-0019): a
+Two rules decide what is fingerprinted, and neither reads a clock (RFC-0019): a
 record must have settled, since the settlement instant selects the key
 epoch, and nothing settled after the request's `end_timestamp` is claimed,
 since it belongs to a later day's sync (`FUTURE_DATED`).
 
-How old a record may be is the service's rule, applied per record by its
-consensus clock. The service evaluates a page one key epoch at a time, and an
-epoch it does not serve refuses its own items only: each comes back with
-`ItemFingerprint.refusal` (`CLAIM_REFUSAL_EPOCH_EXPIRED`, past retention;
-`CLAIM_REFUSAL_EPOCH_AHEAD`, not served yet) and no fingerprint, and the rest
-of the page is claimed. The client reads both as `DedupVerdict::Refused`. The
-pipeline stage reports an expired epoch as `SETTLED_TOO_LONG_AGO`, and fails
+How old a record may be is the service's rule, applied per key epoch by its
+consensus clock. A request names one epoch, and an epoch the service does
+not serve is refused on either call with `EpochRefusal`
+(`EPOCH_REFUSAL_EXPIRED`, past retention; `EPOCH_REFUSAL_AHEAD`, not served
+yet): nothing is evaluated or recorded for it, and the page's other epochs
+are claimed. The client answers it as a `ClaimRefusal`, which the pipeline
+stage puts on every record of the epoch as `DedupVerdict::Refused`. The
+stage reports an expired epoch as `SETTLED_TOO_LONG_AGO`, and fails
 the sync retryably on an epoch ahead: a record settled inside the window can
 be ahead of the service's epochs only while the service's applied time lags,
 so the retry claims it once the service catches up.
@@ -109,6 +153,7 @@ fingerprint {
     endpoint = "fingerprint.example:8443"  # required — host:port
     tls_enabled = true                     # optional, defaults to false (plaintext)
     attester = "0x…"                       # required — this SRA's address, 20 bytes of hex
+    l2_chain_id = 54321                    # required — the chain id of the L2 the deployment is registered on
 
     calendar {
         genesis_secs = 1767225600          # required — the network's epoch-0 instant, Unix seconds
@@ -127,9 +172,17 @@ as hex with or without `0x`, in any case. The key itself is not configured
 here: requests are signed by the enclave the registration certifies. L2's per-attester Ed25519 consensus
 key is the attester node's own identity and is not used here.
 
+`l2_chain_id` is the chain id of the L2 whose `EnclaveRegistry` records the
+deployment — the `--chain-id` its registration was sent with. Every evaluate
+page and fingerprint claim carries it inside the enclave's signature
+(RFC-0020). It has no default: a placeholder would sign every request for a
+chain the deployment is not registered on.
+
 `calendar` is the fingerprint service's epoch calendar (RFC-0020): the
-instant its epoch 0 begins and the length of one of its days. It decides
-which epoch key a record's fingerprint is evaluated under, so both values
+instant its epoch 0 begins and the length of one of its days. The enclave
+derives each record's key epoch from it — the epoch whose key evaluates the
+record's blinded point, and the claim pool its fingerprint is recorded in —
+so both values
 are the network's and are disclosed in the runtime manifest
 (`fingerprint_genesis_secs`, `fingerprint_day_secs`); a verifier's policy
 can name the calendar and refuse any other. `genesis_secs` has no default
@@ -179,18 +232,21 @@ refused rather than ignored: it reads as a secured connection, and silently
 making it a plaintext one is the kind of difference nobody notices until it
 matters.
 
-## Vendored IDL
+## The service's contract
 
-`proto/` is copied verbatim from the fingerprint service and never edited
-here, so a plain `diff -r` is a complete drift check. See
-[`proto/VENDORED.md`](proto/VENDORED.md) for the source revision and the
-resync procedure.
+The wire types, the canonical preimage, the epoch calendar and the
+signed-message layouts are the fingerprint service's own: its `fp-client`
+crate, a git dependency pinned to a commit in the workspace manifest and
+taken with `default-features = false`, which leaves out the OPRF client half
+on the committee's curve library. The wire types are re-exported as `v2` and
+`common`. Nothing of the contract is copied into this repository.
 
 ## Dependencies
 
 | Dependency | Purpose |
 |------------|---------|
-| `volo-grpc` / `volo` / `pilota` | gRPC transport and generated bindings |
+| `fp-client` | The service's contract: generated `fingerprint.v2` clients, `canonical(tx)`, the calendar, the signed layouts |
+| `volo-grpc` / `volo` / `pilota` | gRPC transport |
 | `chrono` | Settlement-age eligibility window |
 | `serde` | Config deserialization |
 | `thiserror` | Error classification |

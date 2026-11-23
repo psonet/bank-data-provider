@@ -243,7 +243,7 @@ Everything else is **allowlisted-inert** and explicitly excluded from `RM`: bind
 | `KEK_e` | TEE cache; `KEK_e = KDF(OPRF_s("kek" ‖ ns ‖ e))` | Wraps DEKs of records **created** in epoch `e` |
 | `DEK_r` | Generated at write; at rest only wrapped in the envelope | AEAD over one record |
 | `attester_sk` (SRA root) | secp256k1 wallet key: the organisation's credential, held where enclaves are registered and L2 transactions are submitted — **not** by the BDP, whose requests to the fingerprint committee the enclave signs (RFC-0015 Stage 4) | Signs deployment registrations **from a verified attestation only** (`cli attester sign --identity-request`) and the settlement submission, recoverable ECDSA over `keccak256`; its Ethereum address = SRA identity on L2 (§2.2) |
-| `enclave_sk` | Derived in-TEE, report-bound (§4.2); certified under `attester_sk` | Signs payloads/receipts/seals, and the claim pages and seal proposals sent to the fingerprint committee (tags `0x16`/`0x17`). Formerly `SK_inst`; today the `sealing_key`-derived Ed25519 key = `enclave_public_key` |
+| `enclave_sk` | Derived in-TEE, report-bound (§4.2); certified under `attester_sk` | Signs payloads/receipts/seals, and the evaluate pages, fingerprint claims and seal proposals sent to the fingerprint committee (tags `0x16`/`0x17`). Formerly `SK_inst`; today the `sealing_key`-derived Ed25519 key = `enclave_public_key` |
 | `PK_att` (committee group key) | The **fingerprint committee's** threshold key (dealerless BLS DKG, `n ≥ 3f+1`; §2.1) — external, not a BDP key | **Threshold BLS** finalizes FS seals; per-epoch group pk in the L2 registry |
 | `SK_policy` | Offline, DevLab k-of-n | Policy, roles, TCB floors, genesis format |
 
