@@ -35,6 +35,8 @@
 //! ‖ u32le(max_deviation_bps)                             (schema 7, RFC-0018)
 //! ‖ reference_mode (1 byte: 0 warn, 1 refuse)            (schema 7, RFC-0018)
 //! ‖ u32le(lookback_days)                                 (schema 7, RFC-0018)
+//! ‖ u64le(fingerprint_genesis_secs)                      (schema 8, RFC-0020)
+//! ‖ u32le(fingerprint_day_secs)                          (schema 8, RFC-0020)
 //!
 //! rm_digest = SHA-256(canonical bytes)
 //! ```
@@ -62,7 +64,7 @@ use crate::identity::DOMAIN_SEPARATOR;
 
 /// Version of the canonical form. Bump on any change to the field set or
 /// encoding.
-pub const MANIFEST_SCHEMA_VERSION: u16 = 7;
+pub const MANIFEST_SCHEMA_VERSION: u16 = 8;
 
 /// Domain label for [`RuntimeManifest::credential_commitment`].
 const CREDENTIAL_COMMITMENT_LABEL: &[u8] = b"credential-id-v1";
@@ -239,6 +241,16 @@ pub struct RuntimeManifest {
     /// be dated, when the banks published nothing on the day itself. A
     /// verifier refuses a route through an older row, or a later one.
     pub lookback_days: u32,
+    /// Unix time, in seconds, at which epoch 0 of the fingerprint service's
+    /// calendar begins (RFC-0020; `fingerprint.calendar.genesis_secs`). With
+    /// `fingerprint_day_secs` it decides which epoch key a record's
+    /// fingerprint is evaluated under, so a verifier's policy names the
+    /// network's calendar and refuses any other.
+    pub fingerprint_genesis_secs: u64,
+    /// Length of one day of the fingerprint service's calendar in seconds
+    /// (RFC-0020; `fingerprint.calendar.day_secs`). 86 400 on every
+    /// network; shorter on a test cluster that compresses the calendar.
+    pub fingerprint_day_secs: u32,
 }
 
 /// Why a CA bundle could not be turned into upstream pins.
@@ -344,6 +356,9 @@ impl RuntimeManifest {
         out.extend_from_slice(&self.max_deviation_bps.to_le_bytes());
         out.push(self.reference_mode.as_byte());
         out.extend_from_slice(&self.lookback_days.to_le_bytes());
+        // Schema 8 (RFC-0020): the fingerprint epoch calendar.
+        out.extend_from_slice(&self.fingerprint_genesis_secs.to_le_bytes());
+        out.extend_from_slice(&self.fingerprint_day_secs.to_le_bytes());
         out
     }
 
@@ -394,6 +409,8 @@ mod tests {
             max_deviation_bps: 500,
             reference_mode: ReferenceMode::Warn,
             lookback_days: 10,
+            fingerprint_genesis_secs: 1_767_225_600,
+            fingerprint_day_secs: 86_400,
         }
     }
 
@@ -401,7 +418,7 @@ mod tests {
     fn test_canonical_layout_is_pinned() {
         let m = sample();
         let mut expected = Vec::new();
-        expected.extend_from_slice(&7u16.to_le_bytes());
+        expected.extend_from_slice(&8u16.to_le_bytes());
         for f in [
             "teller",
             "release",
@@ -440,6 +457,9 @@ mod tests {
         expected.extend_from_slice(&500u32.to_le_bytes());
         expected.push(0);
         expected.extend_from_slice(&10u32.to_le_bytes());
+        // Schema 8.
+        expected.extend_from_slice(&1_767_225_600u64.to_le_bytes());
+        expected.extend_from_slice(&86_400u32.to_le_bytes());
         assert_eq!(m.canonical_bytes(), expected);
         let digest: [u8; 32] = Sha256::digest(&expected).into();
         assert_eq!(m.digest(), digest);
@@ -540,6 +560,14 @@ mod tests {
                 lookback_days: 11,
                 ..base.clone()
             },
+            RuntimeManifest {
+                fingerprint_genesis_secs: 1_767_225_601,
+                ..base.clone()
+            },
+            RuntimeManifest {
+                fingerprint_day_secs: 86_401,
+                ..base.clone()
+            },
         ];
         for (i, v) in variants.iter().enumerate() {
             assert_ne!(v.digest(), base.digest(), "variant {i}");
@@ -555,7 +583,7 @@ mod tests {
     fn test_first_five_fields_keep_their_offsets() {
         let bytes = sample().canonical_bytes();
         assert_eq!(&bytes[0..2], &MANIFEST_SCHEMA_VERSION.to_le_bytes());
-        assert_eq!(&bytes[0..2], &[7, 0]);
+        assert_eq!(&bytes[0..2], &[8, 0]);
         // (offset of the length prefix, field value) for fields 2–5 of the
         // sample: "teller" ends at 12, "release" at 23,
         // "https://api.teller.io" at 48, "production" at 62.

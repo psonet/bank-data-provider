@@ -458,6 +458,7 @@ mod tests {
                         endpoint = "fingerprint.example:8443"
                         tls_enabled = true
                         attester = "0x00112233445566778899aabbccddeeff00112233"
+                        calendar { genesis_secs = 0 }
                     }
                     exchange_rate { endpoint = "rates.example:8443" }
                 }"#,
@@ -480,6 +481,7 @@ mod tests {
                 r#"mock { fingerprint {
                     endpoint = "fingerprint.example:8443"
                     attester = "0x00112233445566778899aabbccddeeff00112233"
+                    calendar { genesis_secs = 0 }
                 } }"#,
             )
             .expect("the overlay is valid HOCON")

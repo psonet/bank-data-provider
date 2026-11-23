@@ -446,6 +446,8 @@ mod tests {
             max_deviation_bps: 500,
             reference_mode: bdp_sync_prover::manifest::ReferenceMode::Warn,
             lookback_days: 10,
+            fingerprint_genesis_secs: 1_767_225_600,
+            fingerprint_day_secs: 86_400,
         }
     }
 

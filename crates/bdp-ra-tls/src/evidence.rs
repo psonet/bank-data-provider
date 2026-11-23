@@ -22,6 +22,8 @@
 //! u32  max_deviation_bps
 //! u8   reference_mode
 //! u32  lookback_days
+//! u64  fingerprint_genesis_secs                  (manifest schema 8, RFC-0020)
+//! u32  fingerprint_day_secs
 //! ```
 
 use bdp_sync_prover::attestation::EnclaveType;
@@ -35,8 +37,9 @@ use crate::RaTlsError;
 
 /// Version of the evidence encoding.
 /// Bumped whenever the body changes (3: manifest schema 6, no `fs_committee`;
-/// 4: manifest schema 7, the rate service and the reference policy).
-pub const EVIDENCE_VERSION: u8 = 4;
+/// 4: manifest schema 7, the rate service and the reference policy;
+/// 5: manifest schema 8, the fingerprint epoch calendar).
+pub const EVIDENCE_VERSION: u8 = 5;
 
 /// Attestation evidence carried in a certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +106,8 @@ impl Evidence {
         out.extend_from_slice(&m.max_deviation_bps.to_le_bytes());
         out.push(m.reference_mode.as_byte());
         out.extend_from_slice(&m.lookback_days.to_le_bytes());
+        out.extend_from_slice(&m.fingerprint_genesis_secs.to_le_bytes());
+        out.extend_from_slice(&m.fingerprint_day_secs.to_le_bytes());
         out
     }
 
@@ -196,6 +201,8 @@ impl Evidence {
                     .ok_or_else(|| RaTlsError::Evidence(format!("unknown reference mode {b}")))?
             },
             lookback_days: u32::from_le_bytes(r.array::<4>()?),
+            fingerprint_genesis_secs: u64::from_le_bytes(r.array::<8>()?),
+            fingerprint_day_secs: u32::from_le_bytes(r.array::<4>()?),
         };
         if !r.is_at_end() {
             return Err(RaTlsError::Evidence("trailing bytes".into()));
@@ -247,6 +254,8 @@ mod tests {
                 max_deviation_bps: 500,
                 reference_mode: ReferenceMode::Warn,
                 lookback_days: 10,
+                fingerprint_genesis_secs: 1_767_225_600,
+                fingerprint_day_secs: 86_400,
             },
         }
     }

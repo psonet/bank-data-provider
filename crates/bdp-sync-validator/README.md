@@ -17,8 +17,9 @@ pipeline:
   enclave's Ed25519 public key and runtime-manifest digest to the
   measurement.
 - **Runtime manifests and source policy** — the disclosed data source,
-  jurisdiction, upstream CA pins, exchange-rate service and central-bank
-  reference policy (schema 7), judged by a verifier's registry.
+  jurisdiction, upstream CA pins, exchange-rate service, central-bank
+  reference policy and fingerprint epoch calendar (schema 8), judged by a
+  verifier's registry.
 - **Reference evidence** (RFC-0018) — the central-bank rows and
   certificates a sync's rate checks used: the digest under the commitment
   signature, the banks' chains validated at the observation time against
@@ -51,7 +52,7 @@ graph TD
 | `lib.rs` | Commitment proof verification (`verify`) + C FFI (`bdp_verify_proof`) |
 | `signature.rs` | Signing payload construction, Ed25519 verification, id/content hash computation |
 | `attestation.rs` | Report-data binding verification, Local TEE COSE_Sign1 verification |
-| `manifest.rs` | Runtime manifest canonical form (schema 7), digest and `SourcePolicy` |
+| `manifest.rs` | Runtime manifest canonical form (schema 8), digest and `SourcePolicy` |
 | `reference.rs` | RFC-0018: evidence digest, bank chains (`RootSet`, `verify_chain`, `verify_reference_sources`), routes (`verify_reference_route`) |
 | `registry.rs` | The verifier registry document, its validation, merge and derived policies |
 | `error.rs` | `SignatureVerificationError`, `AttestationVerificationError` |

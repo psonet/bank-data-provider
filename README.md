@@ -398,7 +398,9 @@ Each `TransactionChange` is independently verifiable. The client can:
    jurisdiction and the upstream to be pinned to a CA the verifier lists.
    Since schema 7 it also discloses the exchange-rate service and its CA
    pins, and the central-bank reference policy — enabled sources with
-   their hosts, tolerance, mode (RFC-0018).
+   their hosts, tolerance, mode (RFC-0018). Since schema 8 it discloses
+   the fingerprint service's epoch calendar, which a policy can pin
+   (RFC-0020).
 8. **Recompute the reference rates** -- a converted change names the
    central-bank rows its rate was checked against (`reference_route`,
    indices into the commitment's `reference_evidence`), whose canonical
