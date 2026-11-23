@@ -151,24 +151,8 @@ Plaid cursor no longer leaves the enclave: it is part of the account's
 state in `plaid_sync`, stored under the client cursor that issued it
 (RFC-0020).
 
-A cursor of the earlier format is accepted for one sync; its Plaid cursor is
-ignored and the account's stream is drained from its start:
-
-```text
-base58( scope_hash_8bytes || worldwide_day_4bytes || plaid_cursor_utf8 || hmac_tag_16bytes )
-```
-
-- **scope_hash** (u64 LE): HMAC-SHA256 of `consent_id || "|" || account_id`,
-  truncated to 8 bytes
-- **worldwide_day** (u32 LE): the `YYYYMMDD` day of the sync that issued the
-  cursor; a request must name a later one (RFC-0019 B3)
-- **plaid_cursor**: raw Plaid `/transactions/sync` cursor as UTF-8; empty
-  for the beginning of the changelog. A first sync that held back everything
-  it read before Plaid gave it a cursor writes its start bound here instead
-  (`0x00 || start_secs (i64 LE) || start_nanos (u32 LE)`), and the next sync
-  filters by it
-- **hmac_tag**: truncated HMAC-SHA256 (16 bytes) under the cursor key the
-  enclave derives at boot
+A cursor of the earlier format, which carried the Plaid cursor, is refused
+as invalid: an account synced with one starts again from a start date.
 
 Full consent_id/account_id strings are NOT stored in the cursor — only
 their hash. Scope validation recomputes the hash at the call site.

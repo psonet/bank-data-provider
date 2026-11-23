@@ -260,8 +260,7 @@ exist only inside the enclave.
 - **A lost state.** A sync that finds no state does not deliver a change
   Plaid made since the last sync to a transaction the submitter already
   received, nor a transaction Plaid reported in that time that settled at
-  or before the last window's end. The transition below has the same
-  window, counted from the last window's end.
+  or before the last window's end.
 
 ## Stages
 
@@ -282,36 +281,25 @@ exist only inside the enclave.
 - `account_id` on `/transactions/sync`.
 - `apply` and `reduce` replace the cursor re-positioning in
   `PlaidDateRangeFilter`.
-- The cursor without the Plaid cursor, and the transition.
+- The cursor without the Plaid cursor.
 - Metrics: drained pages, mutation restarts, held and released changes.
 
 ## Compatibility
 
-A cursor in the field carries an Item-wide Plaid cursor or a first sync's
-start bound, under the current Plaid labels, and no window end. It is
-accepted for one sync:
-
-1. It is authenticated, and its scope and day are checked as today.
-2. Its Plaid cursor is ignored: a filtered stream must start from no
-   cursor.
-3. The account's stream is drained from the start.
-4. A cursor with a start bound delivered nothing yet, so the sync is a
-   first sync from that bound.
-5. Otherwise `consumed_till` is 10:00Z of the day it carries, the earliest
-   end B2 allows for that day. `added` entries settled at or before it were
-   delivered before, or fell before the chain's first window, and are
-   dropped. A bound taken from the request instead would drop the days a
-   submitter skipped (RFC-0019 C3). An entry between that bound and the
-   real end is delivered again, and the commitment proves a re-delivered
-   `Added` for a key it holds as `Modified`.
-6. The outgoing cursor has the new format.
+A cursor issued before this change carries an Item-wide Plaid cursor or a
+first sync's start bound, and no window end. It is refused as invalid. A
+filtered stream cannot continue from an Item-wide cursor, and rebuilding
+an account's state from a fresh stream would lose every removal and change
+Plaid made to a transaction the submitter already received. A deployment
+that upgrades across this change clears its sync stores, so every account
+starts again from a start date.
 
 ## Resolved Questions
 
 1. **Removing the predecessor state.** The next sync deletes it. Leaving it
    to the TTL would keep more held data at rest.
-2. **The transition.** Old cursors are accepted once; submitters keep their
-   chains.
+2. **The transition.** Old cursors are refused and the sync stores are
+   cleared on upgrade: accepting them once would lose removals.
 3. **`name` at rest.** It stays. It is the most personal held field, but it
    is in the gRPC response and in the content hash, so dropping it changes
    every leaf value and needs its own RFC.

@@ -36,11 +36,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use bdp_integration::error::DomainError;
-use bdp_integration::transaction::Cursor;
-use bdp_integration::worldwide_day::local_day_ends;
-use bdp_sync_adapter::cursor::{ensure_later_day, CursorKeys, PlaidCursor, TAG_SIZE};
-
-use crate::sync_state::Lower;
+use bdp_sync_adapter::cursor::{ensure_later_day, CursorKeys, TAG_SIZE};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -222,69 +218,6 @@ impl PlaidCursorState {
     /// cursor's (RFC-0019 B3).
     pub fn ensure_before(&self, consent_id: &str, request_day: u64) -> Result<(), DomainError> {
         ensure_later_day(consent_id, self.worldwide_day, request_day)
-    }
-}
-
-/// A request's cursor: the date filter's own ([`PlaidCursor`]), or one in
-/// the format above, accepted for one sync (RFC-0020 "Compatibility").
-#[derive(Debug, Clone)]
-pub(crate) enum IncomingCursor {
-    Current(PlaidCursor),
-    Legacy(PlaidCursorState),
-}
-
-impl IncomingCursor {
-    /// Decode and authenticate `encoded` in either format.
-    pub(crate) fn decode(encoded: &Cursor, keys: &CursorKeys) -> Result<Self, DomainError> {
-        match PlaidCursor::decode(encoded, keys) {
-            Ok(cursor) => Ok(Self::Current(cursor)),
-            Err(_) => PlaidCursorState::decode(encoded, keys).map(Self::Legacy),
-        }
-    }
-
-    pub(crate) fn validate_scope(&self, consent_id: &str, account_id: &str) -> bool {
-        match self {
-            Self::Current(cursor) => cursor.validate_scope(consent_id, account_id),
-            Self::Legacy(cursor) => cursor.validate_scope(consent_id, account_id),
-        }
-    }
-
-    /// Refuse a request of `consent_id` whose day is not later than this
-    /// cursor's (RFC-0019 B3).
-    pub(crate) fn ensure_before(
-        &self,
-        consent_id: &str,
-        request_day: u64,
-    ) -> Result<(), DomainError> {
-        match self {
-            Self::Current(cursor) => cursor.ensure_before(consent_id, request_day),
-            Self::Legacy(cursor) => cursor.ensure_before(consent_id, request_day),
-        }
-    }
-
-    /// The lower bound of a sync that finds no state under this cursor. An
-    /// earlier-format cursor carries no window end: the earliest its day allows.
-    pub(crate) fn fresh_lower(&self) -> Result<Lower, DomainError> {
-        match self {
-            Self::Current(cursor) => Ok(Lower::Delivered(cursor.end_timestamp)),
-            Self::Legacy(PlaidCursorState {
-                start_bound: Some(start),
-                ..
-            }) => Ok(Lower::Start(*start)),
-            Self::Legacy(cursor) => local_day_ends(u64::from(cursor.worldwide_day))
-                .map(|(earliest, _)| Lower::Delivered(earliest))
-                .ok_or_else(|| DomainError::InvalidCursor {
-                    message: "cursor day is not a date".into(),
-                }),
-        }
-    }
-
-    /// The sequence of the cursor a sync from this one issues.
-    pub(crate) fn next_sequence(&self) -> u32 {
-        match self {
-            Self::Current(cursor) => cursor.sequence.saturating_add(1),
-            Self::Legacy(_) => 1,
-        }
     }
 }
 
@@ -506,89 +439,5 @@ mod tests {
         let hash1 = compute_scope_hash("ab", "cd");
         let hash2 = compute_scope_hash("a", "bcd");
         assert_ne!(hash1, hash2, "separator should prevent ambiguous splits");
-    }
-
-    fn window_end() -> DateTime<Utc> {
-        DateTime::from_timestamp(1_789_100_000, 0).unwrap()
-    }
-
-    fn v2(sequence: u32) -> String {
-        PlaidCursor::new_from_consent("c-1", "a-1", None, window_end(), sequence, DAY)
-            .encode(&test_keys())
-            .unwrap()
-    }
-
-    fn legacy(plaid_cursor: &str) -> String {
-        PlaidCursorState::new_from_consent(plaid_cursor.into(), "c-1", "a-1", DAY)
-            .encode(&test_keys())
-            .unwrap()
-    }
-
-    #[test]
-    fn a_v2_cursor_decodes_as_current() {
-        let cursor = IncomingCursor::decode(&v2(7), &test_keys()).unwrap();
-
-        assert!(matches!(cursor, IncomingCursor::Current(_)));
-        assert!(cursor.validate_scope("c-1", "a-1"));
-        assert!(!cursor.validate_scope("c-1", "a-2"));
-        assert_eq!(cursor.next_sequence(), 8);
-        assert_eq!(
-            cursor.fresh_lower().unwrap(),
-            Lower::Delivered(window_end())
-        );
-    }
-
-    #[test]
-    fn a_legacy_cursor_decodes_as_legacy() {
-        let start = DateTime::from_timestamp(1_789_000_000, 0).unwrap();
-        let from_start = PlaidCursorState::from_start(start, "c-1", "a-1", DAY)
-            .encode(&test_keys())
-            .unwrap();
-        let earliest_end = DateTime::parse_from_rfc3339("2026-09-10T10:00:00Z")
-            .unwrap()
-            .to_utc();
-        for (encoded, lower) in [
-            (legacy("item-wide-cursor"), Lower::Delivered(earliest_end)),
-            (from_start, Lower::Start(start)),
-        ] {
-            let cursor = IncomingCursor::decode(&encoded, &test_keys()).unwrap();
-
-            assert!(matches!(cursor, IncomingCursor::Legacy(_)));
-            assert!(cursor.validate_scope("c-1", "a-1"));
-            assert_eq!(cursor.next_sequence(), 1);
-            assert_eq!(cursor.fresh_lower().unwrap(), lower);
-        }
-    }
-
-    #[test]
-    fn a_tampered_cursor_is_invalid() {
-        for encoded in [v2(1), legacy("p")] {
-            let mut bytes = b58::decode(&encoded).unwrap();
-            bytes[0] ^= 1;
-
-            let err = IncomingCursor::decode(&b58::encode(&bytes), &test_keys()).unwrap_err();
-
-            assert!(matches!(err, DomainError::InvalidCursor { .. }), "{err:?}");
-        }
-    }
-
-    #[test]
-    fn a_legacy_cursor_never_verifies_as_v2() {
-        let encoded = legacy(&"x".repeat(20));
-        assert_eq!(b58::decode(&encoded).unwrap().len(), 48, "the v2 size");
-
-        let cursor = IncomingCursor::decode(&encoded, &test_keys()).unwrap();
-
-        assert!(matches!(cursor, IncomingCursor::Legacy(_)));
-    }
-
-    #[test]
-    fn either_format_needs_a_later_request_day() {
-        for encoded in [v2(1), legacy("p")] {
-            let cursor = IncomingCursor::decode(&encoded, &test_keys()).unwrap();
-
-            assert!(cursor.ensure_before("c-1", u64::from(DAY)).is_err());
-            assert!(cursor.ensure_before("c-1", u64::from(DAY) + 1).is_ok());
-        }
     }
 }

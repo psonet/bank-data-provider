@@ -21,7 +21,6 @@ use bdp_sync_adapter::cursor::{cursor_day, CursorKeys, PlaidCursor};
 use crate::client::{
     PlaidClient, PlaidError, PlaidTransaction, TransactionsSyncResponse, TransactionsUpdateStatus,
 };
-use crate::cursor::IncomingCursor;
 use crate::integration::{plaid_to_domain, plaid_transaction_to_domain};
 use crate::sync_state::{
     apply, reduce, AccountSyncState, Event, Held, Lower, Released, StoredTransaction, Window,
@@ -270,32 +269,26 @@ async fn start_drain<PS: PlaidSyncStore>(
             1,
         ),
         Some(encoded) => {
-            let cursor = IncomingCursor::decode(encoded, cursor_keys)?;
+            let cursor = PlaidCursor::decode(encoded, cursor_keys)?;
             if !cursor.validate_scope(consent_id, account_id) {
                 return Err(DomainError::InvalidCursor {
                     message: "Cursor scope does not match request (consent_id/account_id)".into(),
                 });
             }
             cursor.ensure_before(consent_id, worldwide_day)?;
-            let stored = match cursor {
-                IncomingCursor::Current(_) => {
-                    let stored = sync_store.load(consent_id, account_id, encoded).await?;
-                    if stored.is_none() {
-                        warn!(
-                            consent_id,
-                            account_id,
-                            "No Plaid sync state under the cursor; draining the account's stream from its start",
-                        );
-                    }
-                    stored
-                }
-                IncomingCursor::Legacy(_) => None,
-            };
+            let stored = sync_store.load(consent_id, account_id, encoded).await?;
+            if stored.is_none() {
+                warn!(
+                    consent_id,
+                    account_id,
+                    "No Plaid sync state under the cursor; draining the account's stream from its start",
+                );
+            }
             let lower = match stored {
                 Some(_) => Lower::Unbounded,
-                None => cursor.fresh_lower()?,
+                None => Lower::Delivered(cursor.end_timestamp),
             };
-            (stored, lower, cursor.next_sequence())
+            (stored, lower, cursor.sequence.saturating_add(1))
         }
     };
     let day = cursor_day(worldwide_day)?;
@@ -941,92 +934,6 @@ mod tests {
     // -- Cursors without a state -----------------------------------------
 
     #[tokio::test]
-    async fn a_legacy_cursor_is_accepted_once() {
-        let h = harness().await;
-        plaid(
-            None,
-            page(
-                vec![
-                    tx("delivered", "2026-09-07"),
-                    tx("skipped-day", "2026-09-08"),
-                    tx("today", "2026-09-10"),
-                ],
-                "p1",
-                false,
-            ),
-        )
-        .expect(1)
-        .mount(&h.server)
-        .await;
-        let legacy = PlaidCursorState::new_from_consent(
-            "item-wide".into(),
-            "consent-1",
-            "acct-1",
-            20_260_907,
-        )
-        .encode(&test_keys())
-        .unwrap();
-        let request = SyncRequest {
-            after: After::Cursor(legacy),
-            end: end(),
-            day: DAY,
-            bank: "bic:AAAABBCC",
-        };
-
-        let (changes, cursor) = sync(&h, request).await.unwrap();
-
-        assert_eq!(ids(&changes), ["added skipped-day", "added today"]);
-        assert_eq!(outcome(&h, "already_delivered"), 1);
-        assert_eq!(
-            PlaidCursor::decode(&cursor, &test_keys()).unwrap().sequence,
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn a_legacy_start_bound_cursor_delivers_from_its_start() {
-        let h = harness().await;
-        plaid(
-            None,
-            page(
-                vec![
-                    tx("before-start", "2026-09-08"),
-                    plaid_tx(
-                        "first-day",
-                        "acct-1",
-                        "2026-09-09",
-                        Some("2026-09-09T05:00:00Z"),
-                    ),
-                    tx("today", "2026-09-10"),
-                ],
-                "p1",
-                false,
-            ),
-        )
-        .mount(&h.server)
-        .await;
-        let legacy = PlaidCursorState::from_start(
-            at("2026-09-09T00:00:00Z"),
-            "consent-1",
-            "acct-1",
-            20_260_909,
-        )
-        .encode(&test_keys())
-        .unwrap();
-        let request = SyncRequest {
-            after: After::Cursor(legacy),
-            end: end(),
-            day: DAY,
-            bank: "bic:AAAABBCC",
-        };
-
-        let (changes, _) = sync(&h, request).await.unwrap();
-
-        assert_eq!(ids(&changes), ["added first-day", "added today"]);
-        assert_eq!(outcome(&h, "pre_start"), 1);
-    }
-
-    #[tokio::test]
     async fn a_missing_state_drains_a_fresh_stream() {
         let h = harness().await;
         plaid(
@@ -1097,8 +1004,8 @@ mod tests {
 
     // -- Refusals ----------------------------------------------------------
 
-    /// RFC-0019 B3, in either cursor format; nothing listens at the Plaid
-    /// address, so a refusal comes before any call.
+    /// RFC-0019 B3; nothing listens at the Plaid address, so a refusal comes
+    /// before any call.
     #[tokio::test]
     async fn a_cursor_is_checked_before_anything_is_fetched() {
         let backend = InMemoryBackend::open(&[NamespaceConfig::new("plaid_sync")]);
@@ -1113,41 +1020,38 @@ mod tests {
                 .encode(&test_keys())
                 .unwrap()
         };
-        let legacy = |account: &str, day: u32| {
-            PlaidCursorState::new_from_consent("c".into(), "consent-1", account, day)
+        let earlier_format =
+            PlaidCursorState::new_from_consent("c".into(), "consent-1", "acct-1", 20_260_909)
                 .encode(&test_keys())
-                .unwrap()
-        };
+                .unwrap();
         let request = |cursor: String, day: u64| SyncRequest {
             after: After::Cursor(cursor),
             end: end(),
             day,
             bank: "bic:AAAABBCC",
         };
-        for issued in [v2("acct-1", 20_260_910), legacy("acct-1", 20_260_910)] {
-            for day in [20_260_910, 20_260_909] {
-                let r = request(issued.clone(), day);
-                let info = FilterBatchInfo::try_from_after(r.after.clone()).unwrap();
-                let err = filter
-                    .load_changes("consent-1", "acct-1", "token", options(info, &r))
-                    .await
-                    .expect_err("refused");
-                assert!(
-                    matches!(
-                        err,
-                        DomainError::WorldwideDayNotAfterCursor {
-                            cursor_day: 20_260_910,
-                            requested_day,
-                            ..
-                        } if u64::from(requested_day) == day
-                    ),
-                    "{err}"
-                );
-            }
+        for day in [20_260_910, 20_260_909] {
+            let r = request(v2("acct-1", 20_260_910), day);
+            let info = FilterBatchInfo::try_from_after(r.after.clone()).unwrap();
+            let err = filter
+                .load_changes("consent-1", "acct-1", "token", options(info, &r))
+                .await
+                .expect_err("refused");
+            assert!(
+                matches!(
+                    err,
+                    DomainError::WorldwideDayNotAfterCursor {
+                        cursor_day: 20_260_910,
+                        requested_day,
+                        ..
+                    } if u64::from(requested_day) == day
+                ),
+                "{err}"
+            );
         }
         for cursor in [
             v2("acct-2", 20_260_909),
-            legacy("acct-2", 20_260_909),
+            earlier_format,
             "!!!not-valid-base58!!!".to_string(),
         ] {
             let r = request(cursor, DAY);
