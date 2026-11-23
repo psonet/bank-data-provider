@@ -25,8 +25,12 @@
 //! - [`registration`] — the SRA attester key's certification of the enclave
 //!   key (`DeploymentRegistration`, `AttesterKey`, design §2.2).
 //! - [`enclave`] — `EnclaveOperations` trait and `EnclaveError`.
-//! - [`request_signer`] — the enclave's signatures over the claim pages and
-//!   seal proposals it sends the deduplication service (`RequestSigner`).
+//! - [`request_signer`] — the enclave's signatures over the evaluate pages,
+//!   fingerprint claims and seal proposals it sends the deduplication
+//!   service (`RequestSigner`).
+//! - [`oprf`] — the client half of the fingerprint OPRF (RFC-0020): hash a
+//!   record's canonical preimage to the curve, blind it, and unblind and
+//!   finalize the service's evaluation into the fingerprint.
 //! - [`seal`] — the committee's seal of one claim pool, verified in the
 //!   enclave; [`settlement`] — the one signature over a sync's seals.
 //! - [`signing`] — per-change signing (`SignedChange`, `signing_payload`,
@@ -44,6 +48,7 @@ pub mod enclave;
 pub mod fold;
 pub mod identity;
 pub mod manifest;
+pub mod oprf;
 pub mod prover;
 pub mod registration;
 pub mod request_signer;

@@ -47,12 +47,12 @@ const DEDUP_LEAF_DST: &[u8] = b"PSO-FP-v1-DEDUP-LEAF";
 /// the field modulus whatever the bytes are.
 const LIMB: usize = 16;
 
-/// `Fr(SHA-256(DEDUP_LEAF_DST)[0..31])` — the fixed leaf domain tag.
+/// `Fr(SHA-256(dst)[0..31])` — the domain tag a hash is made under.
 ///
 /// 31 bytes, not 32: the truncation is what guarantees the tag is below the
 /// modulus without a reduction that could differ between implementations.
-fn domain_tag() -> Fr {
-    Fr::from_be_bytes_mod_order(&Sha256::digest(DEDUP_LEAF_DST)[0..31])
+fn domain_tag(dst: &[u8]) -> Fr {
+    Fr::from_be_bytes_mod_order(&Sha256::digest(dst)[0..31])
 }
 
 /// A field element from big-endian bytes, reduced modulo the field.
@@ -70,22 +70,39 @@ fn field_to_be32(f: &Fr) -> [u8; 32] {
     out
 }
 
+/// `Poseidon2(domain_tag(dst), limbs…)`, each limb a big-endian value
+/// reduced modulo the field.
+fn tagged_hash(dst: &[u8], limbs: &[&[u8]]) -> Fr {
+    let inputs: Vec<Fr> = std::iter::once(domain_tag(dst))
+        .chain(limbs.iter().map(|limb| field_of(limb)))
+        .collect();
+    Poseidon2::new()
+        .hash(&inputs)
+        // The sponge is total for a fixed arity, so there is no input a
+        // caller could get wrong; the service says the same at the same
+        // calls.
+        .expect("poseidon2 over a fixed number of field elements is infallible")
+}
+
+/// [`tagged_hash`] as 32 bytes big-endian: the service's `H2`, which
+/// finalizes an unblinded OPRF point into a fingerprint
+/// ([`crate::oprf`]) with this module's Poseidon2 instance.
+pub(crate) fn tagged_hash_bytes(dst: &[u8], limbs: &[&[u8]]) -> [u8; 32] {
+    field_to_be32(&tagged_hash(dst, limbs))
+}
+
 /// The leaf one won record contributes: `Poseidon2(domain, f_hi, f_lo, ctx_hi,
 /// ctx_lo)`.
 fn leaf(fingerprint: &[u8; 32], ctx: &[u8; 32]) -> Fr {
-    let inputs = [
-        domain_tag(),
-        field_of(&fingerprint[..LIMB]),
-        field_of(&fingerprint[LIMB..]),
-        field_of(&ctx[..LIMB]),
-        field_of(&ctx[LIMB..]),
-    ];
-    Poseidon2::new()
-        .hash(&inputs)
-        // The sponge is total for a fixed arity of five, so there is no input
-        // a caller could get wrong; the service's own accumulator says the
-        // same at the same call.
-        .expect("poseidon2 over five field elements is infallible")
+    tagged_hash(
+        DEDUP_LEAF_DST,
+        &[
+            &fingerprint[..LIMB],
+            &fingerprint[LIMB..],
+            &ctx[..LIMB],
+            &ctx[LIMB..],
+        ],
+    )
 }
 
 /// The fold of a batch's won fingerprints, accumulated one record at a time.
