@@ -185,7 +185,10 @@ record's blinded point, and the claim pool its fingerprint is recorded in —
 so both values
 are the network's and are disclosed in the runtime manifest
 (`fingerprint_genesis_secs`, `fingerprint_day_secs`); a verifier's policy
-can name the calendar and refuse any other. `genesis_secs` has no default
+can name the calendar and refuse any other. `genesis_secs` is the service's `dedup.genesis_secs`, and `day_secs` is
+the service's `dedup.epoch_len_secs` divided by 7, since an epoch is seven
+calendar days: `epoch_len_secs` itself is not the value to write here.
+`genesis_secs` has no default
 because a wrong one fails silently: the fingerprints deduplicate against
 nothing. `day_secs` is 86 400 except on a test cluster that compresses the
 calendar.

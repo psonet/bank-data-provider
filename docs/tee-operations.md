@@ -1141,7 +1141,7 @@ Verification order, as the CLI does it and as a consumer should:
    `exchange_rate_pins`), which the CLI prints and no policy field judges
    yet. It discloses the fingerprint epoch calendar
    (`fingerprint_genesis_secs`, `fingerprint_day_secs`; RFC-0020), which
-   the CLI prints and a policy with `fingerprint_calendar` set holds to
+   the CLI prints and a registry with `fingerprint_calendar` set holds to
    the network's: a deployment on another calendar computes fingerprints
    that deduplicate against nothing.
 7. **Continuity.** Keep the last `(sequence, commitment_root)` accepted
@@ -1202,6 +1202,7 @@ document rather than a set of flags (RFC-0013):
   "max_accepted_deviation_bps": 500,
   "require_reference_check": true,
   "require_refuse_mode": false,
+  "fingerprint_calendar": { "genesis_secs": 1767225600, "day_secs": 86400 },
   "release_signers": [ { "public_key": "5f9c…", "label": "release signing key" } ],
   "amd_crls": [ "-----BEGIN X509 CRL-----…" ],
   "revoked_chip_ids": [],
@@ -1228,6 +1229,7 @@ document rather than a set of flags (RFC-0013):
 | `max_accepted_deviation_bps` | Cap on the reference tolerance a manifest may disclose (RFC-0018). Absent means no cap (`u32::MAX`); the check runs either way. Merging takes the minimum. |
 | `require_reference_check` | Refuse a manifest whose reference check is disabled; implied by `require_production` (RFC-0018). |
 | `require_refuse_mode` | Refuse a manifest in `warn` mode (RFC-0018). Off by default: `refuse` is not the recommended mode until the deviation distribution is known. |
+| `fingerprint_calendar` | The network's fingerprint epoch calendar, `{ "genesis_secs": …, "day_secs": … }` (`day_secs` defaults to 86400): a manifest that discloses another is refused (RFC-0020). Absent means no calendar rule. Merging keeps the first file's that names one. |
 
 `amd_crls`, `revoked_chip_ids`, `revoked_measurements` and
 `local_attestation_keys` are the revocation and trust-root inputs of
@@ -1272,7 +1274,7 @@ made under, and whether that key is the committee's is L2's question
 attestation-registry-1.4.0.json` merges the policy files (lists union,
 floors take the maximum, `max_accepted_deviation_bps` the minimum, the
 booleans if any says so, a `reference_sources` key the host of the first
-file that named it), adds the fragment's signed measurements, and the
+file that named it, `fingerprint_calendar` the first file's that names one), adds the fragment's signed measurements, and the
 flags add to the result. The reference fields are policy fields: a
 fragment cannot add a root, a source or a requirement. Library consumers load the same file with
 `VerifierRegistry::load` and derive `attestation_policy()` and
@@ -1973,6 +1975,11 @@ fingerprint {
 }
 ```
 
+`genesis_secs` is the service's `dedup.genesis_secs`. `day_secs` is the
+service's `dedup.epoch_len_secs` divided by 7 — an epoch is seven calendar
+days — so a service on the default `epoch_len_secs = 604800` is `day_secs =
+86400`; `epoch_len_secs` itself is not the value to write here.
+
 The enclave derives each record's key epoch from it: the epoch whose key
 evaluates the record's blinded point, and the claim pool its fingerprint is
 recorded in. A deployment on another calendar than the service's starts and
@@ -2000,9 +2007,12 @@ fingerprint. No field of a transaction is in either — not the bank
 identifier, the amount or the settlement instant — so a service operator, or
 a host on a plaintext link (`fingerprint.tls_enabled = false`), sees how
 many records of which epoch a page holds, their ids and their fingerprints,
-and nothing else. The service has to serve both RPCs; one that answers
-`unimplemented` leaves every page without fingerprints
-(`fingerprint_pages_total{outcome="unimplemented"}`).
+and nothing else. The service has to serve both RPCs. Against one that
+does not — a release that answers `unimplemented` — every sync with records
+to fingerprint fails with `UNAVAILABLE`
+(`fingerprint_pages_total{outcome="unimplemented"}`) and is retried until
+the service is upgraded; no record is delivered without its fingerprint for
+it.
 
 The bank-identifier scheme a deployment emits is part of every fingerprint,
 and the enclave puts it there itself: the service sees no identifier it

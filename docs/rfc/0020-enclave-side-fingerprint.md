@@ -94,7 +94,8 @@ service refuses returns no points; a claim it refuses records nothing.
 `fp-canonical` crate, taken through `fp-client` with
 `default-features = false`: the generated clients, the canonical preimage,
 the calendar and the signed-message layouts, without the committee's
-cryptography. The vendored IDL goes; the dependency is pinned by tag.
+cryptography. The vendored IDL goes; the dependency is a git dependency
+pinned to a commit.
 
 **The key epoch.** `pool_epoch = calendar.epoch_of(settlement instant)`,
 where the calendar is the deployment's `(genesis_secs, day_secs)`. The
@@ -129,6 +130,8 @@ are from `ComputeBatchFingerprint`'s today.
 | `EpochRefusal.AHEAD` on either call | the sync fails with `UNAVAILABLE` |
 | a malformed, non-subgroup or short evaluation | retryable, as an incomplete answer |
 | a claim answer that misses an item or names one twice | retryable, as an incomplete answer |
+| `UNIMPLEMENTED` on either call (a service that does not serve it) | the sync fails with `UNAVAILABLE` |
+| any other status the service refuses a request with on its merits | every record of that epoch: `SERVICE_ERROR`; the page's other epochs keep their answers |
 
 An evaluation is not a claim: a sync that fails between the two calls has
 recorded nothing, and its retry blinds again.

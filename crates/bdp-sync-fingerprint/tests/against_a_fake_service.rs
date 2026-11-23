@@ -218,6 +218,9 @@ struct FakeFs {
     /// How many more claim answers leave `omitted` out; after that they are
     /// whole.
     incomplete_answers: Arc<AtomicU32>,
+    /// The status the service answers evaluations with instead of
+    /// evaluating: every epoch's (`None`) or one epoch's.
+    evaluation_status: Option<(Option<u32>, Code)>,
     /// What is wrong with the evaluations the service answers, if anything.
     bad_evaluation: Option<BadEvaluation>,
     /// How many more evaluations are bad; after that they are whole.
@@ -254,6 +257,7 @@ impl Default for FakeFs {
             refused_epochs: HashMap::new(),
             omitted: HashSet::new(),
             incomplete_answers: Arc::new(AtomicU32::new(u32::MAX)),
+            evaluation_status: None,
             bad_evaluation: None,
             bad_evaluations: Arc::new(AtomicU32::new(u32::MAX)),
             phantom_claim: None,
@@ -312,6 +316,15 @@ impl FakeFs {
     fn omitting_once(self, id: &str) -> Self {
         self.incomplete_answers.store(1, Ordering::SeqCst);
         self.omitting(id)
+    }
+
+    /// Answer evaluations with the status `code`: those of `epoch`, or
+    /// every one.
+    fn answering_evaluations(self, epoch: Option<u32>, code: Code) -> Self {
+        Self {
+            evaluation_status: Some((epoch, code)),
+            ..self
+        }
     }
 
     /// Answer every evaluation `bad`.
@@ -526,6 +539,11 @@ impl EvaluationService for FakeFs {
             .expect("lock poisoned")
             .push(req.clone());
 
+        if let Some((epoch, code)) = self.evaluation_status {
+            if epoch.is_none_or(|epoch| epoch == req.fs_epoch) {
+                return Err(Status::new(code, "the stand-in answers this status"));
+            }
+        }
         if let Some(refusal) = self.refusal_of(Call::Evaluate, req.fs_epoch) {
             return Ok(Response::new(EvaluateBlindedResponse {
                 evaluated: Vec::new(),
@@ -1456,6 +1474,91 @@ async fn an_epoch_ahead_fails_the_request_for_a_retry() {
             "{call:?}"
         );
     }
+}
+
+/// A fingerprint service of a release that does not serve the blinded path
+/// answers `UNIMPLEMENTED`. That is a deployment order, not a verdict on the
+/// records: the sync fails as unavailable and is retried until the service
+/// is upgraded, and nothing is delivered without a fingerprint.
+#[tokio::test]
+async fn a_service_without_the_blinded_path_fails_the_request_for_a_retry() {
+    let fake = FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST)
+        .answering_evaluations(None, Code::Unimplemented);
+    let metrics = Arc::new(Metrics::new());
+    let stage = stage_against(
+        &fake,
+        vec![vec![spending("t1"), spending_late("t2")]],
+        &metrics,
+    )
+    .await;
+
+    let result = stage
+        .load_changes("consent-1", "account-1", "token", options())
+        .await;
+    let Err(DomainError::TemporarilyUnavailable { message }) = result else {
+        panic!("expected TemporarilyUnavailable, got {:?}", result.err())
+    };
+    assert!(message.contains("unimplemented"), "{message}");
+    assert_eq!(pages_counted(&metrics, "unimplemented"), 1);
+    assert_eq!(
+        fake.evaluations().len(),
+        1,
+        "the request fails at the first epoch"
+    );
+    assert!(fake.claims().is_empty(), "nothing was claimed");
+}
+
+/// RFC-0020: each key epoch of a page is a request of its own. One the
+/// service refuses on its merits costs that epoch's records their
+/// fingerprints and no other's: the page is served, the other epoch's
+/// records are fingerprinted and claimed, and their pool can be sealed.
+#[tokio::test]
+async fn a_permanent_fault_of_one_epoch_leaves_the_other_epoch_claimed() {
+    let fake = FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST)
+        .answering_evaluations(Some(EPOCH), Code::PermissionDenied);
+    let page = vec![spending("t1"), spending_late("t2"), spending("t3")];
+    let metrics = Arc::new(Metrics::new());
+    let stage = stage_against(&fake, vec![page.clone()], &metrics).await;
+
+    let batch = stage
+        .load_changes("consent-1", "account-1", "token", options())
+        .await
+        .expect("a permanent fault serves the page");
+
+    let claims: Vec<_> = batch
+        .changes
+        .iter()
+        .map(|c| {
+            c.claim
+                .as_ref()
+                .map(|c| c.fingerprint.into_bytes())
+                .map_err(|e| *e)
+        })
+        .collect();
+    let late = fake.key.fingerprint(&preimage_of(&page[1]));
+    assert_eq!(
+        claims,
+        vec![
+            Err(NotFingerprinted::ServiceError),
+            Ok(late),
+            Err(NotFingerprinted::ServiceError),
+        ],
+    );
+    assert_eq!(
+        fake.evaluations().len(),
+        2,
+        "the failed epoch is asked once, the other is still asked"
+    );
+    let sent = fake.claims();
+    assert_eq!(sent.len(), 1, "only the answered epoch is claimed");
+    assert_eq!(sent[0].fs_epoch, EPOCH + 1);
+    let pool = fake.pool.lock().expect("lock poisoned");
+    assert_eq!(
+        pool.values().cloned().collect::<Vec<_>>(),
+        vec![BTreeSet::from([late])],
+        "the pool holds exactly what the page delivers"
+    );
+    assert_eq!(pages_counted(&metrics, "permission_denied"), 1);
 }
 
 #[tokio::test]

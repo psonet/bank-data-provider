@@ -152,6 +152,8 @@ with each record's own reason.
 | `EPOCH_REFUSAL_AHEAD` on either call | the sync fails with `UNAVAILABLE` |
 | a malformed, non-subgroup or short evaluation | asked again, then the sync fails with `UNAVAILABLE` |
 | a claim answer that misses an item or names one twice | asked again, then the sync fails with `UNAVAILABLE` |
+| `UNIMPLEMENTED` on either call (a service that does not serve it) | the sync fails with `UNAVAILABLE` until the service is upgraded |
+| any other status the service refuses a request with on its merits | every record of that epoch: `SERVICE_ERROR`; the page's other epochs keep their answers |
 
 A key epoch the service refuses as **ahead** of its own
 (`EPOCH_REFUSAL_AHEAD`) is not routine: it fails the sync with

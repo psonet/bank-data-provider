@@ -194,6 +194,12 @@ impl FingerprintError {
             // The service considered the request and refused it on its merits.
             // An identical request gets an identical answer, so repeating it
             // only spends the caller's retry budget.
+            //
+            // `unimplemented` is not among them: it is a service of an older
+            // release that does not serve the call, not a verdict on the
+            // request. Served, a page would lose its records to a deployment
+            // order; retried, the same request succeeds once the service is
+            // upgraded.
             Self::Status { code, .. } => !matches!(
                 *code,
                 "invalid_argument"
@@ -202,7 +208,6 @@ impl FingerprintError {
                     | "permission_denied"
                     | "failed_precondition"
                     | "out_of_range"
-                    | "unimplemented"
                     | "unauthenticated"
             ),
             // A TLS configuration the deployment got wrong will not fix
@@ -245,6 +250,27 @@ mod tests {
                 "x".repeat(512)
             )
         );
+    }
+
+    #[test]
+    fn a_service_that_does_not_serve_the_call_is_retried() {
+        // An older service answers `unimplemented` to an RPC it does not
+        // have; that says nothing about the records, so they are not spent.
+        let older = FingerprintError::Status {
+            code: "unimplemented",
+            message: "unknown method EvaluateBlinded".into(),
+        };
+        assert_eq!(older.label(), "unimplemented");
+        assert!(older.is_retryable());
+        assert!(!older.is_incomplete_answer(), "not asked again inline");
+
+        for refused in ["invalid_argument", "permission_denied", "unauthenticated"] {
+            let err = FingerprintError::Status {
+                code: refused,
+                message: String::new(),
+            };
+            assert!(!err.is_retryable(), "{refused}");
+        }
     }
 
     #[test]
