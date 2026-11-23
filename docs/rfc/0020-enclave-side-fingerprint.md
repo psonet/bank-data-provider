@@ -1,6 +1,6 @@
 # RFC-0020: Enclave-Side Fingerprint — The Service Evaluates Blinded Points
 
-- **Status**: Accepted, in progress
+- **Status**: Implemented
 - **Created**: 2026-11-23
 - **Depends on**: RFC-0008 (runtime manifest), RFC-0015 (batch seal, claim
   pools, enclave-signed requests), RFC-0019 (settlement day, claim refusals)
@@ -174,12 +174,12 @@ enclave itself puts into the preimage.
 `EvaluateBlinded`, `ClaimBatch`, tags `0x18` and `0x19`, and the `fp-client`
 build without the committee's cryptography.
 
-### Stage 2 — Manifest schema 8
+### Stage 2 — Manifest schema 8 — *implemented*
 
 The calendar in `fingerprint.calendar`, in `RuntimeManifest`, in the
 validator's canonical form and policy, and in the RA-TLS evidence.
 
-### Stage 3 — The enclave computes the fingerprint
+### Stage 3 — The enclave computes the fingerprint — *implemented*
 
 The OPRF client half, the two calls, the refusal mapping, the stand-in
 service and the fake-service tests. `ComputeBatchFingerprint`, claim-page

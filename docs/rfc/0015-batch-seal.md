@@ -16,6 +16,13 @@
   or `worldwide_day`), the provider's age filter (replaced by the service's
   per-record refusal) and the adapters' cursor keys. Where this RFC and RFC-0019 differ on those
   points, RFC-0019 holds.
+  [RFC-0020](0020-enclave-side-fingerprint.md) — who computes a record's
+  fingerprint (the enclave: it blinds, the service evaluates, the enclave
+  finalizes), who names its claim pool (the enclave, from the deployment's
+  calendar), and the requests that claim (an evaluate page, tag `0x18`, and
+  a fingerprint claim, tag `0x19`, in place of the claim page, tag `0x16`,
+  and `ComputeBatchFingerprint`). Where this RFC and RFC-0020 differ on
+  those points, RFC-0020 holds.
 
 ## Problem Statement
 
@@ -68,7 +75,8 @@ Two keys, two roles:
   claim page (tag `0x16`) and every seal proposal (tag `0x17`) is signed
   by the enclave (`bdp_seal_codec::request`), and the service accepts one
   only under a key L2 records as an active deployment of the declared
-  attester (Stage 4). The numbers a seal certifies were therefore tallied
+  attester (Stage 4). (RFC-0020 replaces the claim page: the enclave signs
+  an evaluate page, tag `0x18`, and a fingerprint claim, tag `0x19`.) The numbers a seal certifies were therefore tallied
   by measured code, not stated by whoever holds an organisational key.
 
 A settled batch therefore needs **one enclave signature** for the facts and
@@ -297,7 +305,9 @@ reserved.
   key epoch their settlement dates selected, reported per item by
   `ComputeBatchFingerprint` (the service's `ItemFingerprint.fs_epoch`; the
   BDP names it `pool_epoch` throughout, keeping `fs_epoch` for the
-  committee's signing epoch). The tally groups claims by `(ctx, pool_epoch)`,
+  committee's signing epoch). (RFC-0020: the enclave derives the epoch
+  from the deployment's calendar and names it in the requests it sends;
+  `ComputeBatchFingerprint` is not called.) The tally groups claims by `(ctx, pool_epoch)`,
   so a sync whose records settled in two epochs (a provider delivering a
   backlog, any sync crossing a boundary) yields **two batches** under one
   context, each sealed on its own pool's count and fold and each with its
@@ -372,7 +382,9 @@ reserved.
   an epoch boundary yields two batches under one context, each proposed
   against its own pool with its own `seal_id`, and each sealed on its own.
   The BDP holds no calendar, so which pool a record is in is the service's
-  statement, made when the record was claimed (PL-408).
+  statement, made when the record was claimed (PL-408). (RFC-0020 gives the
+  BDP the calendar, disclosed in the runtime manifest: which pool a record
+  is in is the enclave's statement, and the claim names it.)
 - `BatchSeal` aligned; `SettlementPayload` and tag `0x12` in
   `bdp-sync-prover`; `verify_settlement_signature` and `SettlementFields`
   in `bdp-sync-validator`; the prover signs seals handed to it by a
@@ -490,7 +502,10 @@ claim pages were not authenticated at all.
 - **Both writes are signed by the enclave.** A claim page carries
   `page_sig` over `DST ‖ 0x16 ‖ attester ‖ loader_context ‖ u32le(n) ‖ items`
   (the raw values as sent, no normalisation) with `attester` and
-  `enclave_pk`; a seal proposal carries `enclave_sig` over
+  `enclave_pk` (RFC-0020 retires the claim page and its layout: an evaluate
+  page is signed under `0x18` and a fingerprint claim under `0x19`, both
+  laid out by the service's `fp-canonical`, and no transaction value is
+  sent); a seal proposal carries `enclave_sig` over
   `DST ‖ 0x17 ‖ attester ‖ ctx ‖ seal_id ‖ u64le(count) ‖ f_fold ‖ u32le(pool_epoch)`
   with `enclave_pk`. Both layouts live in `bdp_seal_codec::request` and are
   pinned against the fingerprint service's vectors. The service verifies

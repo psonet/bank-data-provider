@@ -5,10 +5,14 @@ cross-provider deduplication fingerprint, computed where the record data
 already is rather than by a downstream consumer re-deriving it from the
 fields on the wire.
 
-It also holds the other half of that exchange: the **batch seal**
+The fingerprint is computed in the enclave (RFC-0020): the fingerprint
+service evaluates blinded points and records the fingerprints the enclave
+computed from them. It is sent no field of a transaction.
+
+The crate also holds the other half of that exchange: the **batch seal**
 (RFC-0015). The stage claims records one page at a time; when the sync
 finishes, `FingerprintSealer` asks the same service to certify what the
-whole batch won. Both requests are signed by the enclave, and neither is
+whole batch won. Every request is signed by the enclave, and none is
 sent until the deployment is registered. The two live together because
 they are one conversation with one service about one batch.
 
@@ -21,6 +25,7 @@ graph TD
     XR["TransactionSyncExchangeRate<br/><i>bdp-sync-exchange-rate</i>"]
     TSC["TransactionSyncCommitment<br/><i>bdp-sync-commitment</i>"]
     CLIENT["FingerprintClient<br/><i>bdp-fingerprint</i>"]
+    OPRF["oprf<br/><i>bdp-sync-prover:<br/>blind, unblind, finalize</i>"]
     FS["Fingerprint Service<br/><i>threshold OPRF, first-claim dedup</i>"]
 
     SEALER["FingerprintSealer<br/><i>bdp-sync-fingerprint</i>"]
@@ -29,9 +34,10 @@ graph TD
     PROVER -->|"one seal per claimed batch"| SEALER
     FP -->|"claims settled records only"| XR
     XR --> TSC
+    FP --> OPRF
     FP --> CLIENT
     SEALER --> CLIENT
-    CLIENT -->|"one call per page"| FS
+    CLIENT -->|"per key epoch of a page:<br/>blinded points, then fingerprints"| FS
 
     style FP fill:#e1f5fe,stroke:#0288d1
 ```
@@ -74,6 +80,35 @@ fingerprint itself is not yet covered by that signature -- binding it belongs
 to the wider attestation and identity work, since it moves the payload for
 every consumer at once.
 
+## The claim path
+
+Per page, the stage:
+
+1. decides which records it claims (`claim::request_for`) and builds each
+   one's canonical preimage with the service's own `fp-canonical`
+   (`FingerprintRequestItem`). A record the preimage cannot hold — a bank
+   identifier that is not scheme-prefixed — is delivered with
+   `UNSUPPORTED_BANK_IDENTIFIER`; it is that record's reason, never the
+   page's failure;
+2. takes each record's key epoch from the deployment's calendar
+   (`fingerprint.calendar`, disclosed in the runtime manifest) and groups the
+   page by epoch, since a request names one epoch;
+3. per epoch, blinds each record's point under a fresh scalar
+   (`bdp_sync_prover::oprf`), signs the page of blinded points and sends it
+   (`EvaluateBlinded`);
+4. unblinds each evaluated point — refusing one that is malformed, outside
+   the prime-order subgroup or the identity — and finalizes it into `F`;
+5. signs and sends the claim of `(item id, F)` pairs into the
+   `(ctx, epoch)` pool (`ClaimBatch`), and reads each record's verdict;
+6. assembles the outcomes back in the page's order.
+
+The service learns how many records each epoch of a page holds, their item
+ids and their fingerprints. A blinding scalar and the point it unblinds are
+drawn and consumed inside one evaluation; neither is logged or stored. An
+evaluation records nothing, so a sync that fails between the two calls has
+claimed nothing, and its retry blinds again and re-claims the same
+fingerprints idempotently.
+
 ## Failure
 
 A **retryable** failure — the service unreachable, its name unresolvable, the
@@ -86,28 +121,42 @@ re-fetch re-derives it and whatever the failed page already claimed comes back a
 an idempotent re-claim. It reaches the consumer as `UNAVAILABLE`, the status a
 retry policy acts on.
 
-A response that leaves a record out or gives it a fingerprint of the wrong
-length fails the request the same way: it may be a service that broke
-mid-answer, and serving it would spend the whole page.
+An incomplete answer — an evaluation that is short or holds something that
+is no point of the group, a claim answer that leaves an item out or names one
+twice — is asked for again within the request, twice at most, an evaluation
+under a fresh blinding. Still incomplete, it fails the request the same way:
+it may be a service that broke mid-answer, and serving it would spend the
+epoch's records.
 
 A **non-retryable** failure — a request the service refused on its merits —
-serves the page, with every record on it reporting `SERVICE_ERROR` as the
-reason it carries no fingerprint. Retrying only repeats it.
+serves the page, with every record of the epoch whose request failed
+reporting `SERVICE_ERROR` as the reason it carries no fingerprint. Retrying
+only repeats it. The page's other epochs are requests of their own and keep
+their answers.
 
 Records that simply cannot be fingerprinted are neither: not settled — no
 settlement date, or not posted yet — settled after the request's
 `end_timestamp` (`FUTURE_DATED`, claimed by a later day's sync), not
-consumption, cancelled, zero-amount, an unknown currency, or — under a
-settlement currency — not settleable, because the exchange-rate stage below
-left the record without an amount. The service adds its own per-record
-refusal of a key epoch past its retention (RFC-0019), reported as
-`SETTLED_TOO_LONG_AGO` while the rest of the page is claimed. Those are
-routine, and the page is served with each record's own reason.
+consumption, cancelled, zero-amount, an unknown currency, a bank identifier
+that is not scheme-prefixed, or — under a settlement currency — not
+settleable, because the exchange-rate stage below left the record without an
+amount. The service adds its own refusal of a key epoch past its retention
+(`EPOCH_REFUSAL_EXPIRED`, RFC-0019), on the evaluation or on the claim:
+every record of that epoch is reported as `SETTLED_TOO_LONG_AGO` while the
+page's other epochs are claimed. Those are routine, and the page is served
+with each record's own reason.
 
-A record the service refuses as in a key epoch **ahead** of its own
-(`CLAIM_REFUSAL_EPOCH_AHEAD`) is not one of them: it fails the sync with
+| The service answers | Outcome |
+|---------------------|---------|
+| `EPOCH_REFUSAL_EXPIRED` on either call | every record of that epoch: `SETTLED_TOO_LONG_AGO` |
+| `EPOCH_REFUSAL_AHEAD` on either call | the sync fails with `UNAVAILABLE` |
+| a malformed, non-subgroup or short evaluation | asked again, then the sync fails with `UNAVAILABLE` |
+| a claim answer that misses an item or names one twice | asked again, then the sync fails with `UNAVAILABLE` |
+
+A key epoch the service refuses as **ahead** of its own
+(`EPOCH_REFUSAL_AHEAD`) is not routine: it fails the sync with
 `UNAVAILABLE`, like a retryable failure. Nothing settled after the request's
-end is sent, that end lies at most the tolerance past the provider's clock,
+end is claimed, that end lies at most the tolerance past the provider's clock,
 and the service is dealt the next epoch's key `rollover_lead_days` ahead, so
 the refusal means the service's applied time lags, not that the record is
 early. Served unclaimed, the record would be lost once the cursor moved past
@@ -117,7 +166,7 @@ it; the retry claims it once the service catches up.
 
 Presence carries one meaning: **this record is in this batch's claim pool.**
 A record the service reports as claimed first by another party is delivered
-with *no* fingerprint, even though the service returned one for it, because
+with *no* fingerprint, even though the enclave computed one for it, because
 it belongs to that party's batch. So a total over the fingerprinted records
 is a total over exactly the records the deduplication network agrees this
 batch won.
@@ -207,18 +256,21 @@ consumer's retry of the same cursor is a new attempt.
 
 ## Authentication, and the unregistered deployment
 
-Every claim page is signed too:
+Every evaluate page and every fingerprint claim is signed too:
 
 ```text
-page_sig = Ed25519( "bdp-enclave-v1" ‖ 0x16 ‖ attester(20) ‖ loader_context(32) ‖ u32le(n)
-                    ‖ for each item: lp(item_id) ‖ lp(bank_identifier) ‖ u32le(currency)
-                                     ‖ u64le(units) ‖ u64le(atto) ‖ u64le(settlement_date)
-                                     ‖ u8(direction) )
+page_sig  = Ed25519( "bdp-enclave-v1" ‖ 0x18 ‖ u64le(l2_chain_id) ‖ attester(20)
+                     ‖ u32le(fs_epoch) ‖ u32le(n) ‖ n × blinded(48) )
+claim_sig = Ed25519( "bdp-enclave-v1" ‖ 0x19 ‖ u64le(l2_chain_id) ‖ attester(20)
+                     ‖ ctx(32) ‖ u32le(fs_epoch) ‖ u32le(n)
+                     ‖ n × ( lp(item_id) ‖ F(32) ) )
 ```
 
-over the values exactly as sent; the client rebuilds the bytes from the
-request it is about to send. A refused page is served without fingerprints
-and its records are spent, and a refused seal delivers its pool unsealed,
+over the values exactly as sent; the layouts are the service's own
+(`fp-canonical`), and the client rebuilds the bytes from the request it is
+about to send. `l2_chain_id` is `fingerprint.l2_chain_id`. Refused records
+are served without fingerprints and are spent, and a refused seal delivers
+its pool unsealed,
 so an **unregistered** deployment — no `tee.deployment_registration_file`,
 or one for another attester than `fingerprint.attester` — sends neither:
 the stage and the seal source fail the sync as `UNAVAILABLE` until the
@@ -243,7 +295,7 @@ needs no signature and streams as before. See `docs/tee-operations.md` §9.
 | `bdp-integration` | `TransactionSyncIntegration`, `TransactionChange`, `DomainError` |
 | `bdp-fingerprint` | The fingerprint-service client, eligibility rules, dedup verdicts and refusals |
 | `bdp-sync-commitment` | `CommitmentChange`, `BatchCommitment` |
-| `bdp-sync-prover` | `ProvedChange` -- the seam that lets this stage sit under the prover; `RequestSigner`, which signs each claim page; `CommitteeSealer` and the fold, for the seal |
+| `bdp-sync-prover` | `ProvedChange` -- the seam that lets this stage sit under the prover; `oprf`, the client half of the fingerprint OPRF; `RequestSigner`, which signs each evaluate page and fingerprint claim; `CommitteeSealer` and the fold, for the seal |
 | `bdp-sync-exchange-rate` | `HasRecord` and `HasSettlement` -- the seams this stage reads the record and its settlement verdict through; `Settlement`, whose amount the claim carries |
 | `bdp-metrics` | Page, record, verdict and latency metrics |
 | `sha2` | Batch-context derivation |
@@ -253,11 +305,22 @@ needs no signature and streams as before. See `docs/tee-operations.md` §9.
 ## Tests
 
 `tests/against_a_fake_service.rs` runs the stage against a stand-in
-fingerprint service over real gRPC: won, idempotent, duplicate and
-unrecognised verdicts; the wire mapping; a three-page batch claiming under one
-context; and a retried batch re-claiming under the context it used before.
+fingerprint service over real gRPC. The stand-in evaluates blinded points
+under one fixed key (`bdp_sync_prover::oprf::stand_in`) and records claims
+in memory, so a delivered fingerprint is checked against the key applied to
+the record's canonical preimage. Covered: won, idempotent, duplicate and
+unrecognised verdicts; that the bytes the service receives hold no
+transaction field; a page spanning two key epochs; an epoch refused as
+expired on the evaluation and on the claim, and as ahead on either; a short,
+garbage or truncated evaluation and a claim answer missing an item, each
+asked for again and then failing the sync; a three-page batch claiming under
+one context; and a retried batch re-claiming the same fingerprints under the
+context it used before, from a fresh blinding.
 
-The stand-in authenticates every page and proposal the way the real service
+`examples/fs_standin.rs` is the same stand-in as a process, for end-to-end
+runs without a committee.
+
+The stand-in authenticates every page, claim and proposal the way the real service
 does — the enclave signature over the bytes it rebuilds, under a key it
 holds as an active deployment of the declared attester. The seal tests take
 the whole path through the prover against it: it checks the count and the

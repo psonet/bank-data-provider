@@ -1952,8 +1952,8 @@ both. A committee key rotation therefore touches no BDP configuration, no
 manifest digest and no registration.
 
 Every deployment proposes a seal for each claimed pool, signed by its
-**enclave** — as is every claim page it sends (RFC-0015 Stage 4). No key is
-configured for it; one optional knob remains:
+**enclave** — as is every evaluation and every claim it sends (RFC-0015
+Stage 4, RFC-0020). No key is configured for it; one optional knob remains:
 
 ```hocon
 fingerprint {
@@ -1973,23 +1973,54 @@ fingerprint {
 }
 ```
 
-It decides which epoch key a record's fingerprint is evaluated under. A
-deployment on another calendar than the service's starts and serves, and
-its fingerprints deduplicate against nothing, so the manifest discloses
-both values (`fingerprint_genesis_secs`, `fingerprint_day_secs`). A missing
-`genesis_secs` or a zero `day_secs` stops the process at startup.
+The enclave derives each record's key epoch from it: the epoch whose key
+evaluates the record's blinded point, and the claim pool its fingerprint is
+recorded in. A deployment on another calendar than the service's starts and
+serves, and its fingerprints deduplicate against nothing, so the manifest
+discloses both values (`fingerprint_genesis_secs`, `fingerprint_day_secs`).
+A missing `genesis_secs` or a zero `day_secs` stops the process at startup.
+
+Every evaluation and claim also names the L2 the deployment is registered
+on, inside the enclave's signature (RFC-0020):
+
+```hocon
+fingerprint {
+  l2_chain_id = 54321                                   # required: the --chain-id the registration was sent with
+}
+```
+
+A missing `l2_chain_id` stops the process at startup. It is not in the
+manifest.
+
+**What the fingerprint service is sent (RFC-0020).** The fingerprint is
+computed in the enclave. Per key epoch of a page the provider makes two
+calls: `EvaluateBlinded`, with one blinded curve point per record, and
+`ClaimBatch`, with the batch context, the epoch and each record's id and
+fingerprint. No field of a transaction is in either — not the bank
+identifier, the amount or the settlement instant — so a service operator, or
+a host on a plaintext link (`fingerprint.tls_enabled = false`), sees how
+many records of which epoch a page holds, their ids and their fingerprints,
+and nothing else. The service has to serve both RPCs; one that answers
+`unimplemented` leaves every page without fingerprints
+(`fingerprint_pages_total{outcome="unimplemented"}`).
+
+The bank-identifier scheme a deployment emits is part of every fingerprint,
+and the enclave puts it there itself: the service sees no identifier it
+could refuse. A scheme the network does not use yields
+fingerprints that deduplicate against nothing, without an error; the
+manifest's `bank_identifier_scheme` is what a verifier's policy holds it to.
 
 The retired `fingerprint.attester_key_file` stops the process at startup
 if it is still set: remove it, and the attester key from the host.
 
-**The fingerprint service must hold the enclave.** It verifies each claim
-page and each proposal under the request's `enclave_pk` and accepts it only
+**The fingerprint service must hold the enclave.** It verifies each
+evaluation, claim and proposal under the request's `enclave_pk` and accepts it only
 if L2's `EnclaveRegistry` holds that key as an active deployment registered
 under the request's `attester` — so the deployment has to be registered
 (section 4) under `fingerprint.attester`, and the registration has to stay
 active (attester active, measurement allowlisted, TCB at the floor, no
 revoked chip). A deployment the service does not hold gets
-`permission denied` on every page: those pages are served without
+`permission denied` on every request: its pages are served without
 fingerprints and their records cannot be claimed again. That is why the
 provider sends nothing until a registration is installed (section 9.5). A
 service that cannot reach L2 answers `unavailable`, which fails the sync
@@ -2040,7 +2071,7 @@ the fixes are different:
   disagreement about the batch's contents, not a transient fault**: the
   same proposal will be refused again, and retrying cannot resolve it.
   Investigate with the cursor (`context` in the log) on both sides —
-  claims finalized after the page was answered, a page answered by a node
+  claims finalized after the claim was answered, a claim answered by a node
   that later lost the record, or two deployments claiming under one
   context. The records themselves are unaffected: they were claimed
   before the seal was proposed and stay claimed.
@@ -2157,7 +2188,7 @@ The enclave key exists only once the deployment has booted, and the
 registration is issued over it, so every deployment starts unregistered at
 least once. Until a registration for `fingerprint.attester` is installed,
 the provider sends **nothing** to the fingerprint service: the service
-would refuse the requests, and a refused page spends its records for good.
+would refuse the requests, and refused records are spent for good.
 It warns at boot (`Deployment is unregistered: no
 tee.deployment_registration_file; nothing is sent to the deduplication
 service …`), and every sync with records to fingerprint fails with
@@ -2324,11 +2355,13 @@ tee {
 **Nothing settled after `end_timestamp` is claimed.** Such a record is
 delivered with `FINGERPRINT_SKIP_REASON_FUTURE_DATED` where it is delivered
 at all, and the adapter keeps it for the next day's sync. How old a record
-may be is the fingerprint service's rule, applied per record by its
-consensus clock: a record whose key epoch is past the service's retention
-comes back `FINGERPRINT_SKIP_REASON_SETTLED_TOO_LONG_AGO` and the rest of
-its page is claimed. The provider does not filter by age itself. A record
-the service refuses as in a key epoch ahead of its own fails the sync with
+may be is the fingerprint service's rule, applied per key epoch by its
+consensus clock: the enclave derives a record's epoch from
+`fingerprint.calendar`, and an epoch past the service's retention is
+refused on the evaluation or on the claim, so each of its records comes back
+`FINGERPRINT_SKIP_REASON_SETTLED_TOO_LONG_AGO` while the page's other epochs
+are claimed. The provider does not filter by age itself. A key epoch
+the service refuses as ahead of its own fails the sync with
 `UNAVAILABLE` (logged `the fingerprint service refused records as in a key
 epoch ahead of its own`, counted as
 `fingerprint_pages_total{outcome="refused_epoch_ahead"}`): the service's
@@ -2702,7 +2735,8 @@ fingerprint {                                  # RFC-0015: no committee is confi
                                                # disclosed with each seal (section 9.1)
   attester = "0x…"                             # the attester the deployment is registered
                                                # under; no key here — the enclave signs
-                                               # claim pages and seals (section 9.5)
+                                               # every request (section 9.5)
+  l2_chain_id = 54321                          # RFC-0020: the L2 it is registered on
   calendar {                                   # RFC-0020: the service's epoch calendar,
     genesis_secs = 1767225600                  # disclosed in the manifest (section 9.1)
   }
@@ -2725,7 +2759,7 @@ commitment {
 | New identity (register it) | `SEV-SNP enclave generated a NEW identity: register it (cli attester sign)…` |
 | Registration installed | `Deployment registered under attester 0x…` |
 | Unregistered | `Deployment is unregistered: no tee.deployment_registration_file; nothing is sent to the deduplication service…` (syncs with records to fingerprint fail `UNAVAILABLE` until registered; section 9.5) |
-| Retired attester key setting (startup failure) | `fingerprint.attester_key_file (…) is no longer used: claim pages and seal proposals are signed by the enclave…` |
+| Retired attester key setting (startup failure) | `fingerprint.attester_key_file (…) is no longer used: every request to the deduplication service is signed by the enclave…` |
 | Serving the key | `Serving the enclave key to attested peers (RFC-0009)` |
 | SRS installed | `KZG SRS installed from pinned source` (a warning names the development SRS) |
 | Store envelope on | `Store envelope enabled (RFC-0010, RFC-0014) kek_id=… today=… epochs=[…] pruned=[…] epoch_retention_days=60 namespaces={…}` |
