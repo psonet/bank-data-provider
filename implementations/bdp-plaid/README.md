@@ -173,6 +173,14 @@ base58( scope_hash_8bytes || worldwide_day_4bytes || plaid_cursor_utf8 || hmac_t
 Full consent_id/account_id strings are NOT stored in the cursor — only
 their hash. Scope validation recomputes the hash at the call site.
 
+## Metrics
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `plaid_sync_pages_total` | — | `/transactions/sync` pages drained |
+| `plaid_sync_mutation_restarts_total` | — | Drains restarted because the Item changed mid-pagination; a sync fails with `UNAVAILABLE` after three |
+| `plaid_sync_changes_total` | `outcome` | What each finished sync did with the changes in the account's state: `released` (delivered as added or modified), `removed` (delivered as removed), `held` (settled after the window end and kept; one held over three syncs counts three times), `pre_start` (settled before the requested start, dropped), `already_delivered` (delivered by an earlier sync and seen again in a stream drained from its start, dropped) |
+
 ## Callback Design
 
 Each consent gets a unique callback URL: `{base_url}/{consent_id}`. The
