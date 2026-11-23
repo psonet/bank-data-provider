@@ -226,7 +226,8 @@ pub struct FingerprintConfig {
 /// raises no error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub struct CalendarConfig {
-    /// Unix time, in seconds, at which epoch 0 begins. **Required.**
+    /// Unix time, in seconds, at which epoch 0 begins: the service's
+    /// `dedup.genesis_secs`. **Required.**
     ///
     /// No default, for the reason the endpoint has none: any placeholder
     /// would start cleanly and be wrong without an error to show for it.
@@ -236,8 +237,10 @@ pub struct CalendarConfig {
     /// of zero-length days has no epochs, so zero is refused when the file
     /// is read.
     ///
-    /// Defaults to 86 400, which every network runs. A shorter day exists
-    /// for test clusters that compress the calendar.
+    /// It is the service's `dedup.epoch_len_secs` divided by 7, since an
+    /// epoch is seven calendar days; the epoch length itself is not this
+    /// value. Defaults to 86 400, which every network runs. A shorter day
+    /// exists for test clusters that compress the calendar.
     #[serde(default = "default_day_secs")]
     pub day_secs: NonZeroU32,
 }
