@@ -16,6 +16,7 @@
 //!   "max_accepted_deviation_bps": 500,
 //!   "require_reference_check": true,
 //!   "require_refuse_mode": false,
+//!   "fingerprint_calendar": { "genesis_secs": 1767225600, "day_secs": 86400 },
 //!   "release_signers": [ { "public_key": "ed25519 hex", "label": "release_signer release key" } ],
 //!   "signatures": [ { "signer": "ed25519 hex", "signature": "hex", "label": "release_signer release 1.4.0" } ]
 //! }
@@ -40,8 +41,9 @@
 //! published measurements): lists union, floors take the maximum,
 //! `max_accepted_deviation_bps` takes the minimum, the booleans
 //! (`require_production`, `require_reference_check`, `require_refuse_mode`)
-//! hold if any file sets them, and a `reference_sources` key keeps the host
-//! of the first document that named it. From the merged document the
+//! hold if any file sets them, a `reference_sources` key keeps the host
+//! of the first document that named it, and `fingerprint_calendar` is the
+//! first document's that names one. From the merged document the
 //! existing policy objects are derived.
 
 use std::collections::BTreeMap;
@@ -209,6 +211,27 @@ pub struct VerifierRegistry {
     /// Refuse a manifest in `warn` mode (RFC-0018). A policy field.
     #[serde(default)]
     pub require_refuse_mode: bool,
+    /// The network's fingerprint epoch calendar (RFC-0020). A manifest that
+    /// discloses another is refused. Absent means no calendar rule, and is
+    /// left out when written. A policy field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_calendar: Option<FingerprintCalendar>,
+}
+
+/// The fingerprint service's epoch calendar a verifier expects (RFC-0020):
+/// the values a deployment configures as `fingerprint.calendar` and its
+/// manifest discloses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FingerprintCalendar {
+    /// Unix second at which epoch 0 begins.
+    pub genesis_secs: u64,
+    /// Length of one calendar day in seconds; 86 400 when left out.
+    #[serde(default = "default_day_secs")]
+    pub day_secs: u32,
+}
+
+fn default_day_secs() -> u32 {
+    86_400
 }
 
 fn no_deviation_cap() -> u32 {
@@ -260,6 +283,7 @@ impl Default for VerifierRegistry {
             max_accepted_deviation_bps: NO_DEVIATION_CAP,
             require_reference_check: false,
             require_refuse_mode: false,
+            fingerprint_calendar: None,
         }
     }
 }
@@ -427,6 +451,15 @@ impl VerifierRegistry {
                     field: "reference_sources",
                     value: format!("{key}: {host}"),
                     reason: "expected a non-empty source key and a bare host name".into(),
+                });
+            }
+        }
+        if let Some(calendar) = &self.fingerprint_calendar {
+            if calendar.day_secs == 0 {
+                return Err(RegistryError::InvalidHex {
+                    field: "fingerprint_calendar",
+                    value: "day_secs: 0".into(),
+                    reason: "expected a day of at least one second".into(),
                 });
             }
         }
@@ -618,6 +651,7 @@ impl VerifierRegistry {
             || self.max_accepted_deviation_bps != NO_DEVIATION_CAP
             || self.require_reference_check
             || self.require_refuse_mode
+            || self.fingerprint_calendar.is_some()
     }
 
     /// Merge the verifier's `policy` documents and the release `fragments`
@@ -738,9 +772,10 @@ impl VerifierRegistry {
     }
     /// Fold `other` into this registry: lists union (dedup by value),
     /// floors take the maximum, the deviation cap the minimum, the
-    /// booleans if either says so, and a `reference_sources` key keeps the
-    /// host already held.
+    /// booleans if either says so, a `reference_sources` key keeps the
+    /// host already held, and the fingerprint calendar already held stays.
     pub fn merge(&mut self, other: Self) {
+        self.fingerprint_calendar = self.fingerprint_calendar.or(other.fingerprint_calendar);
         self.require_production |= other.require_production;
         self.require_reference_check |= other.require_reference_check;
         self.require_refuse_mode |= other.require_refuse_mode;
@@ -909,6 +944,11 @@ impl VerifierRegistry {
         policy.require_refuse_mode |= self.require_refuse_mode;
         policy.max_accepted_deviation_bps = self.max_accepted_deviation_bps;
         policy.reference_sources = self.reference_sources.clone();
+        // RFC-0020: the calendar the fingerprints must have been computed
+        // under.
+        policy.fingerprint_calendar = self
+            .fingerprint_calendar
+            .map(|calendar| (calendar.genesis_secs, calendar.day_secs));
         Ok(policy)
     }
 }
@@ -1373,6 +1413,69 @@ mod tests {
         // The merge clears signatures, so a merged document is policy again.
         let merged = VerifierRegistry::merge_all(vec![reloaded], Vec::new()).unwrap();
         assert!(!merged.registry.is_fragment());
+    }
+
+    /// RFC-0020: the expected calendar parses, validates, merges (the
+    /// first document's stays) and reaches the source policy; a fragment
+    /// cannot set it.
+    #[test]
+    fn test_fingerprint_calendar_parses_merges_and_reaches_the_policy() {
+        let mut mine = VerifierRegistry::from_json(
+            r#"{ "fingerprint_calendar": { "genesis_secs": 1767225600 } }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            mine.fingerprint_calendar,
+            Some(FingerprintCalendar {
+                genesis_secs: 1_767_225_600,
+                day_secs: 86_400
+            }),
+            "a day is 86 400 seconds unless said otherwise"
+        );
+        assert!(mine.carries_policy_fields());
+        let theirs = VerifierRegistry::from_json(
+            r#"{ "fingerprint_calendar": { "genesis_secs": 0, "day_secs": 60 } }"#,
+        )
+        .unwrap();
+        mine.merge(theirs.clone());
+        assert_eq!(
+            mine.source_policy().unwrap().fingerprint_calendar,
+            Some((1_767_225_600, 86_400))
+        );
+
+        // Named on one side only, it is kept; named nowhere, there is no rule.
+        let mut one = VerifierRegistry::default();
+        assert_eq!(one.source_policy().unwrap().fingerprint_calendar, None);
+        assert!(
+            !one.to_json().contains("fingerprint_calendar"),
+            "no calendar is not written out"
+        );
+        one.merge(theirs);
+        assert_eq!(
+            one.source_policy().unwrap().fingerprint_calendar,
+            Some((0, 60))
+        );
+        assert_eq!(
+            VerifierRegistry::from_json(&one.to_json())
+                .unwrap()
+                .fingerprint_calendar,
+            one.fingerprint_calendar
+        );
+
+        assert!(VerifierRegistry::from_json(
+            r#"{ "fingerprint_calendar": { "genesis_secs": 0, "day_secs": 0 } }"#
+        )
+        .is_err());
+        assert!(
+            VerifierRegistry::from_json(r#"{ "fingerprint_calendar": { "day_secs": 60 } }"#)
+                .is_err(),
+            "the genesis has no default"
+        );
+
+        // A fragment cannot set the calendar.
+        let merged = VerifierRegistry::merge_all(Vec::new(), vec![mine]).unwrap();
+        assert_eq!(merged.registry.fingerprint_calendar, None);
+        assert_eq!(merged.stripped, vec![0]);
     }
 
     /// RFC-0018: the reference fields parse, validate, merge (cap takes the
