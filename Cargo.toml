@@ -101,6 +101,14 @@ pso-poseidon = { git = "https://github.com/psonet/pso-poseidon", rev = "14fbb461
 ark-bn254 = "0.6"
 ark-ff-bn254 = { package = "ark-ff", version = "0.6" }
 
+# The fingerprint service's client contract (RFC-0020): the generated
+# `fingerprint.v2` clients, the canonical transaction preimage, the epoch
+# calendar and the signed-message layouts. `default-features = false` leaves
+# out its `blind` feature, the OPRF client half on the committee's own curve
+# library; the enclave runs that half on the arkworks stack above
+# (`bdp_sync_prover::oprf`). Pinned to a commit, like `pso-poseidon` above.
+fp-client = { git = "https://github.com/psonet/fingerprint-service-next", rev = "7c2613f7fb1ac2adf35f5794fab3fad2e835f886", default-features = false }
+
 # Central-bank reference rates (RFC-0018): the adapters, the route finder
 # and the TLS chain recorder (`tls-evidence`) the reference check is built
 # on. Pinned to a commit, like `pso-poseidon` above: a tag can be moved.

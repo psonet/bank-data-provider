@@ -2,16 +2,20 @@
 //!
 //! The unit tests in `stage.rs` cover the paths that need no service at all —
 //! eligibility filtering, context derivation, failure handling. These cover what only a
-//! responding service can show: that a page maps onto the wire the way the
-//! deduplication network expects, and that a record another SRA already claimed
-//! reaches the consumer with no fingerprint on it.
+//! responding service can show: that the enclave's half of the fingerprint
+//! protocol meets the service's half (RFC-0020) — blinded points out,
+//! evaluations back, fingerprints claimed — that the service is sent no
+//! transaction field, and that a record another SRA already claimed reaches
+//! the consumer with no fingerprint on it.
 //!
-//! The stand-in service authenticates every claim page and every seal the way
-//! the real one does: it verifies the enclave's Ed25519 signature over the
-//! bytes it rebuilds from the request, under the request's `enclave_pk`, and
-//! requires that key to be an active deployment of the declared attester — its
-//! stand-in for L2's `EnclaveRegistry` holds the one enclave the tests run,
-//! registered under the attester key [`ATTESTER_SEED`].
+//! The stand-in service evaluates under one fixed key and records what is
+//! claimed in memory. It authenticates every evaluate page, every claim and
+//! every seal the way the real one does: it verifies the enclave's Ed25519
+//! signature over the bytes it rebuilds from the request, under the
+//! request's `enclave_pk`, and requires that key to be an active deployment
+//! of the declared attester — its stand-in for L2's `EnclaveRegistry` holds
+//! the one enclave the tests run, registered under the attester key
+//! [`ATTESTER_SEED`].
 //!
 //! The seal tests take the whole path (RFC-0015): a sync claims records through
 //! the stage, the prover tallies what it won and signs a proposal in the
@@ -25,17 +29,19 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
-use bdp_fingerprint::net::pso::transaction_fingerprinting::common::v1::{
-    DedupRejectedError, EnclaveRejectedError, Money as WireMoney,
+use bdp_fingerprint::client::wire_epoch_entry;
+use bdp_fingerprint::common::{DedupRejectedError, EnclaveRejectedError};
+use bdp_fingerprint::config::CalendarConfig;
+use bdp_fingerprint::v2::{
+    claim_batch_response::ItemResult, ClaimBatchRequest, ClaimBatchResponse,
+    ComputeBatchFingerprintRequest, ComputeBatchFingerprintResponse, DedupStatus, EpochRefusal,
+    EvaluateBlindedRequest, EvaluateBlindedResponse, EvaluationService, EvaluationServiceServer,
+    FingerprintService, FingerprintServiceServer, GetEpochRequest, GetEpochResponse,
+    GetSealedBatchRequest, GetSealedBatchResponse, SealBatchRequest, SealBatchResponse, SealState,
 };
-use bdp_fingerprint::net::pso::transaction_fingerprinting::fingerprint::v2::compute_batch_fingerprint_response::item_fingerprint::ClaimRefusal;
-use bdp_fingerprint::net::pso::transaction_fingerprinting::fingerprint::v2::{
-    compute_batch_fingerprint_response::ItemFingerprint, ComputeBatchFingerprintRequest,
-    ComputeBatchFingerprintResponse, DedupStatus, Direction, Fingerprint, FingerprintService,
-    FingerprintServiceServer, GetEpochRequest, GetEpochResponse, GetSealedBatchRequest,
-    GetSealedBatchResponse, SealBatchRequest, SealBatchResponse, SealState,
+use bdp_fingerprint::{
+    FingerprintClient, FingerprintConfig, UnsignedFingerprintClaim, BLINDED_POINT_LEN,
 };
-use bdp_fingerprint::{FingerprintClient, FingerprintConfig, RecordFingerprint, UnsignedClaimPage};
 use bdp_integration::error::DomainError;
 use bdp_integration::transaction::{After, Transaction, TransactionChange, TransactionStatus};
 use bdp_integration::types::{Currency, Money};
@@ -43,7 +49,7 @@ use bdp_integration::{
     BatchInfo, BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration,
 };
 use bdp_metrics::{Metrics, OutcomeLabel};
-use bdp_seal_codec::request::{ClaimPageFields, ClaimPageItem, SealRequestFields};
+use bdp_seal_codec::request::SealRequestFields;
 use bdp_sync_commitment::{BatchCommitment, CommitmentChange, CommitmentProof};
 use bdp_sync_exchange_rate::{
     ConvertedChange, HasRecord, HasSettlement, NotConverted, Quoted, ReferenceSkip, Settlement,
@@ -52,6 +58,7 @@ use bdp_sync_fingerprint::{
     claim, FingerprintBatchInfo, FingerprintSealer, NotFingerprinted, TransactionSyncFingerprinter,
 };
 use bdp_sync_prover::fold::FoldAccumulator;
+use bdp_sync_prover::oprf::stand_in::{unblinded_point, StandInKey};
 use bdp_sync_prover::request_signer::test_util::registered_signer;
 use bdp_sync_prover::seal::stand_in::StandInCommittee;
 use bdp_sync_prover::seal::{handle_message, seal_id};
@@ -61,7 +68,9 @@ use bdp_sync_prover::{
 };
 use bdp_sync_validator::signature::{verify_settlement_signature, SettlementFields};
 use bdp_tee_local::LocalEnclave;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
+use fp_client::canonical::{canonical, Direction};
+use fp_client::enclave::{evaluate_page_message, fingerprint_claim_message};
 use pilota::pb::well_known_types::any::Any;
 use pilota::pb::{Message, PbMessage};
 use pilota::{Bytes, FastStr};
@@ -91,6 +100,32 @@ fn signer(enclave: &Arc<LocalEnclave>) -> RequestSigner {
 /// The per-account commitment sequence the seal id derives from.
 const SEQUENCE: u64 = 4;
 
+/// The L2 chain id the tests' deployment is configured with.
+const L2_CHAIN_ID: u64 = 54_321;
+
+/// The key epoch a record settled two days ago falls in on the tests'
+/// calendar ([`genesis_secs`]): the stand-in committee's own epoch.
+const EPOCH: u32 = 9;
+
+/// The instant the tests' records and calendar are placed against: one per
+/// process, so a record built twice — a sync and its re-run — settles at the
+/// same second and has the same fingerprint.
+fn started() -> DateTime<Utc> {
+    static STARTED: std::sync::LazyLock<DateTime<Utc>> = std::sync::LazyLock::new(|| {
+        DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("a whole second")
+    });
+    *STARTED
+}
+
+/// The genesis of the tests' calendar, placed so that [`EPOCH`] ends a day
+/// before [`started`]: a record settled two days before it is in the epoch
+/// ([`spending`]) and one settled twelve hours before it is in the next
+/// ([`spending_late`]).
+fn genesis_secs() -> u64 {
+    let genesis = started() - Duration::days(7 * (i64::from(EPOCH) + 1) + 1);
+    u64::try_from(genesis.timestamp()).expect("after 1970")
+}
+
 // ── the stand-in service ────────────────────────────────────────────────
 
 /// What the stand-in service does with a seal proposal it accepts.
@@ -115,20 +150,27 @@ enum SealMode {
     EnclaveRetired,
 }
 
-/// Answers every item with a fingerprint derived from its id and a verdict the
-/// test chooses, and records what it was asked.
-///
-/// It authenticates claims and seals as the real service does: the enclave's
-/// signature over the bytes rebuilt from the request, under `enclave_pk`, which
-/// must be a deployment it holds as active for the declared attester. For seals
-/// it then checks the declared count and fold against the claims it recorded
-/// for the cursor. Only then does the
-/// stand-in committee certify the batch. A seal request proposes an
-/// **attempt**: the identical tuple is answered idempotently, a new `seal_id`
-/// over the pool as it stands is a sibling attempt, and the same `seal_id`
-/// with other contents is a conflict.
 /// A claim pool: the cursor and the key epoch the service recorded it in.
 type PoolKey = ([u8; 32], u32);
+
+/// Which of the two calls of the claim path a test makes the service refuse
+/// an epoch on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Call {
+    Evaluate,
+    Claim,
+}
+
+/// What is wrong with an evaluation the service answers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BadEvaluation {
+    /// The last point is left out.
+    Short,
+    /// The last point is 48 bytes that are no point.
+    Garbage,
+    /// The last point is one byte short.
+    Truncated,
+}
 
 /// One proposed seal attempt at a pool, as the service records it.
 #[derive(Clone)]
@@ -140,10 +182,27 @@ struct Attempt {
     f_fold: [u8; 32],
 }
 
+/// Evaluates every blinded point under one fixed key, answers every claimed
+/// item with a verdict the test chooses, and records what it was asked.
+///
+/// It authenticates evaluate pages, claims and seals as the real service
+/// does: the enclave's signature over the bytes rebuilt from the request,
+/// under `enclave_pk`, which must be a deployment it holds as active for the
+/// declared attester. For seals it then checks the declared count and fold
+/// against the claims it recorded for the cursor. Only then does the
+/// stand-in committee certify the batch. A seal request proposes an
+/// **attempt**: the identical tuple is answered idempotently, a new `seal_id`
+/// over the pool as it stands is a sibling attempt, and the same `seal_id`
+/// with other contents is a conflict.
 #[derive(Clone)]
 struct FakeFs {
     verdict: DedupStatus,
-    seen: Arc<Mutex<Vec<ComputeBatchFingerprintRequest>>>,
+    /// The key every epoch is evaluated under.
+    key: Arc<StandInKey>,
+    /// Every authenticated evaluate page received, in order.
+    evaluations: Arc<Mutex<Vec<EvaluateBlindedRequest>>>,
+    /// Every authenticated claim received, in order.
+    claims: Arc<Mutex<Vec<ClaimBatchRequest>>>,
     /// The committee that signs handles: one BLS key, its own tag.
     committee: Arc<StandInCommittee>,
     /// The active deployments, by enclave key, and the attester each is
@@ -151,18 +210,18 @@ struct FakeFs {
     enclaves: Arc<HashMap<[u8; 32], [u8; 20]>>,
     /// What was claimed per `(cursor, pool)`: the distinct fingerprints it won.
     pool: Arc<Mutex<HashMap<PoolKey, BTreeSet<[u8; 32]>>>>,
-    /// Item ids the service records in the pool after the committee's
-    /// epoch — a record that settled across an epoch boundary.
-    late_items: HashSet<String>,
-    /// Item ids whose key epoch the service refuses, and how (RFC-0019): the
-    /// page's other items are claimed as usual.
-    refused_items: HashMap<String, ClaimRefusal>,
-    /// Item ids the service leaves out of its answer.
+    /// The key epochs the service refuses, on which call and how
+    /// (RFC-0019): the page's other epochs are served as usual.
+    refused_epochs: HashMap<u32, (Call, EpochRefusal)>,
+    /// Item ids the service leaves out of its claim answer.
     omitted: HashSet<String>,
-    /// How many more answers leave `omitted` out; after that they are whole.
+    /// How many more claim answers leave `omitted` out; after that they are
+    /// whole.
     incomplete_answers: Arc<AtomicU32>,
-    /// Item ids the service answers with a 31-byte fingerprint.
-    truncated: HashSet<String>,
+    /// What is wrong with the evaluations the service answers, if anything.
+    bad_evaluation: Option<BadEvaluation>,
+    /// How many more evaluations are bad; after that they are whole.
+    bad_evaluations: Arc<AtomicU32>,
     /// A fingerprint the service records as this cursor's that the caller
     /// never saw — a divergence between the two views of the batch.
     phantom_claim: Option<[u8; 32]>,
@@ -183,18 +242,20 @@ impl Default for FakeFs {
     fn default() -> Self {
         Self {
             verdict: DedupStatus::default(),
-            seen: Arc::default(),
+            key: Arc::new(StandInKey::new(7)),
+            evaluations: Arc::default(),
+            claims: Arc::default(),
             committee: Arc::new(StandInCommittee::new(11, 9)),
             enclaves: Arc::new(HashMap::from([(
                 enclave().public_key(),
                 attester_address(),
             )])),
             pool: Arc::default(),
-            late_items: HashSet::new(),
-            refused_items: HashMap::new(),
+            refused_epochs: HashMap::new(),
             omitted: HashSet::new(),
             incomplete_answers: Arc::new(AtomicU32::new(u32::MAX)),
-            truncated: HashSet::new(),
+            bad_evaluation: None,
+            bad_evaluations: Arc::new(AtomicU32::new(u32::MAX)),
             phantom_claim: None,
             sealed: Arc::default(),
             proposals: Arc::default(),
@@ -241,22 +302,30 @@ impl FakeFs {
         self
     }
 
-    /// Leave `id` out of every answer.
+    /// Leave `id` out of every claim answer.
     fn omitting(mut self, id: &str) -> Self {
         self.omitted.insert(id.to_string());
         self
     }
 
-    /// Leave `id` out of the first answer only.
+    /// Leave `id` out of the first claim answer only.
     fn omitting_once(self, id: &str) -> Self {
         self.incomplete_answers.store(1, Ordering::SeqCst);
         self.omitting(id)
     }
 
-    /// Answer `id` with a fingerprint one byte short.
-    fn truncating(mut self, id: &str) -> Self {
-        self.truncated.insert(id.to_string());
-        self
+    /// Answer every evaluation `bad`.
+    fn evaluating(self, bad: BadEvaluation) -> Self {
+        Self {
+            bad_evaluation: Some(bad),
+            ..self
+        }
+    }
+
+    /// Answer the first evaluation `bad` and the rest whole.
+    fn evaluating_once(self, bad: BadEvaluation) -> Self {
+        self.bad_evaluations.store(1, Ordering::SeqCst);
+        self.evaluating(bad)
     }
 
     /// Leave the next `n` certificates empty.
@@ -272,33 +341,28 @@ impl FakeFs {
         sealed.values().next().cloned().unwrap_or_default()
     }
 
-    /// Record these items in the pool after the committee's epoch: a batch
-    /// straddling an epoch boundary, sealed once per pool.
-    fn with_late_items(self, ids: &[&str]) -> Self {
-        Self {
-            late_items: ids.iter().map(|id| id.to_string()).collect(),
-            ..self
-        }
+    /// Refuse the key epoch `epoch` with `refusal` on `call` (RFC-0019).
+    fn refusing(mut self, epoch: u32, call: Call, refusal: EpochRefusal) -> Self {
+        self.refused_epochs.insert(epoch, (call, refusal));
+        self
     }
 
-    /// Refuse these items' key epochs, per item (RFC-0019).
-    fn with_refused_items(self, refused: &[(&str, ClaimRefusal)]) -> Self {
-        Self {
-            refused_items: refused
-                .iter()
-                .map(|(id, refusal)| (id.to_string(), *refusal))
-                .collect(),
-            ..self
-        }
+    /// How `call` for `epoch` is refused, if it is.
+    fn refusal_of(&self, call: Call, epoch: u32) -> Option<EpochRefusal> {
+        self.refused_epochs
+            .get(&epoch)
+            .filter(|(on, _)| *on == call)
+            .map(|(_, refusal)| *refusal)
     }
 
-    /// The pool an item is recorded in.
-    fn pool_of(&self, item_id: &str) -> u32 {
-        if self.late_items.contains(item_id) {
-            self.committee.epoch + 1
-        } else {
-            self.committee.epoch
-        }
+    /// The evaluate pages received so far.
+    fn evaluations(&self) -> Vec<EvaluateBlindedRequest> {
+        self.evaluations.lock().expect("lock poisoned").clone()
+    }
+
+    /// The claims received so far.
+    fn claims(&self) -> Vec<ClaimBatchRequest> {
+        self.claims.lock().expect("lock poisoned").clone()
     }
 
     /// Record a fingerprint the caller never won as this cursor's.
@@ -354,7 +418,7 @@ impl FakeFs {
             handle_sig,
             // The pool epoch's directory entry travels with every
             // certificate, as the service delivers it.
-            epoch_entry: Some((&self.committee.epoch_entry_for(epoch)).into()),
+            epoch_entry: Some(wire_epoch_entry(&self.committee.epoch_entry_for(epoch))),
             _unknown_fields: Default::default(),
         }
     }
@@ -440,39 +504,136 @@ fn fixed<const N: usize>(bytes: &[u8], field: &str) -> Result<[u8; N], Status> {
         .map_err(|_| Status::invalid_argument(format!("{field} is not {N} bytes")))
 }
 
+impl EvaluationService for FakeFs {
+    async fn evaluate_blinded(
+        &self,
+        req: Request<EvaluateBlindedRequest>,
+    ) -> Result<Response<EvaluateBlindedResponse>, Status> {
+        let req = req.into_inner();
+        // Authenticate first: an unauthenticated page is evaluated under no
+        // key.
+        let attester = fixed::<20>(req.attester.as_ref(), "attester")?;
+        let blinded = req
+            .blinded
+            .iter()
+            .map(|point| fixed::<BLINDED_POINT_LEN>(point.as_ref(), "blinded"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let message =
+            evaluate_page_message(req.l2_chain_id, &attester, req.fs_epoch, blinded.iter());
+        self.authenticate(&message, &attester, &req.enclave_pk, &req.page_sig)?;
+        self.evaluations
+            .lock()
+            .expect("lock poisoned")
+            .push(req.clone());
+
+        if let Some(refusal) = self.refusal_of(Call::Evaluate, req.fs_epoch) {
+            return Ok(Response::new(EvaluateBlindedResponse {
+                evaluated: Vec::new(),
+                refusal,
+                _unknown_fields: Default::default(),
+            }));
+        }
+
+        let mut evaluated = blinded
+            .iter()
+            .map(|point| {
+                self.key
+                    .evaluate(point)
+                    .map(|evaluated| evaluated.to_vec())
+                    .map_err(|e| Status::invalid_argument(format!("blinded: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // Calls arrive one at a time, so the read and the decrement need not
+        // be one atomic step.
+        if let Some(bad) = self.bad_evaluation {
+            if self.bad_evaluations.load(Ordering::SeqCst) > 0 {
+                self.bad_evaluations.fetch_sub(1, Ordering::SeqCst);
+                match bad {
+                    BadEvaluation::Short => {
+                        evaluated.pop();
+                    }
+                    BadEvaluation::Garbage => {
+                        evaluated.pop();
+                        evaluated.push(vec![0xFF; BLINDED_POINT_LEN]);
+                    }
+                    BadEvaluation::Truncated => {
+                        if let Some(last) = evaluated.last_mut() {
+                            last.pop();
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Response::new(EvaluateBlindedResponse {
+            evaluated: evaluated.into_iter().map(Bytes::from).collect(),
+            refusal: EpochRefusal::EPOCH_REFUSAL_UNSPECIFIED,
+            _unknown_fields: Default::default(),
+        }))
+    }
+}
+
 impl FingerprintService for FakeFs {
+    /// The service's contract carries the RPC; this provider never calls
+    /// it.
     async fn compute_batch_fingerprint(
         &self,
-        req: Request<ComputeBatchFingerprintRequest>,
+        _: Request<ComputeBatchFingerprintRequest>,
     ) -> Result<Response<ComputeBatchFingerprintResponse>, Status> {
+        Err(Status::new(Code::Unimplemented, "the blinded path only"))
+    }
+
+    async fn claim_batch(
+        &self,
+        req: Request<ClaimBatchRequest>,
+    ) -> Result<Response<ClaimBatchResponse>, Status> {
         let req = req.into_inner();
-        // Authenticate first: an unauthenticated page claims nothing.
+        // Authenticate first: an unauthenticated claim records nothing.
         let attester = fixed::<20>(req.attester.as_ref(), "attester")?;
         let ctx = fixed::<32>(req.loader_context.as_ref(), "loader_context")?;
-        let items: Vec<ClaimPageItem<'_>> = req
-            .transaction_batch
+        let fingerprints = req
+            .items
             .iter()
-            .map(|item| {
-                let data = item.transaction_data.as_ref();
-                let amount = data.and_then(|d| d.amount.as_ref());
-                ClaimPageItem {
-                    item_id: item.item_id.as_str(),
-                    bank_identifier: data.map_or("", |d| d.bank_identifier.as_str()),
-                    currency: amount.map_or(0, |a| u32::try_from(a.currency.inner()).unwrap_or(0)),
-                    units: amount.map_or(0, |a| a.units),
-                    atto: amount.map_or(0, |a| a.atto),
-                    settlement_date: data.map_or(0, |d| d.settlement_date),
-                    direction: data.map_or(0, |d| u8::try_from(d.direction.inner()).unwrap_or(0)),
-                }
-            })
-            .collect();
-        let message = ClaimPageFields {
-            attester: &attester,
-            loader_context: &ctx,
-            items: &items,
+            .map(|item| fixed::<32>(item.fingerprint.as_ref(), "fingerprint"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let message = fingerprint_claim_message(
+            req.l2_chain_id,
+            &attester,
+            &ctx,
+            req.fs_epoch,
+            req.items
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .zip(&fingerprints),
+        );
+        self.authenticate(&message, &attester, &req.enclave_pk, &req.claim_sig)?;
+        self.claims.lock().expect("lock poisoned").push(req.clone());
+
+        if let Some(refusal) = self.refusal_of(Call::Claim, req.fs_epoch) {
+            return Ok(Response::new(ClaimBatchResponse {
+                results: Vec::new(),
+                refusal,
+                _unknown_fields: Default::default(),
+            }));
         }
-        .signing_message();
-        self.authenticate(&message, &attester, &req.enclave_pk, &req.page_sig)?;
+
+        // The claim pools this cursor's seals will be checked against: only
+        // records the caller won, counted once each however often re-claimed,
+        // each in the pool the claim names.
+        {
+            let mut pool = self.pool.lock().expect("lock poisoned");
+            if matches!(
+                self.verdict,
+                DedupStatus::DEDUP_STATUS_FIRST | DedupStatus::DEDUP_STATUS_IDEMPOTENT
+            ) {
+                pool.entry((ctx, req.fs_epoch))
+                    .or_default()
+                    .extend(fingerprints);
+            }
+            if let Some(phantom) = self.phantom_claim {
+                pool.entry((ctx, req.fs_epoch)).or_default().insert(phantom);
+            }
+        }
 
         // Calls arrive one at a time, so the read and the decrement need not
         // be one atomic step.
@@ -480,75 +641,20 @@ impl FingerprintService for FakeFs {
         if incomplete {
             self.incomplete_answers.fetch_sub(1, Ordering::SeqCst);
         }
-        let results: Vec<ItemFingerprint> = req
-            .transaction_batch
+        let results = req
+            .items
             .iter()
             .filter(|item| !incomplete || !self.omitted.contains(item.item_id.as_str()))
-            .map(|item| {
-                // A fingerprint that is distinct per item and reproducible here.
-                let mut f = [0u8; 32];
-                f[0] = u8::try_from(item.item_id.len()).unwrap_or(u8::MAX);
-                f[1] = item.item_id.as_bytes().last().copied().unwrap_or(0);
-                // A refused epoch refuses its own items only: no
-                // fingerprint, no verdict, the epoch that refused.
-                if let Some(refusal) = self.refused_items.get(item.item_id.as_str()) {
-                    return ItemFingerprint {
-                        item_id: item.item_id.clone(),
-                        fingerprint: None,
-                        dedup_status: DedupStatus::DEDUP_STATUS_UNSPECIFIED,
-                        winning_context: Default::default(),
-                        fs_epoch: self.pool_of(&item.item_id),
-                        refusal: *refusal,
-                    };
-                }
-                let len = if self.truncated.contains(item.item_id.as_str()) {
-                    31
-                } else {
-                    32
-                };
-                ItemFingerprint {
-                    item_id: item.item_id.clone(),
-                    fingerprint: Some(Fingerprint {
-                        fingerprint: f[..len].to_vec().into(),
-                        compact_fingerprint: Default::default(),
-                        _unknown_fields: Default::default(),
-                    }),
-                    dedup_status: self.verdict,
-                    winning_context: Default::default(),
-                    fs_epoch: self.pool_of(&item.item_id),
-                    refusal: Default::default(),
-                }
+            .map(|item| ItemResult {
+                item_id: item.item_id.clone(),
+                dedup_status: self.verdict,
+                winning_context: Default::default(),
             })
             .collect();
 
-        // The claim pools this cursor's seals will be checked against: only
-        // records the caller won, counted once each however often re-claimed,
-        // each in the pool its epoch selects.
-        if let Ok(ctx) = <[u8; 32]>::try_from(req.loader_context.as_ref()) {
-            let mut pool = self.pool.lock().expect("lock poisoned");
-            if matches!(
-                self.verdict,
-                DedupStatus::DEDUP_STATUS_FIRST | DedupStatus::DEDUP_STATUS_IDEMPOTENT
-            ) {
-                for result in &results {
-                    if let Some(f) = &result.fingerprint {
-                        if let Ok(f) = <[u8; 32]>::try_from(f.fingerprint.as_ref()) {
-                            pool.entry((ctx, result.fs_epoch)).or_default().insert(f);
-                        }
-                    }
-                }
-            }
-            if let Some(phantom) = self.phantom_claim {
-                pool.entry((ctx, self.committee.epoch))
-                    .or_default()
-                    .insert(phantom);
-            }
-        }
-
-        self.seen.lock().expect("lock poisoned").push(req);
-
-        Ok(Response::new(ComputeBatchFingerprintResponse {
+        Ok(Response::new(ClaimBatchResponse {
             results,
+            refusal: EpochRefusal::EPOCH_REFUSAL_UNSPECIFIED,
             _unknown_fields: Default::default(),
         }))
     }
@@ -729,7 +835,7 @@ impl FingerprintService for FakeFs {
             ));
         }
         Ok(Response::new(GetEpochResponse {
-            entry: Some((&self.committee.epoch_entry()).into()),
+            entry: Some(wire_epoch_entry(&self.committee.epoch_entry())),
             _unknown_fields: Default::default(),
         }))
     }
@@ -751,15 +857,25 @@ async fn serve_with_timeout(fake: FakeFs, timeout_secs: u64) -> FingerprintClien
     tokio::spawn(async move {
         let _ = volo_grpc::server::Server::new()
             .add_service(
-                volo_grpc::server::ServiceBuilder::new(FingerprintServiceServer::new(fake)).build(),
+                volo_grpc::server::ServiceBuilder::new(FingerprintServiceServer::new(fake.clone()))
+                    .build(),
+            )
+            .add_service(
+                volo_grpc::server::ServiceBuilder::new(EvaluationServiceServer::new(fake)).build(),
             )
             .run(volo::net::incoming::DefaultIncoming::from(listener))
             .await;
     });
 
+    let config = FingerprintConfig::new(format!("127.0.0.1:{port}")).expect("valid endpoint");
     FingerprintClient::new(&FingerprintConfig {
         timeout_secs: std::num::NonZeroU64::new(timeout_secs).expect("a non-zero deadline"),
-        ..FingerprintConfig::new(format!("127.0.0.1:{port}")).expect("valid endpoint")
+        l2_chain_id: L2_CHAIN_ID,
+        calendar: CalendarConfig {
+            genesis_secs: genesis_secs(),
+            ..config.calendar
+        },
+        ..config
     })
     .expect("plaintext needs no TLS setup")
 }
@@ -840,18 +956,51 @@ impl TransactionSyncIntegration for MockInner {
     }
 }
 
-fn spending(id: &str) -> TransactionChange {
+/// A posted purchase settled at `settled`.
+fn spending_at(id: &str, settled: DateTime<Utc>) -> TransactionChange {
     TransactionChange::Added(Transaction::new(
         id.to_string(),
         "dbc:GB:NWBK".to_string(),
         Money::new(Currency::Euro, 12, 340_000_000_000_000_000).expect("valid money"),
         None,
-        Some(Utc::now() - Duration::days(2)),
+        Some(settled),
         "a purchase".to_string(),
         TransactionStatus::TransactionStatusPosted,
         true,
         false,
     ))
+}
+
+/// Seconds that tell two records apart by their settlement instant: the
+/// records are otherwise the same purchase, and the same purchase settled
+/// at the same second is one fingerprint.
+fn apart(id: &str) -> Duration {
+    Duration::seconds(i64::from(id.bytes().last().unwrap_or(0)))
+}
+
+/// A purchase settled two days ago: in the key epoch [`EPOCH`].
+fn spending(id: &str) -> TransactionChange {
+    spending_at(id, started() - Duration::days(2) - apart(id))
+}
+
+/// A purchase settled twelve hours ago: in the key epoch after [`EPOCH`].
+fn spending_late(id: &str) -> TransactionChange {
+    spending_at(id, started() - Duration::hours(12) - apart(id))
+}
+
+/// The canonical preimage of a record [`spending_at`] built: what the
+/// enclave must have fingerprinted it from.
+fn preimage_of(change: &TransactionChange) -> Vec<u8> {
+    let tx = change.record().expect("an added record");
+    canonical(
+        &tx.bank_identifier,
+        tx.amount.currency as u16,
+        tx.amount.base,
+        tx.amount.atto,
+        Direction::Debit,
+        u64::try_from(tx.settlement_date.expect("settled").timestamp()).expect("after 1970"),
+    )
+    .expect("a scheme-prefixed bank identifier")
 }
 
 /// The day every sealed sync of these tests requests.
@@ -911,6 +1060,30 @@ async fn run_against(
 
 // ── tests ───────────────────────────────────────────────────────────────
 
+/// The stage over one sync of `pages`, against `fake`.
+async fn stage_against(
+    fake: &FakeFs,
+    pages: Vec<Vec<TransactionChange>>,
+    metrics: &Arc<Metrics>,
+) -> TransactionSyncFingerprinter<MockInner> {
+    TransactionSyncFingerprinter::new(
+        Arc::new(MockInner::with_pages(pages)),
+        Arc::new(serve(fake.clone()).await),
+        signer(&enclave()),
+        Arc::clone(metrics),
+    )
+}
+
+/// How many pages ended in `outcome`.
+fn pages_counted(metrics: &Metrics, outcome: &str) -> u64 {
+    metrics
+        .fingerprint_pages_total
+        .get_or_create(&OutcomeLabel {
+            outcome: outcome.to_string(),
+        })
+        .get()
+}
+
 /// A record the stage filters out is not in the request, so an error names a
 /// record by its place among the request's items, not on the page.
 #[tokio::test]
@@ -938,14 +1111,26 @@ async fn a_missing_result_names_the_request_item() {
         .collect();
     assert_eq!(items.len(), 2, "the income record is filtered out");
 
-    let client = serve(FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST).omitting("t3")).await;
+    let fake = FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST).omitting("t3");
+    let client = serve(fake.clone()).await;
     let signer = signer(&enclave());
-    let page = UnsignedClaimPage::new(&[7u8; 32], &signer.attester(), &signer.enclave_pk(), &items);
+    let fingerprints: Vec<[u8; 32]> = items
+        .iter()
+        .map(|item| fake.key.fingerprint(item.preimage()))
+        .collect();
+    let claim = UnsignedFingerprintClaim::new(
+        client.l2_chain_id(),
+        &[7u8; 32],
+        &signer.attester(),
+        &signer.enclave_pk(),
+        EPOCH,
+        items.iter().map(|item| item.item_id()).zip(&fingerprints),
+    );
     let signature = signer
-        .sign_claim_page(&page.signing_body())
+        .sign_fingerprint_claim(&claim.signing_body())
         .expect("a registered signer signs");
     let err = client
-        .compute_batch(page.signed(&signature.signature))
+        .claim_batch(claim.signed(&signature.signature))
         .await
         .expect_err("t3 has no result");
 
@@ -956,22 +1141,18 @@ async fn a_missing_result_names_the_request_item() {
     );
 }
 
-/// An answer that left a record out is asked again within the request, and
-/// the page is served from the complete answer that follows.
+/// A claim answer that left a record out is asked for again within the
+/// request, and the page is served from the complete answer that follows.
+/// The evaluation it claims from is not repeated.
 #[tokio::test]
 async fn an_incomplete_answer_followed_by_a_complete_one_serves_the_page() {
     let fake = FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST).omitting_once("t2");
-    let client = Arc::new(serve(fake.clone()).await);
-    let inner = Arc::new(MockInner::with_pages(vec![vec![
-        spending("t1"),
-        spending("t2"),
-    ]]));
-    let stage = TransactionSyncFingerprinter::new(
-        inner,
-        client,
-        signer(&enclave()),
-        Arc::new(Metrics::new()),
-    );
+    let stage = stage_against(
+        &fake,
+        vec![vec![spending("t1"), spending("t2")]],
+        &Arc::new(Metrics::new()),
+    )
+    .await;
 
     let batch = stage
         .load_changes("consent-1", "account-1", "token", options())
@@ -979,39 +1160,83 @@ async fn an_incomplete_answer_followed_by_a_complete_one_serves_the_page() {
         .expect("served from the second answer");
 
     assert!(batch.changes.iter().all(|c| c.claim.is_ok()));
+    assert_eq!(fake.evaluations().len(), 1, "evaluated once");
+    let claims = fake.claims();
+    assert_eq!(claims.len(), 2, "claimed, then once more");
     assert_eq!(
-        fake.seen.lock().expect("lock poisoned").len(),
-        2,
-        "asked, then once more"
+        claims[0].items, claims[1].items,
+        "the same fingerprints, claimed again"
     );
 }
 
-/// One record left out of the answer, or answered with a fingerprint of the
-/// wrong length, fails the request for a retry: served, the page would carry
-/// no fingerprint for any of its records, and none could be claimed again.
+/// An evaluation with a point missing, or one that is no point, is asked for
+/// again, blinded again, and the page is served from the whole answer that
+/// follows.
+#[tokio::test]
+async fn a_bad_evaluation_followed_by_a_whole_one_serves_the_page() {
+    for bad in [
+        BadEvaluation::Short,
+        BadEvaluation::Garbage,
+        BadEvaluation::Truncated,
+    ] {
+        let fake = FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST).evaluating_once(bad);
+        let stage = stage_against(
+            &fake,
+            vec![vec![spending("t1"), spending("t2")]],
+            &Arc::new(Metrics::new()),
+        )
+        .await;
+
+        let batch = stage
+            .load_changes("consent-1", "account-1", "token", options())
+            .await
+            .expect("served from the second evaluation");
+
+        assert!(batch.changes.iter().all(|c| c.claim.is_ok()), "{bad:?}");
+        let evaluations = fake.evaluations();
+        assert_eq!(evaluations.len(), 2, "evaluated, then once more: {bad:?}");
+        assert_ne!(
+            evaluations[0].blinded, evaluations[1].blinded,
+            "an evaluation asked again is blinded again"
+        );
+        assert_eq!(fake.claims().len(), 1, "claimed once, from the whole one");
+    }
+}
+
+/// One record left out of an answer, or evaluated to something that is no
+/// point, fails the request for a retry once it has been asked for again:
+/// served, the page would carry no fingerprint for the epoch's records, and
+/// none could be claimed again.
 #[tokio::test]
 async fn an_incomplete_answer_fails_the_request_rather_than_the_page() {
-    for (fake, says) in [
+    let first = || FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST);
+    for (fake, says, evaluations, claims) in [
+        (first().omitting("t2"), "missing request item 1 of 2", 1, 3),
         (
-            FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST).omitting("t2"),
+            first().evaluating(BadEvaluation::Short),
             "missing request item 1 of 2",
+            3,
+            0,
         ),
         (
-            FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST).truncating("t2"),
-            "31 bytes, expected 32",
+            first().evaluating(BadEvaluation::Garbage),
+            "evaluation of request item 1 of 2 is not a point of the group",
+            3,
+            0,
+        ),
+        (
+            first().evaluating(BadEvaluation::Truncated),
+            "evaluation of request item 1 of 2 is not a point of the group",
+            3,
+            0,
         ),
     ] {
-        let client = Arc::new(serve(fake.clone()).await);
-        let inner = Arc::new(MockInner::with_pages(vec![vec![
-            spending("t1"),
-            spending("t2"),
-        ]]));
-        let stage = TransactionSyncFingerprinter::new(
-            inner,
-            client,
-            signer(&enclave()),
-            Arc::new(Metrics::new()),
-        );
+        let stage = stage_against(
+            &fake,
+            vec![vec![spending("t1"), spending("t2")]],
+            &Arc::new(Metrics::new()),
+        )
+        .await;
         let result = stage
             .load_changes("consent-1", "account-1", "token", options())
             .await;
@@ -1020,18 +1245,29 @@ async fn an_incomplete_answer_fails_the_request_rather_than_the_page() {
         };
         assert!(message.contains(says), "{message}");
         assert_eq!(
-            fake.seen.lock().expect("lock poisoned").len(),
-            3,
-            "asked, then twice more"
+            (fake.evaluations().len(), fake.claims().len()),
+            (evaluations, claims),
+            "asked, then twice more: {says}"
         );
+        if claims == 0 {
+            assert!(
+                fake.pool.lock().expect("lock poisoned").is_empty(),
+                "an evaluation is not a claim: nothing was recorded"
+            );
+        }
     }
 }
 
 #[tokio::test]
 async fn a_record_this_batch_won_arrives_with_its_fingerprint() {
-    let (_fake, fingerprints) =
-        run_with(DedupStatus::DEDUP_STATUS_FIRST, vec![vec![spending("t1")]]).await;
-    assert!(fingerprints[0].is_ok(), "a first claim is ours to deliver");
+    let record = spending("t1");
+    let (fake, fingerprints) =
+        run_with(DedupStatus::DEDUP_STATUS_FIRST, vec![vec![record.clone()]]).await;
+    assert_eq!(
+        fingerprints[0],
+        Ok(fake.key.fingerprint(&preimage_of(&record))),
+        "a first claim is ours to deliver: the service's key over the record's canonical preimage",
+    );
 }
 
 #[tokio::test]
@@ -1054,7 +1290,7 @@ async fn a_record_another_sra_claimed_first_arrives_without_one() {
         vec![vec![spending("t1")]],
     )
     .await;
-    // The service returned a fingerprint for it — the stage withholds it, because
+    // The enclave computed a fingerprint for it — the stage withholds it, because
     // on the wire a delivered fingerprint means "this record is in our claim pool".
     assert_eq!(
         fingerprints[0],
@@ -1063,68 +1299,163 @@ async fn a_record_another_sra_claimed_first_arrives_without_one() {
     );
 }
 
-/// RFC-0019: the service judges a page one key epoch at a time, and an epoch
-/// past its retention refuses its own items only. The page is served; the
-/// refused records say why under the reason a consumer already acts on, and
-/// the rest are claimed.
+/// RFC-0020: a page whose records settled in two key epochs is asked for
+/// once per epoch — one evaluation and one claim each, naming the epoch the
+/// enclave's calendar selects — and the outcomes come back in the page's
+/// order.
 #[tokio::test]
-async fn an_expired_epoch_refuses_its_own_items_and_the_page_is_claimed() {
-    let fake = FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST)
-        .with_refused_items(&[("t2", ClaimRefusal::CLAIM_REFUSAL_EPOCH_EXPIRED)]);
-    let (fake, fingerprints) = run_against(fake, vec![vec![spending("t1"), spending("t2")]]).await;
-    assert!(
-        fingerprints[0].is_ok(),
-        "the served epoch's item is claimed"
-    );
-    assert_eq!(fingerprints[1], Err(NotFingerprinted::SettledTooLongAgo));
+async fn a_page_spanning_two_key_epochs_is_asked_for_once_per_epoch() {
+    let page = vec![spending("t1"), spending_late("t2"), spending("t3")];
+    let (fake, fingerprints) = run_against(
+        FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST),
+        vec![page.clone()],
+    )
+    .await;
+
+    let expected: Vec<[u8; 32]> = page
+        .iter()
+        .map(|record| fake.key.fingerprint(&preimage_of(record)))
+        .collect();
     assert_eq!(
-        fake.seen.lock().expect("lock poisoned").len(),
-        1,
-        "one call: nothing was filtered out ahead of the service"
+        fingerprints,
+        expected.iter().copied().map(Ok).collect::<Vec<_>>(),
+        "each record's own fingerprint, in the page's order"
+    );
+
+    let evaluations = fake.evaluations();
+    assert_eq!(
+        evaluations
+            .iter()
+            .map(|e| (e.fs_epoch, e.blinded.len()))
+            .collect::<Vec<_>>(),
+        vec![(EPOCH, 2), (EPOCH + 1, 1)],
+        "one evaluation per epoch, of that epoch's records"
+    );
+    let claims = fake.claims();
+    assert_eq!(
+        claims
+            .iter()
+            .map(|c| (
+                c.fs_epoch,
+                c.items
+                    .iter()
+                    .map(|i| i.item_id.to_string())
+                    .collect::<Vec<_>>()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (EPOCH, vec!["t1".to_string(), "t3".to_string()]),
+            (EPOCH + 1, vec!["t2".to_string()])
+        ],
+        "one claim per epoch, in the page's order within it"
+    );
+    assert_eq!(
+        claims[0].loader_context, claims[1].loader_context,
+        "one context: the pools differ by their epoch"
+    );
+
+    let ctx = <[u8; 32]>::try_from(claims[0].loader_context.as_ref()).expect("32 bytes");
+    let pool = fake.pool.lock().expect("lock poisoned");
+    assert_eq!(
+        pool.get(&(ctx, EPOCH)),
+        Some(&BTreeSet::from([expected[0], expected[2]]))
+    );
+    assert_eq!(
+        pool.get(&(ctx, EPOCH + 1)),
+        Some(&BTreeSet::from([expected[1]]))
     );
 }
 
-/// RFC-0019: a record sent inside the window can be ahead of the service's
+/// RFC-0019: the service judges a request by its key epoch, and an epoch
+/// past its retention refuses its own records only — whichever of the two
+/// calls the service refuses it on. The page is served; the refused records
+/// say why under the reason a consumer already acts on, and the other
+/// epoch's are claimed.
+#[tokio::test]
+async fn an_expired_epoch_refuses_its_own_records_and_the_rest_of_the_page_is_claimed() {
+    for (call, claims_sent) in [(Call::Evaluate, 1), (Call::Claim, 2)] {
+        let fake = FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST).refusing(
+            EPOCH,
+            call,
+            EpochRefusal::EPOCH_REFUSAL_EXPIRED,
+        );
+        let (fake, fingerprints) = run_against(
+            fake,
+            vec![vec![spending("t1"), spending_late("t2"), spending("t3")]],
+        )
+        .await;
+        assert_eq!(
+            fingerprints[0],
+            Err(NotFingerprinted::SettledTooLongAgo),
+            "{call:?}"
+        );
+        assert!(
+            fingerprints[1].is_ok(),
+            "the served epoch's record is claimed: {call:?}"
+        );
+        assert_eq!(
+            fingerprints[2],
+            Err(NotFingerprinted::SettledTooLongAgo),
+            "{call:?}"
+        );
+        assert_eq!(
+            fake.evaluations().len(),
+            2,
+            "nothing was filtered out ahead of the service: {call:?}"
+        );
+        assert_eq!(
+            fake.claims().len(),
+            claims_sent,
+            "an epoch refused at its evaluation is not claimed: {call:?}"
+        );
+        let pool = fake.pool.lock().expect("lock poisoned");
+        assert_eq!(
+            pool.keys().map(|(_, epoch)| *epoch).collect::<Vec<_>>(),
+            vec![EPOCH + 1],
+            "a refused epoch records nothing: {call:?}"
+        );
+    }
+}
+
+/// RFC-0019: a record inside the window can be ahead of the service's
 /// epochs only while the service's applied time lags. Served unclaimed, it
 /// would be spent once the cursor moved past it, so the request fails as
-/// unavailable for a retry, which reaches the submitter as `UNAVAILABLE`.
+/// unavailable for a retry, which reaches the submitter as `UNAVAILABLE` —
+/// whichever of the two calls the service refuses the epoch on.
 #[tokio::test]
 async fn an_epoch_ahead_fails_the_request_for_a_retry() {
-    let fake = FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST)
-        .with_refused_items(&[("t2", ClaimRefusal::CLAIM_REFUSAL_EPOCH_AHEAD)]);
-    let client = Arc::new(serve(fake.clone()).await);
-    let metrics = Arc::new(Metrics::new());
-    let stage = TransactionSyncFingerprinter::new(
-        Arc::new(MockInner::with_pages(vec![vec![
-            spending("t1"),
-            spending("t2"),
-        ]])),
-        client,
-        signer(&enclave()),
-        Arc::clone(&metrics),
-    );
-
-    let result = stage
-        .load_changes("consent-1", "account-1", "token", options())
+    for call in [Call::Evaluate, Call::Claim] {
+        let fake = FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST).refusing(
+            EPOCH + 1,
+            call,
+            EpochRefusal::EPOCH_REFUSAL_AHEAD,
+        );
+        let metrics = Arc::new(Metrics::new());
+        let stage = stage_against(
+            &fake,
+            vec![vec![spending("t1"), spending_late("t2")]],
+            &metrics,
+        )
         .await;
-    assert!(
-        matches!(result, Err(DomainError::TemporarilyUnavailable { .. })),
-        "a record ahead of the service's epochs must not be served unclaimed"
-    );
-    assert_eq!(
-        fake.seen.lock().expect("lock poisoned").len(),
-        1,
-        "the page was sent and answered"
-    );
-    assert_eq!(
-        metrics
-            .fingerprint_pages_total
-            .get_or_create(&OutcomeLabel {
-                outcome: "refused_epoch_ahead".to_string(),
-            })
-            .get(),
-        1,
-    );
+
+        let result = stage
+            .load_changes("consent-1", "account-1", "token", options())
+            .await;
+        assert!(
+            matches!(result, Err(DomainError::TemporarilyUnavailable { .. })),
+            "a record ahead of the service's epochs must not be served unclaimed: {call:?}"
+        );
+        assert_eq!(
+            fake.evaluations().len(),
+            2,
+            "both epochs were sent and answered: {call:?}"
+        );
+        assert_eq!(
+            pages_counted(&metrics, "refused_epoch_ahead"),
+            1,
+            "{call:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1137,37 +1468,69 @@ async fn a_verdict_this_client_cannot_read_is_not_treated_as_a_claim() {
     );
 }
 
+/// Whether `needle` occurs anywhere in `haystack`.
+fn holds(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// RFC-0020: the service is sent blinded points, and later the fingerprints
+/// to record. Nothing it receives holds a field of the transaction, and the
+/// fingerprint it records is nonetheless the one its key yields over the
+/// record's canonical preimage.
 #[tokio::test]
-async fn a_page_maps_onto_the_wire_as_the_network_expects() {
-    let (fake, _) = run_with(DedupStatus::DEDUP_STATUS_FIRST, vec![vec![spending("t1")]]).await;
+async fn the_service_is_sent_no_transaction_field() {
+    let settled = started() - Duration::days(2);
+    let record = spending_at("t1", settled);
+    let (fake, fingerprints) =
+        run_with(DedupStatus::DEDUP_STATUS_FIRST, vec![vec![record.clone()]]).await;
+    let preimage = preimage_of(&record);
+    let fingerprint = fake.key.fingerprint(&preimage);
+    assert_eq!(fingerprints[0], Ok(fingerprint));
 
-    let seen = fake.seen.lock().expect("lock poisoned");
-    let request = seen.first().expect("the service was called");
-    assert_eq!(request.loader_context.len(), 32, "a 32-byte batch context");
-
-    let item = request.transaction_batch.first().expect("one item");
-    assert_eq!(item.item_id.as_str(), "t1");
-
-    let data = item
-        .transaction_data
-        .as_ref()
-        .expect("transaction data is always set");
-    assert_eq!(data.bank_identifier.as_str(), "dbc:GB:NWBK");
-    assert_eq!(
-        data.direction,
-        Direction::DIRECTION_DEBIT,
-        "any other direction forks the fingerprint for the same transaction",
+    // What an evaluate page holds: who asks, the epoch, and one point.
+    let evaluations = fake.evaluations();
+    let page = evaluations.first().expect("the service was asked");
+    assert_eq!(page.l2_chain_id, L2_CHAIN_ID);
+    assert_eq!(page.fs_epoch, EPOCH);
+    assert_eq!(page.blinded.len(), 1);
+    assert_eq!(page.blinded[0].len(), BLINDED_POINT_LEN);
+    assert_ne!(
+        page.blinded[0].as_ref(),
+        &unblinded_point(&preimage),
+        "blinded: not the record's own point, which anyone could test a candidate against"
     );
 
-    let WireMoney {
-        currency,
-        units,
-        atto,
-        ..
-    } = data.amount.as_ref().expect("amount is always set");
-    assert_eq!(currency.inner(), 978, "EUR as its ISO-4217 numeric code");
-    assert_eq!(*units, 12);
-    assert_eq!(*atto, 340_000_000_000_000_000);
+    // What a claim holds: the cursor, the epoch, the record's id and its
+    // fingerprint.
+    let claims = fake.claims();
+    let claim = claims.first().expect("the service was asked");
+    assert_eq!(claim.l2_chain_id, L2_CHAIN_ID);
+    assert_eq!(claim.fs_epoch, EPOCH);
+    assert_eq!(claim.loader_context.len(), 32, "a 32-byte batch context");
+    assert_eq!(claim.items.len(), 1);
+    assert_eq!(claim.items[0].item_id.as_str(), "t1");
+    assert_eq!(claim.items[0].fingerprint.as_ref(), &fingerprint);
+
+    // The bytes of both requests, as they crossed the wire.
+    let sent = [
+        page.encode_to_vec(&mut Default::default()),
+        claim.encode_to_vec(&mut Default::default()),
+    ]
+    .concat();
+    let settled_secs = u64::try_from(settled.timestamp()).expect("after 1970");
+    let atto = 340_000_000_000_000_000u64;
+    for (field, needle) in [
+        ("the canonical preimage", preimage.as_slice()),
+        ("the bank identifier", b"dbc:GB:NWBK".as_slice()),
+        ("the bank identifier's value", b"NWBK"),
+        ("the settlement instant", &settled_secs.to_be_bytes()),
+        ("the settlement instant", &settled_secs.to_le_bytes()),
+        ("the amount", &atto.to_be_bytes()),
+        ("the amount", &atto.to_le_bytes()),
+    ] {
+        assert!(!holds(&sent, needle), "the service was sent {field}");
+    }
+    assert!(holds(&sent, b"t1"), "the search finds what is there");
 }
 
 /// Drive the pagination loop the orchestrator runs, returning how many records
@@ -1205,25 +1568,23 @@ async fn every_page_of_a_batch_claims_under_one_context() {
     // a page that claimed elsewhere would be missing from the batch a seal
     // binds, and its records would be unsettleable.
     let fake = FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST);
-    let client = Arc::new(serve(fake.clone()).await);
-    let inner = Arc::new(MockInner::with_pages(vec![
-        vec![spending("t1"), spending("t2")],
-        vec![spending("t3")],
-        vec![spending("t4")],
-    ]));
-    let stage = TransactionSyncFingerprinter::new(
-        inner,
-        client,
-        signer(&enclave()),
-        Arc::new(Metrics::new()),
-    );
+    let stage = stage_against(
+        &fake,
+        vec![
+            vec![spending("t1"), spending("t2")],
+            vec![spending("t3")],
+            vec![spending("t4")],
+        ],
+        &Arc::new(Metrics::new()),
+    )
+    .await;
 
     let delivered = drive(&stage).await;
     assert_eq!(delivered, 4, "every record on every page is fingerprinted");
 
-    let seen = fake.seen.lock().expect("lock poisoned");
-    assert_eq!(seen.len(), 3, "one call per page");
-    let contexts: Vec<_> = seen.iter().map(|r| r.loader_context.clone()).collect();
+    let claims = fake.claims();
+    assert_eq!(claims.len(), 3, "one claim per page");
+    let contexts: Vec<_> = claims.iter().map(|r| r.loader_context.clone()).collect();
     assert!(
         contexts.windows(2).all(|w| w[0] == w[1]),
         "all pages of a batch claim under one context",
@@ -1236,18 +1597,14 @@ async fn a_retried_batch_claims_under_the_same_context() {
     // cursor. A fresh context per attempt would lose every record of the retry
     // to the abandoned attempt, for the whole claim window.
     let fake = FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST);
-    let client = Arc::new(serve(fake.clone()).await);
-    // One page per attempt.
-    let inner = Arc::new(MockInner::with_pages(vec![
-        vec![spending("t1")],
-        vec![spending("t1")],
-    ]));
-    let stage = TransactionSyncFingerprinter::new(
-        inner,
-        client,
-        signer(&enclave()),
-        Arc::new(Metrics::new()),
-    );
+    // One page per attempt, the same record on both.
+    let record = spending("t1");
+    let stage = stage_against(
+        &fake,
+        vec![vec![record.clone()], vec![record]],
+        &Arc::new(Metrics::new()),
+    )
+    .await;
 
     for _ in 0..2 {
         stage
@@ -1256,11 +1613,20 @@ async fn a_retried_batch_claims_under_the_same_context() {
             .expect("the page loads");
     }
 
-    let seen = fake.seen.lock().expect("lock poisoned");
-    assert_eq!(seen.len(), 2, "both attempts reached the service");
+    let claims = fake.claims();
+    assert_eq!(claims.len(), 2, "both attempts reached the service");
     assert_eq!(
-        seen[0].loader_context, seen[1].loader_context,
+        claims[0].loader_context, claims[1].loader_context,
         "a retry must re-claim under the context it used before",
+    );
+    assert_eq!(
+        claims[0].items, claims[1].items,
+        "and re-claims the same fingerprint, so the claim is idempotent",
+    );
+    let evaluations = fake.evaluations();
+    assert_ne!(
+        evaluations[0].blinded, evaluations[1].blinded,
+        "from a blinding of its own: the service cannot tell the two evaluations are one record",
     );
 }
 
@@ -1312,8 +1678,12 @@ impl TransactionSyncIntegration for CommittedInner {
 }
 
 fn proved(id: &str) -> CommitmentChange<TransactionChange> {
+    proved_change(spending(id))
+}
+
+fn proved_change(change: TransactionChange) -> CommitmentChange<TransactionChange> {
     CommitmentChange {
-        change: spending(id),
+        change,
         prev_proof: None,
         prev_value: None,
         curr_proof: CommitmentProof {
@@ -1656,19 +2026,27 @@ async fn a_sealed_batch_carries_an_enclave_signature_a_verifier_accepts() {
     assert_eq!(seals_counted(&metrics, "sealed"), 1);
 }
 
-/// A sync whose records the service recorded in two pools (they settled in
-/// two key epochs) is sealed once per pool and settled once: two proposals
-/// naming their pools, two seal ids from one context, and one enclave
-/// signature over the totals of both (RFC-0015).
+/// A sync whose records settled in two key epochs claims into two pools and
+/// is sealed once per pool and settled once: two proposals naming their
+/// pools, two seal ids from one context, and one enclave signature over the
+/// totals of both (RFC-0015).
 #[tokio::test]
 async fn a_sync_straddling_an_epoch_boundary_is_sealed_once_per_pool_and_settled_once() {
-    let (fake, _enclave, metrics, summary) = sealed_sync(
-        FakeFs::sealing().with_late_items(&["t2"]),
+    let (fake, _enclave, metrics, batch) = sealed_sync_of(
+        FakeFs::sealing(),
         10,
-        &["t1", "t2"],
+        vec![
+            settled_as_is(proved("t1")),
+            settled_as_is(proved_change(spending_late("t2"))),
+        ],
+        Currency::Euro,
     )
     .await;
+    let BatchLoadingState::Finished(summary) = batch.state else {
+        unreachable!("one page, released with the commitment")
+    };
     let epoch = fake.committee.epoch;
+    assert_eq!(epoch, EPOCH, "the committee's epoch is the calendar's");
 
     let proposals = fake.proposals.lock().expect("lock poisoned");
     assert_eq!(proposals.len(), 2, "one proposal per pool");
@@ -1781,14 +2159,13 @@ async fn a_batch_with_a_refused_record_seals_over_the_settled_ones() {
         "and still the rate it was refused at"
     );
 
-    let seen = fake.seen.lock().expect("lock poisoned");
-    assert_eq!(seen.len(), 1);
+    let (evaluations, claims) = (fake.evaluations(), fake.claims());
+    assert_eq!((evaluations.len(), claims.len()), (1, 1));
     assert_eq!(
-        seen[0].transaction_batch.len(),
-        1,
-        "the refused record was never sent to the service"
+        (evaluations[0].blinded.len(), claims[0].items.len()),
+        (1, 1),
+        "the refused record was neither evaluated nor claimed"
     );
-    drop(seen);
 
     let BatchLoadingState::Finished(summary) = batch.state else {
         unreachable!("one page, released with the commitment")
@@ -1873,7 +2250,7 @@ async fn an_unregistered_deployment_sends_nothing_and_fails_the_sync_for_a_retry
         "{error:?}"
     );
     assert!(
-        fake.seen.lock().expect("lock poisoned").is_empty(),
+        fake.evaluations().is_empty() && fake.claims().is_empty(),
         "no page was sent"
     );
     assert!(
@@ -1910,19 +2287,28 @@ async fn a_page_from_an_enclave_the_service_does_not_hold_is_refused() {
     );
 }
 
-/// What the service verifies on a claim page, rebuilt from the request it
-/// received, is what the enclave signed: the signature verifies under the
-/// enclave's key.
+/// What the service verifies on an evaluate page and on a claim, rebuilt
+/// from the request it received, is what the enclave signed: both
+/// signatures verify under the enclave's key.
 #[tokio::test]
-async fn every_claim_page_is_signed_by_the_enclave() {
+async fn every_request_is_signed_by_the_enclave() {
     let (fake, _fingerprints) =
         run_with(DedupStatus::DEDUP_STATUS_FIRST, vec![vec![spending("t1")]]).await;
-    let seen = fake.seen.lock().expect("lock poisoned");
-    let request = seen.first().expect("the service was called");
-    assert_eq!(request.attester.as_ref(), &attester_address());
-    assert_eq!(request.enclave_pk.as_ref(), &enclave().public_key());
+    let evaluations = fake.evaluations();
+    let page = evaluations.first().expect("the service was asked");
+    assert_eq!(page.attester.as_ref(), &attester_address());
+    assert_eq!(page.enclave_pk.as_ref(), &enclave().public_key());
     assert_eq!(
-        request.page_sig.len(),
+        page.page_sig.len(),
+        64,
+        "authenticated: the service accepted it"
+    );
+    let claims = fake.claims();
+    let claim = claims.first().expect("the service was asked");
+    assert_eq!(claim.attester.as_ref(), &attester_address());
+    assert_eq!(claim.enclave_pk.as_ref(), &enclave().public_key());
+    assert_eq!(
+        claim.claim_sig.len(),
         64,
         "authenticated: the service accepted it"
     );

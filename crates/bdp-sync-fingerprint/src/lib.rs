@@ -4,6 +4,15 @@
 //! (`F`), computed where the record data already is rather than by a downstream
 //! consumer re-deriving it from the fields on the wire.
 //!
+//! The fingerprint is computed in the enclave (RFC-0020). Per page, the
+//! stage builds each record's canonical preimage, takes its key epoch from
+//! the deployment's calendar, and groups the page by epoch; per epoch it
+//! blinds the records' points, has the fingerprint service evaluate them,
+//! unblinds and finalizes each answer into `F`, and claims the fingerprints
+//! in the epoch's pool. The service is sent blinded points and, later,
+//! fingerprints: no field of a transaction. A blinding scalar and the point
+//! it unblinds live for one evaluation and are never logged or stored.
+//!
 //! When the sync finishes, [`seal`] asks the same service to certify what the
 //! whole batch won — the distinct fingerprints and their fold, signed by the
 //! enclave (RFC-0015). The claim and the seal live in one
@@ -55,17 +64,19 @@
 //!
 //! # Authentication
 //!
-//! A claim writes to the service's replicated state — the first claim of a
-//! fingerprint wins it — so the service accepts a page only with the enclave's
-//! signature over it (`page_sig`, `bdp_seal_codec::request::ClaimPageFields`),
-//! from a key L2's `EnclaveRegistry` records as an active deployment of
-//! `fingerprint.attester`. The stage signs each page with the
+//! An evaluation applies the epoch's key to the points it is handed, and a
+//! claim writes to the service's replicated state — the first claim of a
+//! fingerprint wins it — so the service accepts either only with the
+//! enclave's signature over it (`page_sig` under tag `0x18`, `claim_sig`
+//! under `0x19`; the layouts are the service's own), from a key L2's
+//! `EnclaveRegistry` records as an active deployment of
+//! `fingerprint.attester`. The stage signs each request with the
 //! [`RequestSigner`](bdp_sync_prover::RequestSigner) boot hands it, over the
 //! bytes the client rebuilds from the request it is about to send.
 //!
 //! An **unregistered** deployment signs nothing and sends nothing: the
-//! service would refuse the page, and a refused page is served without
-//! fingerprints, spending its records. The stage fails the request as
+//! service would refuse the request, and refused records are served without
+//! fingerprints, which spends them. The stage fails the request as
 //! unavailable instead, like any other retryable failure, until the operator
 //! installs the registration.
 //!
@@ -86,22 +97,30 @@
 //! from the batch's starting cursor, so a re-fetch re-derives it and whatever
 //! the failed page already claimed returns as an idempotent re-claim.
 //!
-//! A response that leaves a record out or cuts its fingerprint short fails the
-//! request too: it may be a service that broke mid-answer, and serving it
-//! would spend the whole page.
+//! An answer that leaves a record out, names one twice or evaluates one to
+//! something that is no point of the group is asked for again, twice at
+//! most — an evaluation blinded again, a claim re-claiming idempotently —
+//! and then fails the request too: it may be a service that broke
+//! mid-answer, and serving it would spend the epoch's records. An
+//! evaluation is not a claim, so a request that fails between the two has
+//! recorded nothing.
 //!
 //! A **non-retryable** failure — a request the service refused on its merits,
 //! a verdict this build cannot read — is not repeated. The page is served, and
-//! every record on it carries
-//! [`NotFingerprinted::ServiceError`](crate::claim::NotFingerprinted::ServiceError).
+//! every record of the epoch whose request failed carries
+//! [`NotFingerprinted::ServiceError`](crate::claim::NotFingerprinted::ServiceError);
+//! the page's other epochs are requests of their own and keep their answers.
 //!
-//! Everything else about absence stays routine. A record whose key epoch the
-//! service no longer serves comes back refused, per record, as
+//! Everything else about absence stays routine. A key epoch the service no
+//! longer serves comes back refused, on the evaluation or on the claim, and
+//! each of its records is delivered as
 //! [`SettledTooLongAgo`](crate::claim::NotFingerprinted::SettledTooLongAgo),
-//! while the rest of its page is claimed (RFC-0019); a record settled after the
-//! request's end waits for a later day's sync as
-//! [`FutureDated`](crate::claim::NotFingerprinted::FutureDated). A record the
-//! service refuses as in an epoch *ahead* of its own is not routine: the
+//! while the page's other epochs are claimed (RFC-0019); a record settled
+//! after the request's end waits for a later day's sync as
+//! [`FutureDated`](crate::claim::NotFingerprinted::FutureDated), and one
+//! whose bank identifier the canonical preimage cannot hold is delivered as
+//! [`UnsupportedBankIdentifier`](crate::claim::NotFingerprinted::UnsupportedBankIdentifier).
+//! An epoch the service refuses as *ahead* of its own is not routine: the
 //! service's time lags, and the request fails retryably like a page the
 //! service could not answer.
 //!
@@ -110,7 +129,7 @@
 //! Presence is the consumer's signal, and it carries one meaning: **this record
 //! is in this batch's claim pool.** A record the service reports as a duplicate
 //! — one another party claimed first — is delivered with no fingerprint even
-//! though the service returned one for it, because it belongs to that party's
+//! though the enclave computed one for it, because it belongs to that party's
 //! batch and not to ours.
 //!
 //! That keeps the wire honest for the settlement path this feeds: a total

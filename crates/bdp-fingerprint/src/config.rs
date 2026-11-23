@@ -9,6 +9,8 @@
 //!     tls_enabled = true                      # optional, defaults to false (plaintext)
 //!     attester = "0x1234…"                    # required — this SRA's L2 address
 //!                                             #            (its wallet key's Ethereum address)
+//!     l2_chain_id = 54321                     # required — the chain id of the L2 the
+//!                                             #            deployment is registered on
 //!
 //!     calendar {
 //!         genesis_secs = 1767225600           # required — the network's epoch-0 instant
@@ -51,7 +53,8 @@ const DEFAULT_DAY_SECS: NonZeroU32 = NonZeroU32::new(86_400).expect("non-zero");
 ///
 /// # No default endpoint, and no `Default` impl
 ///
-/// [`endpoint`](Self::endpoint), [`attester`](Self::attester) and the
+/// [`endpoint`](Self::endpoint), [`attester`](Self::attester),
+/// [`l2_chain_id`](Self::l2_chain_id) and the
 /// [`calendar`](Self::calendar)'s genesis are **required**: a deployment
 /// that omits them fails to start, naming the missing key. That is
 /// deliberate, and the absence of a `Default` impl is what
@@ -114,7 +117,8 @@ pub struct FingerprintConfig {
     /// one attester covers every BDP instance the SRA runs. It is used here to
     /// derive the batch's deduplication context, which the settled protocol
     /// binds to the attester so two SRAs can never share a claim pool, and it
-    /// is the attester every claim page and seal proposal names.
+    /// is the attester every evaluate page, fingerprint claim and seal
+    /// proposal names.
     ///
     /// The address must be the address of the wallet key that signs this
     /// deployment's registration (`cli attester keygen` prints both). The
@@ -130,20 +134,39 @@ pub struct FingerprintConfig {
     #[serde(deserialize_with = "de_attester")]
     pub attester: [u8; 20],
 
+    /// The chain id of the L2 this deployment is registered on (RFC-0020).
+    /// **Required.**
+    ///
+    /// It is the chain whose `EnclaveRegistry` records the enclave under
+    /// [`attester`](Self::attester), the `--chain-id` its registration was
+    /// sent with. Every evaluate page and fingerprint claim
+    /// carries it inside the enclave's signature, so a request signed for
+    /// one L2 cannot be presented as another's; a deduplication service
+    /// that serves more than one L2 reads it to tell them apart.
+    ///
+    /// No default, for the reason the endpoint has none: any placeholder
+    /// would start cleanly and name the wrong chain without an error to
+    /// show for it.
+    pub l2_chain_id: u64,
+
     /// The fingerprint service's epoch calendar (RFC-0020). **Required**,
     /// for its [`genesis_secs`](CalendarConfig::genesis_secs).
     ///
-    /// Disclosed in the runtime manifest as `fingerprint_genesis_secs` and
-    /// `fingerprint_day_secs`, so a verifier can refuse a deployment that
-    /// runs another calendar than its network's.
+    /// The enclave derives each record's key epoch from it: the epoch whose
+    /// key evaluates the record's blinded point, and the claim pool its
+    /// fingerprint is recorded in. Disclosed in the runtime manifest as
+    /// `fingerprint_genesis_secs` and `fingerprint_day_secs`, so a verifier
+    /// can refuse a deployment that runs another calendar than its
+    /// network's.
     pub calendar: CalendarConfig,
 
     /// Per-call deadline in seconds. Strictly positive: a zero would time
     /// every call out at once, so it is refused when the file is read.
     ///
-    /// The compute call records each fingerprint through consensus, so it is
-    /// materially slower than a local computation and this bounds its effect on
-    /// sync latency. On timeout the fingerprint is omitted, never retried inline.
+    /// An evaluation is a committee round and a claim records each
+    /// fingerprint through consensus, so both are materially slower than a
+    /// local computation and this bounds their effect on sync latency. A
+    /// call that times out fails the sync request for a retry.
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: NonZeroU64,
 
@@ -185,7 +208,7 @@ pub struct FingerprintConfig {
     /// still naming it is refused at startup instead of silently ignored.
     ///
     /// The provider used to sign its seal proposals with the organisation's
-    /// attester key. Claim pages and seals are now signed by the enclave, so
+    /// attester key. Every request is signed by the enclave, so
     /// the key has no use here, and a config that still points at it
     /// usually means the key is still on this host — which is what the
     /// change exists to end.
@@ -290,13 +313,13 @@ fn de_seal_attempts<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D
 
 impl FingerprintConfig {
     /// A configuration for one `host:port` endpoint, with every optional field
-    /// at its default — plaintext, the zero attester, and a calendar whose
-    /// genesis is the Unix epoch.
+    /// at its default — plaintext, the zero attester, chain id zero, and a
+    /// calendar whose genesis is the Unix epoch.
     ///
     /// The endpoint is the one thing a caller must supply, mirroring what the
     /// config file requires. The attester defaults to the zero address and
-    /// the calendar's genesis to zero, which is fine for tests and wrong for
-    /// a deployment — hence no `Default` impl and no serde default for the
+    /// the chain id and the calendar's genesis to zero, which is fine for
+    /// tests and wrong for a deployment — hence no `Default` impl and no serde default for the
     /// real fields.
     ///
     /// The endpoint is checked the way the config-file path checks it, so
@@ -313,6 +336,7 @@ impl FingerprintConfig {
             endpoint,
             tls_enabled: false,
             attester: [0u8; 20],
+            l2_chain_id: 0,
             calendar: CalendarConfig {
                 genesis_secs: 0,
                 day_secs: DEFAULT_DAY_SECS,
@@ -396,7 +420,7 @@ mod tests {
     #[test]
     fn a_zero_deadline_is_refused() {
         let err = serde_json::from_str::<FingerprintConfig>(
-            r#"{"endpoint":"fs.internal:9090","attester":"0x00112233445566778899aabbccddeeff00112233","calendar":{"genesis_secs":1767225600},"timeout_secs":0}"#,
+            r#"{"endpoint":"fs.internal:9090","attester":"0x00112233445566778899aabbccddeeff00112233","l2_chain_id":54321,"calendar":{"genesis_secs":1767225600},"timeout_secs":0}"#,
         )
         .expect_err("zero is refused");
         assert!(err.to_string().contains("nonzero"), "{err}");
@@ -406,12 +430,13 @@ mod tests {
     fn the_endpoint_is_required_but_the_knobs_are_not() {
         // Only the required keys: the optional fields fall back to canonical values.
         let cfg: FingerprintConfig = serde_json::from_str(
-            r#"{"endpoint":"fs.internal:9090","attester":"0x00112233445566778899aabbccddeeff00112233","calendar":{"genesis_secs":1767225600}}"#,
+            r#"{"endpoint":"fs.internal:9090","attester":"0x00112233445566778899aabbccddeeff00112233","l2_chain_id":54321,"calendar":{"genesis_secs":1767225600}}"#,
         )
         .expect("minimal config");
         assert_eq!(cfg.endpoint, "fs.internal:9090");
         assert_eq!(cfg.attester[0], 0x00);
         assert_eq!(cfg.attester[19], 0x33);
+        assert_eq!(cfg.l2_chain_id, 54_321);
         assert_eq!(cfg.calendar.genesis_secs, 1_767_225_600);
         assert_eq!(cfg.calendar.day_secs, DEFAULT_DAY_SECS);
         assert_eq!(cfg.timeout_secs, DEFAULT_TIMEOUT_SECS);
@@ -420,7 +445,7 @@ mod tests {
 
     #[test]
     fn seal_attempts_are_at_least_one() {
-        let required = r#""attester":"0x00112233445566778899aabbccddeeff00112233","calendar":{"genesis_secs":1767225600}"#;
+        let required = r#""attester":"0x00112233445566778899aabbccddeeff00112233","l2_chain_id":54321,"calendar":{"genesis_secs":1767225600}"#;
         let five: FingerprintConfig = serde_json::from_str(&format!(
             r#"{{"endpoint":"h:1",{required},"seal_attempts":5}}"#
         ))
@@ -441,7 +466,8 @@ mod tests {
     fn a_missing_endpoint_is_a_startup_error_naming_the_key() {
         // The whole point of having no `Default`: this must fail, not resolve to
         // some placeholder address that fingerprints nothing.
-        let attester = r#""attester":"0x00112233445566778899aabbccddeeff00112233""#;
+        let attester =
+            r#""attester":"0x00112233445566778899aabbccddeeff00112233","l2_chain_id":54321"#;
 
         let err = serde_json::from_str::<FingerprintConfig>(&format!(r#"{{{attester}}}"#))
             .expect_err("endpoint is required");
@@ -459,10 +485,24 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_chain_id_is_a_startup_error_naming_the_key() {
+        // A chain id that resolved to some default would sign every request
+        // for a chain the deployment is not registered on.
+        let err = serde_json::from_str::<FingerprintConfig>(
+            r#"{"endpoint":"fs.internal:9090","attester":"0x00112233445566778899aabbccddeeff00112233","calendar":{"genesis_secs":1767225600}}"#,
+        )
+        .expect_err("l2_chain_id is required");
+        assert!(
+            err.to_string().contains("l2_chain_id"),
+            "error should name the key: {err}"
+        );
+    }
+
+    #[test]
     fn a_calendar_without_its_genesis_is_a_startup_error_naming_the_key() {
         // A genesis that resolved to some default would evaluate every
         // record under the wrong epoch's key and report no error.
-        let required = r#""endpoint":"fs.internal:9090","attester":"0x00112233445566778899aabbccddeeff00112233""#;
+        let required = r#""endpoint":"fs.internal:9090","attester":"0x00112233445566778899aabbccddeeff00112233","l2_chain_id":54321"#;
 
         let err = serde_json::from_str::<FingerprintConfig>(&format!(r#"{{{required}}}"#))
             .expect_err("calendar is required");
@@ -483,7 +523,7 @@ mod tests {
 
     #[test]
     fn a_zero_length_day_is_refused() {
-        let required = r#""endpoint":"fs.internal:9090","attester":"0x00112233445566778899aabbccddeeff00112233""#;
+        let required = r#""endpoint":"fs.internal:9090","attester":"0x00112233445566778899aabbccddeeff00112233","l2_chain_id":54321"#;
 
         let compressed: FingerprintConfig = serde_json::from_str(&format!(
             r#"{{{required},"calendar":{{"genesis_secs":1767225600,"day_secs":60}}}}"#
@@ -501,7 +541,8 @@ mod tests {
     #[test]
     fn an_endpoint_that_names_no_destination_is_a_startup_error() {
         // Each of these would start the process and then reach nothing.
-        let attester = r#""attester":"0x00112233445566778899aabbccddeeff00112233""#;
+        let attester =
+            r#""attester":"0x00112233445566778899aabbccddeeff00112233","l2_chain_id":54321"#;
 
         for bad in [
             r#""fs.internal""#,              // no port: nothing to dial
@@ -524,7 +565,7 @@ mod tests {
 
     #[test]
     fn tls_is_off_unless_the_flag_says_otherwise() {
-        let required = r#""attester":"0x00112233445566778899aabbccddeeff00112233","calendar":{"genesis_secs":1767225600}"#;
+        let required = r#""attester":"0x00112233445566778899aabbccddeeff00112233","l2_chain_id":54321,"calendar":{"genesis_secs":1767225600}"#;
 
         let plaintext: FingerprintConfig = serde_json::from_str(&format!(
             r#"{{"endpoint":"fingerprint.example:8443",{required}}}"#
@@ -551,11 +592,11 @@ mod tests {
     #[test]
     fn an_attester_is_accepted_with_or_without_the_prefix_and_never_malformed() {
         let bare: FingerprintConfig = serde_json::from_str(
-            r#"{"endpoint":"h:1","attester":"00112233445566778899aabbccddeeff00112233","calendar":{"genesis_secs":1767225600}}"#,
+            r#"{"endpoint":"h:1","attester":"00112233445566778899aabbccddeeff00112233","l2_chain_id":54321,"calendar":{"genesis_secs":1767225600}}"#,
         )
         .expect("a bare hex address");
         let prefixed: FingerprintConfig = serde_json::from_str(
-            r#"{"endpoint":"h:1","attester":"0x00112233445566778899aabbccddeeff00112233","calendar":{"genesis_secs":1767225600}}"#,
+            r#"{"endpoint":"h:1","attester":"0x00112233445566778899aabbccddeeff00112233","l2_chain_id":54321,"calendar":{"genesis_secs":1767225600}}"#,
         )
         .expect("a 0x-prefixed address");
         assert_eq!(bare.attester, prefixed.attester);

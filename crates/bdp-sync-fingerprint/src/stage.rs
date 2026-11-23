@@ -1,6 +1,7 @@
 //! The fingerprinting decorator and the types it threads through the pipeline.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -9,8 +10,8 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use bdp_fingerprint::{
-    ClaimPage, FingerprintClient, FingerprintError, FingerprintOutcome, FingerprintRequestItem,
-    RecordFingerprint, UnsignedClaimPage,
+    ClaimRefusal, DedupVerdict, FingerprintClient, FingerprintError, FingerprintOutcome,
+    FingerprintRequestItem, RecordFingerprint, UnsignedEvaluatePage, UnsignedFingerprintClaim,
 };
 use bdp_integration::error::DomainError;
 use bdp_integration::transaction::{After, Transaction, TransactionChange};
@@ -21,7 +22,8 @@ use bdp_integration::{
 use bdp_metrics::{Metrics, OutcomeLabel};
 use bdp_sync_commitment::CommitmentChange;
 use bdp_sync_exchange_rate::{HasRecord, HasSettlement};
-use bdp_sync_prover::{Claim, ProvedChange, RequestSigner};
+use bdp_sync_prover::oprf::{self, Blinding};
+use bdp_sync_prover::{Claim, ProvedChange, RequestSignError, RequestSigner};
 
 use crate::claim::{self, ClaimRequest, NotFingerprinted};
 
@@ -30,10 +32,59 @@ use crate::claim::{self, ClaimRequest, NotFingerprinted};
 /// own tag style, since the derivation is a contract shared with it.
 const CTX_DOMAIN: &[u8] = b"PSO-FP-v1-BDP-CTX";
 
-/// How many more times a page is asked for when the answer leaves a record
-/// out or cuts its fingerprint short. A re-ask under the same context
-/// re-claims idempotently.
+/// How many more times a request is made when the answer leaves a record
+/// out, names one twice or evaluates one to something that is no point. An
+/// evaluation asked again is blinded again; a claim asked again under the
+/// same context re-claims idempotently.
 const INCOMPLETE_ANSWER_RETRIES: usize = 2;
+
+/// Why one key epoch's records were not fingerprinted.
+enum Fault {
+    /// The enclave does not sign the request, so nothing was sent.
+    Unsigned(RequestSignError),
+    /// The service did not answer the request with what it asked for.
+    Service(FingerprintError),
+}
+
+impl From<RequestSignError> for Fault {
+    fn from(e: RequestSignError) -> Self {
+        Self::Unsigned(e)
+    }
+}
+
+impl From<FingerprintError> for Fault {
+    fn from(e: FingerprintError) -> Self {
+        Self::Service(e)
+    }
+}
+
+/// What one key epoch's request came to: its answer, or the service's
+/// refusal of the epoch.
+type EpochAnswer<T> = Result<Result<T, ClaimRefusal>, Fault>;
+
+/// Make one request, and again while its answer is incomplete, up to
+/// [`INCOMPLETE_ANSWER_RETRIES`] more times.
+async fn asking_again<T, F>(
+    consent_id: &str,
+    account_id: &str,
+    mut ask: impl FnMut() -> F,
+) -> EpochAnswer<T>
+where
+    F: Future<Output = EpochAnswer<T>>,
+{
+    let mut result = ask().await;
+    for _ in 0..INCOMPLETE_ANSWER_RETRIES {
+        let Err(Fault::Service(e)) = &result else {
+            break;
+        };
+        if !e.is_incomplete_answer() {
+            break;
+        }
+        warn!(consent_id, account_id, error = %e, "fingerprint answer incomplete; asking again");
+        result = ask().await;
+    }
+    result
+}
 
 /// A change carrying the fingerprint of the record it concerns, or the reason
 /// it has none.
@@ -57,7 +108,8 @@ pub struct FingerprintedChange<C> {
     pub ctx: [u8; 32],
 }
 
-/// What a claimed record carries: the fingerprint the service recorded,
+/// What a claimed record carries: the fingerprint the enclave computed
+/// and the service recorded,
 /// and the amount the seal totals for it — the record's settlement amount
 /// (RFC-0017), decided once by [`claim::request_for`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,8 +270,8 @@ fn derive_ctx(attester: &[u8; 20], consent_id: &str, account_id: &str, after: &A
 pub struct TransactionSyncFingerprinter<B> {
     inner: Arc<B>,
     client: Arc<FingerprintClient>,
-    /// The enclave's signer for claim pages, and the attester they are
-    /// claimed for.
+    /// The enclave's signer for evaluate pages and fingerprint claims, and
+    /// the attester they are made for.
     signer: RequestSigner,
     /// This SRA's attester address, bound into every batch context.
     attester: [u8; 20],
@@ -228,7 +280,7 @@ pub struct TransactionSyncFingerprinter<B> {
 
 impl<B> TransactionSyncFingerprinter<B> {
     /// The stage over `inner`, claiming through `client` for `signer`'s
-    /// attester, each page signed by `signer`'s enclave.
+    /// attester, each request signed by `signer`'s enclave.
     pub fn new(
         inner: Arc<B>,
         client: Arc<FingerprintClient>,
@@ -262,17 +314,127 @@ impl<B> TransactionSyncFingerprinter<B> {
             .inc();
     }
 
-    /// One `compute_batch` call, timed.
-    async fn compute(
+    /// One call to the service, timed.
+    async fn timed<T>(
         &self,
-        page: ClaimPage,
-    ) -> Result<HashMap<String, FingerprintOutcome>, FingerprintError> {
+        call: impl Future<Output = Result<T, FingerprintError>>,
+    ) -> Result<T, FingerprintError> {
         let started = Instant::now();
-        let result = self.client.compute_batch(page).await;
+        let result = call.await;
         self.metrics
             .fingerprint_call_duration_seconds
             .observe(started.elapsed().as_secs_f64());
         result
+    }
+
+    /// The fingerprints of one key epoch's records, in `items`' order:
+    /// blind each preimage, have the service evaluate the page, unblind and
+    /// finalize.
+    ///
+    /// The blinding scalars are drawn here and consumed here, so an
+    /// evaluation asked again is blinded again, and neither a scalar nor an
+    /// unblinded point outlives the call.
+    async fn evaluate(
+        &self,
+        pool_epoch: u32,
+        items: &[&FingerprintRequestItem],
+    ) -> EpochAnswer<Vec<[u8; 32]>> {
+        let blindings: Vec<Blinding> = items
+            .iter()
+            .map(|item| oprf::blind(item.preimage()))
+            .collect();
+        let page = UnsignedEvaluatePage::new(
+            self.client.l2_chain_id(),
+            &self.attester,
+            &self.signer.enclave_pk(),
+            pool_epoch,
+            blindings.iter().map(Blinding::point),
+        );
+        let signature = self.signer.sign_evaluate_page(&page.signing_body())?;
+        let evaluated = match self
+            .timed(
+                self.client
+                    .evaluate_blinded(page.signed(&signature.signature)),
+            )
+            .await?
+        {
+            Ok(evaluated) => evaluated,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+
+        // The client answers with one point per blinded point or an error.
+        let of = blindings.len();
+        let fingerprints = blindings
+            .into_iter()
+            .zip(&evaluated)
+            .enumerate()
+            .map(|(index, (blinding, evaluated))| {
+                blinding
+                    .finalize(evaluated)
+                    .map_err(|_| FingerprintError::MalformedEvaluation { index, of })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Ok(fingerprints))
+    }
+
+    /// Record one key epoch's fingerprints in the `(ctx, pool_epoch)` pool
+    /// and return each record's verdict, in `items`' order.
+    async fn claim(
+        &self,
+        ctx: &[u8; 32],
+        pool_epoch: u32,
+        items: &[&FingerprintRequestItem],
+        fingerprints: &[[u8; 32]],
+    ) -> EpochAnswer<Vec<DedupVerdict>> {
+        let claim = UnsignedFingerprintClaim::new(
+            self.client.l2_chain_id(),
+            ctx,
+            &self.attester,
+            &self.signer.enclave_pk(),
+            pool_epoch,
+            items.iter().map(|item| item.item_id()).zip(fingerprints),
+        );
+        let signature = self.signer.sign_fingerprint_claim(&claim.signing_body())?;
+        Ok(self
+            .timed(self.client.claim_batch(claim.signed(&signature.signature)))
+            .await?)
+    }
+
+    /// Fingerprint and claim the records of one key epoch: one evaluation,
+    /// then one claim of what it yielded. An evaluation records nothing, so
+    /// a failure between the two has claimed nothing.
+    async fn fingerprint_epoch(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        ctx: &[u8; 32],
+        pool_epoch: u32,
+        items: &[&FingerprintRequestItem],
+    ) -> EpochAnswer<Vec<FingerprintOutcome>> {
+        let fingerprints = match asking_again(consent_id, account_id, || {
+            self.evaluate(pool_epoch, items)
+        })
+        .await?
+        {
+            Ok(fingerprints) => fingerprints,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let verdicts = match asking_again(consent_id, account_id, || {
+            self.claim(ctx, pool_epoch, items, &fingerprints)
+        })
+        .await?
+        {
+            Ok(verdicts) => verdicts,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(fingerprints
+            .into_iter()
+            .zip(verdicts)
+            .map(|(fingerprint, dedup)| FingerprintOutcome {
+                fingerprint: RecordFingerprint::new(fingerprint, pool_epoch),
+                dedup,
+            })
+            .collect()))
     }
 }
 
@@ -330,7 +492,7 @@ where
         // owns both the rules and the vocabulary they are reported in. Nothing
         // settled after the request's end is claimed (RFC-0019 B4): it belongs
         // to a later day's sync. How old a record may be is the service's
-        // rule, which it applies per record and reports as a refusal. The
+        // rule, which it applies per key epoch and reports as a refusal. The
         // settlement verdict is the stage below's: a record that cannot be
         // settled is not claimed (RFC-0017).
         let prepared: Vec<Result<ClaimRequest, NotFingerprinted>> = batch
@@ -338,163 +500,190 @@ where
             .iter()
             .map(|change| claim::request_for(change.record(), change.settlement(), end_timestamp))
             .collect();
-        let items: Vec<FingerprintRequestItem> = prepared
-            .iter()
-            .filter_map(|prepared| prepared.as_ref().ok().map(|r| r.item.clone()))
-            .collect();
 
-        // `None` once the page has been through the service and lost: every
-        // record it carried is a service fault rather than an unclaimed record.
-        let outcomes = if items.is_empty() {
+        // One evaluation and one claim per key epoch (RFC-0020): a request
+        // names one epoch, and a record's is the one its settlement instant
+        // selects on the deployment's calendar. Each record keeps its place
+        // on the page beside it.
+        let mut by_epoch: BTreeMap<u32, Vec<(usize, &FingerprintRequestItem)>> = BTreeMap::new();
+        for (position, prepared) in prepared.iter().enumerate() {
+            if let Ok(ClaimRequest { item, .. }) = prepared {
+                by_epoch
+                    .entry(self.client.pool_epoch(item.settlement_secs()))
+                    .or_default()
+                    .push((position, item));
+            }
+        }
+        let records: usize = by_epoch.values().map(Vec::len).sum();
+
+        // A record absent from here once the page has been through the
+        // service was in a request that failed in a way retrying cannot fix:
+        // a service fault rather than an unclaimed record.
+        let mut outcomes: HashMap<String, FingerprintOutcome> = HashMap::with_capacity(records);
+        if by_epoch.is_empty() {
             // Routine: a page of removals, or of records this sync does not claim.
             self.count_page("nothing_to_send");
-            Some(Default::default())
         } else {
-            // Signed by the enclave over the page exactly as it will be sent.
-            // Unregistered, nothing is sent: the service would refuse the page,
-            // and serving a refused page spends its records, so the request
-            // fails retryably instead (see the crate docs).
-            let page =
-                UnsignedClaimPage::new(&ctx, &self.attester, &self.signer.enclave_pk(), &items);
-            let signature = match self.signer.sign_claim_page(&page.signing_body()) {
-                Ok(signature) => signature,
-                Err(e) => {
-                    warn!(
-                        consent_id,
-                        account_id,
-                        records = items.len(),
-                        error = %e,
-                        "page not sent: the enclave does not sign it; failing the request so it can be retried",
-                    );
-                    self.count_page(e.label());
-                    return Err(DomainError::TemporarilyUnavailable {
-                        message: format!("fingerprinting unavailable: {e}"),
-                    });
-                }
-            };
-            let page = page.signed(&signature.signature);
-            let mut result = self.compute(page.clone()).await;
-            for _ in 0..INCOMPLETE_ANSWER_RETRIES {
-                let Err(e) = &result else { break };
-                if e.request_item().is_none() {
-                    break;
-                }
-                warn!(consent_id, account_id, error = %e, "fingerprint answer incomplete; asking again");
-                result = self.compute(page.clone()).await;
-            }
-            if let Some(request_item) = result
-                .as_ref()
-                .err()
-                .and_then(FingerprintError::request_item)
-            {
-                // Records filtered above are not in the request, so map back.
-                let page_position = prepared
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, prepared)| prepared.is_ok())
-                    .nth(request_item)
-                    .map(|(position, _)| position);
-                debug!(
-                    request_item,
-                    ?page_position,
-                    "fingerprint error names this record"
-                );
-            }
-
-            match result {
-                Ok(outcomes) => {
-                    for outcome in outcomes.values() {
-                        self.metrics
-                            .fingerprint_dedup_verdicts_total
-                            .get_or_create(&OutcomeLabel {
-                                outcome: outcome.dedup.label().to_string(),
-                            })
-                            .inc();
+            let mut page_outcome = "ok";
+            for (pool_epoch, group) in &by_epoch {
+                let items: Vec<&FingerprintRequestItem> =
+                    group.iter().map(|(_, item)| *item).collect();
+                let answer = self
+                    .fingerprint_epoch(consent_id, account_id, &ctx, *pool_epoch, &items)
+                    .await;
+                match answer {
+                    Ok(Ok(answered)) => {
+                        outcomes.extend(
+                            items
+                                .iter()
+                                .map(|item| item.item_id().to_string())
+                                .zip(answered),
+                        );
                     }
-                    // RFC-0019: a record refused as in an epoch ahead of the
-                    // service's means the service's applied time lags, not
-                    // that the record is early (see `claim::fails_the_request`).
-                    // Served unclaimed, the record would be spent once the
-                    // cursor moves past it, so the request fails retryably,
-                    // like a page the service could not answer; the retry
-                    // re-claims the rest of the page idempotently.
-                    let ahead = outcomes
-                        .values()
-                        .filter(|outcome| claim::fails_the_request(outcome.dedup))
-                        .count();
-                    if ahead > 0 {
+
+                    // A refusal is the epoch's, so every record of it on the
+                    // page carries it (RFC-0019).
+                    Ok(Err(refusal)) => {
+                        outcomes.extend(items.iter().map(|item| {
+                            (
+                                item.item_id().to_string(),
+                                FingerprintOutcome {
+                                    fingerprint: RecordFingerprint::new([0; 32], *pool_epoch),
+                                    dedup: DedupVerdict::Refused(refusal),
+                                },
+                            )
+                        }));
+                    }
+
+                    // Signed by the enclave over each request exactly as it
+                    // is sent. Unregistered, nothing is sent: the service
+                    // would refuse the request, and serving refused records
+                    // spends them, so the sync request fails retryably
+                    // instead (see the crate docs).
+                    Err(Fault::Unsigned(e)) => {
+                        warn!(
+                            consent_id,
+                            account_id,
+                            records,
+                            error = %e,
+                            "page not sent: the enclave does not sign it; failing the request so it can be retried",
+                        );
+                        self.count_page(e.label());
+                        return Err(DomainError::TemporarilyUnavailable {
+                            message: format!("fingerprinting unavailable: {e}"),
+                        });
+                    }
+
+                    Err(Fault::Service(e)) => {
+                        if let Some(request_item) = e.request_item() {
+                            // Records of other epochs, and records filtered
+                            // above, are not in the request, so map back.
+                            let page_position =
+                                group.get(request_item).map(|(position, _)| *position);
+                            debug!(
+                                request_item,
+                                ?page_position,
+                                "fingerprint error names this record"
+                            );
+                        }
+
+                        // Retryable: fail the whole request rather than serve a page
+                        // whose fingerprints are merely missing for now.
+                        //
+                        // Serving it would hand a consumer an absence indistinguishable
+                        // from a permanent one, and the consumer's response to a
+                        // permanent absence — skip the record and let its cursor move
+                        // past it — is irreversible: this batch's claims are keyed to
+                        // the cursor it started from, so once that cursor advances the
+                        // records it covered can never be claimed again. Failing here
+                        // costs a retry. Serving here costs the records.
+                        //
+                        // The retry is free of side effects by construction: the
+                        // context derives from the batch's starting cursor, so a
+                        // re-fetch re-derives it, a record's fingerprint is the same
+                        // under every blinding, and whatever this page already claimed
+                        // comes back as an idempotent re-claim.
+                        if e.is_retryable() {
+                            warn!(
+                                consent_id,
+                                account_id,
+                                records,
+                                error = %e,
+                                "fingerprinting failed retryably; failing the request so it can be retried",
+                            );
+                            self.count_page(e.label());
+                            // `TemporarilyUnavailable`, not `Internal`: it reaches the
+                            // consumer as `UNAVAILABLE`, the status a retry policy acts
+                            // on. Under `INTERNAL` a conforming client would treat the
+                            // batch as permanently failed and never come back for the
+                            // records this page could not fingerprint.
+                            return Err(DomainError::TemporarilyUnavailable {
+                                message: format!("fingerprinting unavailable: {e}"),
+                            });
+                        }
+
+                        // Not retryable: the service refused the request on its merits,
+                        // or this deployment's TLS setup is wrong; repeating it changes
+                        // nothing. The page is served, and every record of this epoch
+                        // says the fingerprint is missing because the service failed.
+                        // The page's other epochs are requests of their own and keep
+                        // what they were answered: a record already claimed stays in
+                        // the batch its pool is sealed over.
                         warn!(
                             consent_id,
                             account_id,
                             records = items.len(),
-                            ahead,
-                            "the fingerprint service refused records as in a key epoch ahead of \
-                             its own; failing the request so it can be retried",
+                            error = %e,
+                            "fingerprinting failed permanently; the epoch's records carry no fingerprints",
                         );
-                        self.count_page("refused_epoch_ahead");
-                        return Err(DomainError::TemporarilyUnavailable {
-                            message: format!(
-                                "fingerprinting unavailable: the service refused {ahead} record(s) \
-                                 as settled in a key epoch it does not serve yet; its applied \
-                                 time lags"
-                            ),
-                        });
+                        if page_outcome == "ok" {
+                            page_outcome = e.label();
+                        }
                     }
-                    self.count_page("ok");
-                    Some(outcomes)
-                }
-
-                // Retryable: fail the whole request rather than serve a page
-                // whose fingerprints are merely missing for now.
-                //
-                // Serving it would hand a consumer an absence indistinguishable
-                // from a permanent one, and the consumer's response to a
-                // permanent absence — skip the record and let its cursor move
-                // past it — is irreversible: this batch's claims are keyed to
-                // the cursor it started from, so once that cursor advances the
-                // records it covered can never be claimed again. Failing here
-                // costs a retry. Serving here costs the records.
-                //
-                // The retry is free of side effects by construction: the
-                // context derives from the batch's starting cursor, so a
-                // re-fetch re-derives it and whatever this page already claimed
-                // comes back as an idempotent re-claim.
-                Err(e) if e.is_retryable() => {
-                    warn!(
-                        consent_id,
-                        account_id,
-                        records = items.len(),
-                        error = %e,
-                        "fingerprinting failed retryably; failing the request so it can be retried",
-                    );
-                    self.count_page(e.label());
-                    // `TemporarilyUnavailable`, not `Internal`: it reaches the
-                    // consumer as `UNAVAILABLE`, the status a retry policy acts
-                    // on. Under `INTERNAL` a conforming client would treat the
-                    // batch as permanently failed and never come back for the
-                    // records this page could not fingerprint.
-                    return Err(DomainError::TemporarilyUnavailable {
-                        message: format!("fingerprinting unavailable: {e}"),
-                    });
-                }
-
-                // Not retryable: the service refused the request on its merits,
-                // or this deployment's TLS setup is wrong; repeating it changes
-                // nothing. The page is served, and every record on it says the
-                // fingerprint is missing because the service failed.
-                Err(e) => {
-                    warn!(
-                        consent_id,
-                        account_id,
-                        records = items.len(),
-                        error = %e,
-                        "fingerprinting failed permanently; page carries no fingerprints",
-                    );
-                    self.count_page(e.label());
-                    None
                 }
             }
-        };
+
+            for outcome in outcomes.values() {
+                self.metrics
+                    .fingerprint_dedup_verdicts_total
+                    .get_or_create(&OutcomeLabel {
+                        outcome: outcome.dedup.label().to_string(),
+                    })
+                    .inc();
+            }
+            // RFC-0019: a key epoch refused as ahead of the service's means
+            // the service's applied time lags, not that its records are
+            // early (see `claim::fails_the_request`). Served unclaimed, the
+            // records would be spent once the cursor moves past them, so the
+            // request fails retryably, like a page the service could not
+            // answer; the retry re-claims the rest of the page idempotently.
+            let ahead = outcomes
+                .values()
+                .filter(|outcome| claim::fails_the_request(outcome.dedup))
+                .count();
+            if ahead > 0 {
+                warn!(
+                    consent_id,
+                    account_id,
+                    records,
+                    ahead,
+                    "the fingerprint service refused records as in a key epoch ahead of \
+                     its own; failing the request so it can be retried",
+                );
+                self.count_page("refused_epoch_ahead");
+                return Err(DomainError::TemporarilyUnavailable {
+                    message: format!(
+                        "fingerprinting unavailable: the service refused {ahead} record(s) \
+                         as settled in a key epoch it does not serve yet; its applied \
+                         time lags"
+                    ),
+                });
+            }
+            self.count_page(page_outcome);
+        }
+        // The groups borrow the prepared requests the records are assembled
+        // from below.
+        drop(by_epoch);
 
         let changes: Vec<Self::Change> = batch
             .changes
@@ -502,11 +691,9 @@ where
             .zip(prepared)
             .map(|(change, prepared)| {
                 let claim = prepared.and_then(|ClaimRequest { item, amount }| {
-                    claim::outcome_for(item.item_id(), outcomes.as_ref()).map(|fingerprint| {
-                        Claimed {
-                            fingerprint,
-                            amount,
-                        }
+                    claim::outcome_for(item.item_id(), &outcomes).map(|fingerprint| Claimed {
+                        fingerprint,
+                        amount,
                     })
                 });
 

@@ -1408,16 +1408,14 @@ dependencies = [
  "bdp-misc",
  "bdp-seal-codec",
  "chrono",
- "hex",
+ "fp-client",
  "pilota",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
  "volo",
- "volo-build",
  "volo-grpc",
 ]
 
@@ -1826,6 +1824,7 @@ dependencies = [
  "bdp-tee-local",
  "chrono",
  "ed25519-dalek",
+ "fp-client",
  "hex",
  "pilota",
  "sha2 0.10.9",
@@ -3650,6 +3649,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "fp-canonical"
+version = "0.21.0"
+source = "git+https://github.com/psonet/fingerprint-service-next?rev=7c2613f7fb1ac2adf35f5794fab3fad2e835f886#7c2613f7fb1ac2adf35f5794fab3fad2e835f886"
+dependencies = [
+ "ed25519-dalek",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "fp-client"
+version = "0.21.0"
+source = "git+https://github.com/psonet/fingerprint-service-next?rev=7c2613f7fb1ac2adf35f5794fab3fad2e835f886#7c2613f7fb1ac2adf35f5794fab3fad2e835f886"
+dependencies = [
+ "fp-canonical",
+ "fp-proto",
+ "pilota",
+ "volo-grpc",
+]
+
+[[package]]
+name = "fp-proto"
+version = "0.21.0"
+source = "git+https://github.com/psonet/fingerprint-service-next?rev=7c2613f7fb1ac2adf35f5794fab3fad2e835f886#7c2613f7fb1ac2adf35f5794fab3fad2e835f886"
+dependencies = [
+ "pilota",
+ "volo",
+ "volo-build",
+ "volo-grpc",
 ]
 
 [[package]]

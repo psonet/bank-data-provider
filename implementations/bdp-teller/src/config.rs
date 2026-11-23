@@ -418,7 +418,7 @@ mod tests {
                 application_id = "app_test"
                 environment = "sandbox"
                 connect_base_url = "https://example.com"
-                fingerprint { endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000", calendar { genesis_secs = 0 } }
+                fingerprint { endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000", l2_chain_id = 0, calendar { genesis_secs = 0 } }
                 exchange_rate { endpoint = "127.0.0.1:9091" }
             }
         "#
@@ -542,7 +542,7 @@ mod tests {
                 application_id = "app_test"
                 environment = "production"
                 connect_base_url = "https://example.com"
-                fingerprint { endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000", calendar { genesis_secs = 0 } }
+                fingerprint { endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000", l2_chain_id = 0, calendar { genesis_secs = 0 } }
                 exchange_rate { endpoint = "127.0.0.1:9091" }
             }
         "#;
@@ -567,7 +567,7 @@ mod tests {
                 webhook_signing_secret = "{webhook_secret}"
                 token_signing_key = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
                 connect_base_url = "{connect_base_url}"
-                fingerprint {{ endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000", calendar {{ genesis_secs = 0 }} }}
+                fingerprint {{ endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000", l2_chain_id = 0, calendar {{ genesis_secs = 0 }} }}
                 exchange_rate {{ endpoint = "127.0.0.1:9091" }}
             }}
         "#
@@ -624,7 +624,7 @@ mod tests {
                 application_id = "app_test"
                 connect_base_url = "https://x.example"
                 webhook_signing_secret = "whsec"
-                fingerprint { endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000", calendar { genesis_secs = 0 } }
+                fingerprint { endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000", l2_chain_id = 0, calendar { genesis_secs = 0 } }
                 exchange_rate { endpoint = "127.0.0.1:9091" }
             }
         "#;
@@ -751,6 +751,7 @@ mod tests {
                         endpoint = "fingerprint.example:8443"
                         tls_enabled = true
                         attester = "0x00112233445566778899aabbccddeeff00112233"
+                        l2_chain_id = 0
                         calendar { genesis_secs = 0 }
                     }
                     exchange_rate { endpoint = "rates.example:8443" }

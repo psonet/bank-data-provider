@@ -242,10 +242,12 @@ pub async fn assemble(client: &Client, fs: &FingerprintClient, to: u32) -> Resul
 mod tests {
     use std::collections::HashMap;
 
-    use bdp_fingerprint::net::pso::transaction_fingerprinting::fingerprint::v2::{
-        ComputeBatchFingerprintRequest, ComputeBatchFingerprintResponse, FingerprintService,
-        FingerprintServiceServer, GetEpochRequest, GetEpochResponse, GetSealedBatchRequest,
-        GetSealedBatchResponse, SealBatchRequest, SealBatchResponse,
+    use bdp_fingerprint::client::wire_epoch_entry;
+    use bdp_fingerprint::v2::{
+        ClaimBatchRequest, ClaimBatchResponse, ComputeBatchFingerprintRequest,
+        ComputeBatchFingerprintResponse, FingerprintService, FingerprintServiceServer,
+        GetEpochRequest, GetEpochResponse, GetSealedBatchRequest, GetSealedBatchResponse,
+        SealBatchRequest, SealBatchResponse,
     };
     use bdp_fingerprint::FingerprintConfig;
     use bdp_seal_codec::epoch_entry::{g2_to_eip2537, SIG_PREV_LEN};
@@ -466,6 +468,13 @@ mod tests {
             Err(Status::new(Code::Unimplemented, "directory only"))
         }
 
+        async fn claim_batch(
+            &self,
+            _: Request<ClaimBatchRequest>,
+        ) -> Result<Response<ClaimBatchResponse>, Status> {
+            Err(Status::new(Code::Unimplemented, "directory only"))
+        }
+
         async fn seal_batch(
             &self,
             _: Request<SealBatchRequest>,
@@ -492,7 +501,7 @@ mod tests {
                 )
             })?;
             Ok(Response::new(GetEpochResponse {
-                entry: Some(entry.into()),
+                entry: Some(wire_epoch_entry(entry)),
                 _unknown_fields: Default::default(),
             }))
         }

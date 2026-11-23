@@ -40,8 +40,12 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net"
 bdp-sync-prover = { workspace = true, features = ["test-util"] }
 
 # The enclave-signature check the fingerprint service performs, run here
-# against what this crate produces: the signed layouts and Ed25519.
+# against what this crate produces: the signed layouts — the seal's, and the
+# service's own for an evaluate page and a fingerprint claim, with the
+# canonical preimage the tests' expected fingerprints start from — and
+# Ed25519.
 bdp-seal-codec.workspace = true
+fp-client.workspace = true
 ed25519-dalek.workspace = true
 
 # A whole sealed sync: the local enclave that signs the seal, and the
@@ -53,7 +57,7 @@ bdp-sync-validator.workspace = true
 pilota.workspace = true
 
 # A stand-in fingerprint service for the integration tests: the generated server
-# half of the same vendored IDL the client is built from.
+# half of the contract the client is built from.
 volo.workspace = true
 volo-grpc.workspace = true
 

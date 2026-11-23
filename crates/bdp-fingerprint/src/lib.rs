@@ -1,8 +1,10 @@
 //! Client for the fingerprint service's v2 surface.
 //!
-//! Computes a fingerprint (`F`) for each pulled record by calling the fingerprint
-//! service once per page, so the value is produced where the record data already
-//! is rather than by a downstream consumer re-deriving it.
+//! A record's fingerprint (`F`) is computed in the enclave, where the record
+//! data already is (RFC-0020): this crate builds the canonical preimage a
+//! record is fingerprinted from, has the service evaluate the blinded points
+//! the enclave derives from it, and records the fingerprints the enclave
+//! finalizes from the answer. The service is sent no transaction field.
 //!
 //! Failures are **classified, not absorbed**: [`FingerprintError::is_retryable`]
 //! separates a service that is down, slow or answered incompletely from a
@@ -14,21 +16,24 @@
 //!
 //! # Layout
 //!
-//! - [`config`] — connection and TLS settings, deserialized from the app config.
-//! - [`eligibility`] — which records may be sent: settled, and not after the
-//!   request's end (RFC-0019); how old is the service's per-record rule.
-//! - [`client`] — the client itself and its wire mapping, including the
-//!   two-step batch seal (RFC-0015: propose, and recover a lost answer) and
-//!   the read of the committee's epoch directory (`GetEpoch`).
+//! - [`config`] — connection and TLS settings, the attester, the L2 chain id
+//!   and the epoch calendar, deserialized from the app config.
+//! - [`eligibility`] — which records may be fingerprinted: settled, and not
+//!   after the request's end (RFC-0019); how old is the service's per-epoch
+//!   rule.
+//! - [`client`] — the client itself and its wire mapping: the blinded
+//!   evaluation and the claim (RFC-0020), the two-step batch seal (RFC-0015:
+//!   propose, and recover a lost answer) and the read of the committee's
+//!   epoch directory (`GetEpoch`).
 //! - [`error`] — failure classification for metrics and logs.
 //!
-//! The generated bindings are re-exported at the crate root; the IDL they come from
-//! is vendored under `proto/` (see `proto/VENDORED.md`).
+//! The wire types are the fingerprint service's own, taken from its
+//! `fp-client` crate and re-exported as [`v2`] and [`common`].
 //!
 //! # Usage
 //!
 //! ```ignore
-//! let client = FingerprintClient::new(&config);
+//! let client = FingerprintClient::new(&config)?;
 //!
 //! let mut items = Vec::new();
 //! for record in page {
@@ -40,21 +45,19 @@
 //!     }
 //! }
 //!
-//! // The enclave signs the page as built: what it signs is what is sent.
-//! let page = UnsignedClaimPage::new(&ctx, &attester, &enclave_pk, &items);
-//! let page_sig = enclave_sign_claim_page(&page.signing_body());
-//! match client.compute_batch(page.signed(&page_sig)).await {
-//!     // Attach a fingerprint only where `outcome.dedup.is_claimed()`: a record
-//!     // another party won, or one whose epoch the service refused, is not this
-//!     // batch's to deliver.
-//!     Ok(outcomes) => { /* attach each claimed fingerprint to its record */ }
-//!     Err(e) => warn!(error = %e, "page has no fingerprints"),
-//! }
+//! // One key epoch at a time: `client.pool_epoch(item.settlement_secs())`.
+//! // The enclave blinds each preimage and signs the page as built.
+//! let page = UnsignedEvaluatePage::new(client.l2_chain_id(), &attester, &enclave_pk, epoch, &blinded);
+//! let page_sig = enclave_sign_evaluate_page(&page.signing_body());
+//! let evaluated = client.evaluate_blinded(page.signed(&page_sig)).await?;
+//!
+//! // The enclave unblinds and finalizes each point into `F`, then claims.
+//! let claim = UnsignedFingerprintClaim::new(client.l2_chain_id(), &ctx, &attester, &enclave_pk, epoch, ids_and_fingerprints);
+//! let claim_sig = enclave_sign_fingerprint_claim(&claim.signing_body());
+//! // Attach a fingerprint only where the verdict `is_claimed()`: a record
+//! // another party won is not this batch's to deliver.
+//! let verdicts = client.claim_batch(claim.signed(&claim_sig)).await?;
 //! ```
-
-mod r#gen {
-    include!(concat!(env!("OUT_DIR"), "/proto_gen.rs"));
-}
 
 pub mod client;
 pub mod config;
@@ -63,11 +66,14 @@ pub mod error;
 
 pub use client::ClaimRefusal;
 pub use client::{
-    ClaimPage, DedupVerdict, EpochEntry, FingerprintClient, FingerprintOutcome,
-    FingerprintRequestItem, RecordFingerprint, SealAnswer, SealProposal, Unsendable,
-    UnsignedClaimPage, ATTESTER_ADDRESS_LEN, ENCLAVE_PK_LEN, ENCLAVE_SIG_LEN,
+    DedupVerdict, EpochEntry, EvaluatePage, FingerprintClaim, FingerprintClient,
+    FingerprintOutcome, FingerprintRequestItem, RecordFingerprint, SealAnswer, SealProposal,
+    Unsendable, UnsignedEvaluatePage, UnsignedFingerprintClaim, ATTESTER_ADDRESS_LEN,
+    BLINDED_POINT_LEN, ENCLAVE_PK_LEN, ENCLAVE_SIG_LEN,
 };
 pub use config::FingerprintConfig;
 pub use eligibility::Ineligible;
 pub use error::FingerprintError;
-pub use r#gen::proto_gen::*;
+/// The fingerprint service's wire types: its shared messages and typed
+/// error details, and the `fingerprint.v2` messages, clients and servers.
+pub use fp_client::{common, v2};

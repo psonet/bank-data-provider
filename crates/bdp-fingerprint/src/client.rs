@@ -1,23 +1,37 @@
 //! The fingerprint-service client.
 //!
-//! One call per page: the service evaluates a whole batch in a single committee
-//! round, so per-record calls would multiply the expensive part.
+//! Two calls per key epoch of a page (RFC-0020): the service evaluates the
+//! epoch's blinded points in a single committee round, and records the
+//! fingerprints the enclave computed from its answer in a single claim.
+//! Per-record calls would multiply the expensive part.
 //!
 //! # What this client does not do
 //!
-//! It does **not** blind the records it sends. The service's front door takes raw
-//! record data because it also enforces the deployment's accepted identifier
-//! schemes and owns canonicalization; handing it blinded points would move both
-//! into the party whose output is being checked.
+//! It does **not** run the OPRF. It carries blinded points out and evaluated
+//! points back; the enclave blinds before and unblinds after
+//! (`bdp_sync_prover::oprf`). No request it builds holds a transaction
+//! field: an evaluate page is points, a claim is record ids and
+//! fingerprints. The canonical preimage a record is fingerprinted from is
+//! built here ([`FingerprintRequestItem`]) and stays in the enclave.
 //!
-//! It also cannot verify that an evaluation was performed correctly — the response
-//! carries the fingerprint and nothing to check it against. That verification
-//! happens inside the service today and is not exportable.
+//! It also cannot verify that an evaluation was performed correctly — the
+//! response carries the evaluated points and nothing to check them against.
+//! That verification happens inside the service and is not exportable.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use fp_client::canonical::{canonical, Calendar, Direction};
+use fp_client::common::{Currency, DedupRejectedError, EnclaveRejectedError};
+use fp_client::enclave::{evaluate_page_message, fingerprint_claim_message, ENCLAVE_DOMAIN};
+use fp_client::v2::{
+    claim_batch_request::Item, ClaimBatchRequest, ClaimBatchResponse, DedupStatus,
+    EpochEntry as ProtoEpochEntry, EpochRefusal, EvaluateBlindedRequest, EvaluationServiceClient,
+    EvaluationServiceClientBuilder, FingerprintServiceClient, FingerprintServiceClientBuilder,
+    GetEpochRequest, GetSealedBatchRequest, GetSealedBatchResponse, SealBatchRequest,
+    SealBatchResponse,
+};
 use pilota::pb::well_known_types::any::Any;
 use pilota::pb::{Message, PbMessage};
 use pilota::{Bytes, FastStr};
@@ -27,22 +41,11 @@ use volo::net::tls::{ClientTlsConfig, TlsConnector};
 use crate::config::{FingerprintConfig, TlsConfig};
 use crate::eligibility::{self, Ineligible};
 use crate::error::FingerprintError;
-use crate::net::pso::transaction_fingerprinting::common::v1::{Currency, Money};
-use crate::net::pso::transaction_fingerprinting::common::v1::{
-    DedupRejectedError, EnclaveRejectedError,
-};
-use crate::net::pso::transaction_fingerprinting::fingerprint::v2::compute_batch_fingerprint_response::item_fingerprint::ClaimRefusal as WireRefusal;
-use crate::net::pso::transaction_fingerprinting::fingerprint::v2::{
-    compute_batch_fingerprint_request::Item, ComputeBatchFingerprintRequest,
-    ComputeBatchFingerprintResponse, DedupStatus, Direction, EpochEntry as ProtoEpochEntry,
-    FingerprintServiceClient, FingerprintServiceClientBuilder, GetEpochRequest,
-    GetSealedBatchRequest, GetSealedBatchResponse, SealBatchRequest, SealBatchResponse,
-    TransactionFingerprintData,
-};
 pub use bdp_seal_codec::epoch_entry::EpochEntry;
-use bdp_seal_codec::request::{ClaimPageFields, ClaimPageItem};
+pub use fp_client::enclave::BLINDED_POINT_LEN;
 
-/// A record's fingerprint: the 32-byte field element the service returned.
+/// A record's fingerprint: the 32-byte field element the enclave finalized
+/// from the service's evaluation.
 ///
 /// Carried and compared as opaque bytes — it is already the canonical big-endian
 /// encoding that downstream consumers expect as a record identifier, so it is never
@@ -50,15 +53,15 @@ use bdp_seal_codec::request::{ClaimPageFields, ClaimPageItem};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RecordFingerprint {
     bytes: [u8; 32],
-    /// The claim pool the service recorded the fingerprint in: the key epoch
-    /// its settlement date selected. A batch is sealed once per pool
-    /// (RFC-0015), so this is what the tally groups by. The service's
-    /// `ItemFingerprint.fs_epoch`.
+    /// The claim pool the fingerprint is recorded in: the key epoch the
+    /// record's settlement instant selects on the deployment's calendar
+    /// (RFC-0020). A batch is sealed once per pool (RFC-0015), so this is
+    /// what the tally groups by.
     pool_epoch: u32,
 }
 
 impl RecordFingerprint {
-    /// A fingerprint the service recorded in the `pool_epoch` pool.
+    /// A fingerprint recorded in the `pool_epoch` pool.
     pub fn new(bytes: [u8; 32], pool_epoch: u32) -> Self {
         Self { bytes, pool_epoch }
     }
@@ -73,16 +76,16 @@ impl RecordFingerprint {
         self.bytes
     }
 
-    /// The claim pool the service recorded this fingerprint in.
+    /// The claim pool this fingerprint is recorded in.
     pub fn pool_epoch(&self) -> u32 {
         self.pool_epoch
     }
 }
 
-/// Why a record cannot be sent to the service.
+/// Why a record cannot be fingerprinted.
 ///
-/// Both reasons are *filters*, not failures: the caller drops the record and
-/// sends the rest of the page — see [`FingerprintRequestItem::new`].
+/// Every reason is a *filter*, not a failure: the caller drops the record and
+/// claims the rest of the page — see [`FingerprintRequestItem::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unsendable {
     /// Not settled, or settled after the request's end (RFC-0019).
@@ -94,6 +97,11 @@ pub enum Unsendable {
         /// The numeric code that was not recognised.
         code: i32,
     },
+    /// The bank identifier is not one the canonical preimage can hold: it
+    /// has no `scheme:value` form, or its scheme or value is empty. It is
+    /// part of the fingerprint preimage, so a record without a well-formed
+    /// one has no fingerprint any party would agree on.
+    UnsupportedBankIdentifier,
 }
 
 impl Unsendable {
@@ -103,6 +111,7 @@ impl Unsendable {
             // The window reasons keep their own labels.
             Self::Ineligible(reason) => reason.label(),
             Self::UnsupportedCurrency { .. } => "unsupported_currency",
+            Self::UnsupportedBankIdentifier => "unsupported_bank_identifier",
         }
     }
 }
@@ -112,81 +121,113 @@ impl Unsendable {
 /// # An unsendable item cannot exist
 ///
 /// The fields are private and [`new`](Self::new) is the only way to obtain
-/// one: it applies the settlement and currency checks, so by the time a
-/// caller holds an item, a record this sync must not claim — not settled, or
-/// settled after the request's end — and one no party can fingerprint
-/// consistently are already ruled out. How old a record may be is not
-/// checked here: the service refuses an item whose epoch it does not serve,
-/// per item, and claims the rest of the page (RFC-0019).
+/// one: it applies the settlement and currency checks and builds the
+/// canonical preimage, so by the time a caller holds an item, a record this
+/// sync must not claim — not settled, or settled after the request's end —
+/// and one no party can fingerprint consistently are already ruled out. How
+/// old a record may be is not checked here: the service refuses a key epoch
+/// it does not serve, and the other epochs of the page are claimed
+/// (RFC-0019).
 ///
 /// The mapping from a provider record to these fields is the part that must
 /// match every other producer byte for byte, so it stays in the pipeline stage
 /// where it can be tested against that contract.
 #[derive(Debug, Clone)]
 pub struct FingerprintRequestItem {
-    /// Correlates the response back to the record. The provider's transaction id.
+    /// Correlates the claim's answer back to the record. The provider's
+    /// transaction id.
     item_id: String,
-    /// Scheme-prefixed bank identifier, forwarded verbatim — the service owns
-    /// scheme validation and rejects anything outside its configured set.
-    bank_identifier: String,
-    /// Validated at construction, never a raw code: `From<i32>` would accept an
-    /// unknown one and put it on the wire.
-    currency: Currency,
-    /// Whole currency units.
-    base: u64,
-    /// Fractional atto (10^-18) units.
-    atto: u64,
+    /// `canonical(tx)`, the bytes the record is fingerprinted from, built by
+    /// the service's own `fp-canonical`. It stays in the enclave: the
+    /// service is sent its hash to the curve, blinded.
+    preimage: Vec<u8>,
     /// Settlement instant as Unix seconds, at full precision — never the
-    /// initiation instant, or cross-provider deduplication forks.
+    /// initiation instant, or cross-provider deduplication forks. It is in
+    /// the preimage, and it selects the record's key epoch.
     settlement_secs: u64,
 }
 
 impl FingerprintRequestItem {
-    /// Build an item for one record, or say why the record cannot be sent.
+    /// Build an item for one record, or say why the record cannot be
+    /// fingerprinted.
     ///
     /// `end_timestamp` is the request's: nothing settled after it is claimed
-    /// (RFC-0019 B4).
+    /// (RFC-0019 B4). `bank_identifier` is scheme-prefixed and is normalised
+    /// by the canonical preimage, not here.
+    ///
+    /// # The direction is always debit
+    ///
+    /// The canonical-transaction spec makes direction intrinsic to the
+    /// record — debit is money out, credit is money in — and keeps it
+    /// separate from spending classification, which it expresses by *batch
+    /// inclusion* instead. This provider's domain amount is unsigned and its
+    /// only direction signal is the consumption flag, so it includes
+    /// consumption records and no others, and every record it includes is
+    /// money out. Any other direction in the preimage would produce a
+    /// different fingerprint for the same transaction and fork
+    /// deduplication.
     pub fn new(
         item_id: impl Into<String>,
-        bank_identifier: impl Into<String>,
+        bank_identifier: &str,
         currency_iso_numeric: i32,
         base: u64,
         atto: u64,
         settlement: Option<DateTime<Utc>>,
         end_timestamp: DateTime<Utc>,
     ) -> Result<Self, Unsendable> {
-        let currency = Currency::try_from_i32(currency_iso_numeric).ok_or(
-            Unsendable::UnsupportedCurrency {
+        // Validated against the service's enum, never passed on as a raw
+        // code: the preimage would take an unknown one as it is.
+        let currency = Currency::try_from_i32(currency_iso_numeric)
+            .and_then(|currency| u16::try_from(currency.inner()).ok())
+            .ok_or(Unsendable::UnsupportedCurrency {
                 code: currency_iso_numeric,
-            },
-        )?;
+            })?;
 
-        // Yields the settlement instant in the form the wire wants.
+        // Yields the settlement instant in the form the preimage wants.
         let settlement_secs =
             eligibility::check(settlement, end_timestamp).map_err(Unsendable::Ineligible)?;
 
-        Ok(Self {
-            item_id: item_id.into(),
-            bank_identifier: bank_identifier.into(),
+        let preimage = canonical(
+            bank_identifier,
             currency,
             base,
             atto,
+            Direction::Debit,
+            settlement_secs,
+        )
+        .map_err(|_| Unsendable::UnsupportedBankIdentifier)?;
+
+        Ok(Self {
+            item_id: item_id.into(),
+            preimage,
             settlement_secs,
         })
     }
 
-    /// The provider's transaction id, which correlates the response back.
+    /// The provider's transaction id, which correlates the claim's answer
+    /// back.
     pub fn item_id(&self) -> &str {
         &self.item_id
+    }
+
+    /// `canonical(tx)`: what the record's fingerprint is computed from.
+    pub fn preimage(&self) -> &[u8] {
+        &self.preimage
+    }
+
+    /// The record's settlement instant, Unix seconds: what selects its key
+    /// epoch ([`FingerprintClient::pool_epoch`]).
+    pub fn settlement_secs(&self) -> u64 {
+        self.settlement_secs
     }
 }
 
 /// One record's outcome.
 #[derive(Debug, Clone, Copy)]
 pub struct FingerprintOutcome {
-    /// The fingerprint. All zero for an item the service refused
-    /// ([`DedupVerdict::Refused`]), whose `pool_epoch` is the epoch that
-    /// refused it.
+    /// The fingerprint. All zero for a record whose key epoch the service
+    /// refused ([`DedupVerdict::Refused`]); its `pool_epoch` is the epoch
+    /// that was refused.
     pub fingerprint: RecordFingerprint,
     /// The service's first/duplicate verdict for this record.
     ///
@@ -208,8 +249,8 @@ pub enum DedupVerdict {
     Duplicate,
     /// Re-claimed under the same context, i.e. a retry.
     Idempotent,
-    /// The service refused to claim the record (RFC-0019): its key epoch is
-    /// one the service does not serve. The rest of the page was claimed; this
+    /// The service refused the record's key epoch (RFC-0019): it is one the
+    /// service does not serve. The page's other epochs were claimed; this
     /// record has no fingerprint and is in no claim pool.
     Refused(ClaimRefusal),
     /// A status this client does not know. Forward-compatibility: the service may
@@ -217,28 +258,29 @@ pub enum DedupVerdict {
     Unknown(i32),
 }
 
-/// Why the service refused to claim one record of an accepted page
-/// (`ItemFingerprint.refusal`, RFC-0019).
+/// Why the service refused a request's key epoch (`EpochRefusal`,
+/// RFC-0020). A request names one epoch, so the refusal is every record's
+/// of that epoch on the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimRefusal {
-    /// The record's key epoch is past its retention: its key is gone and no
-    /// party can claim it any more. Permanent.
+    /// The key epoch is past its retention: its key is gone and no party
+    /// can claim its records any more. Permanent.
     EpochExpired,
-    /// The record's key epoch is beyond the service's current epoch plus its
+    /// The key epoch is beyond the service's current epoch plus its
     /// slack. Transient: the service's applied time lags, and a retry claims
-    /// the record once it catches up.
+    /// the records once it catches up.
     EpochAhead,
     /// A refusal this client does not know.
     Unknown(i32),
 }
 
 impl ClaimRefusal {
-    /// The refusal an item carries, or `None` when it was not refused.
-    fn from_wire(refusal: WireRefusal) -> Option<Self> {
+    /// The refusal a response carries, or `None` when the epoch was served.
+    fn from_wire(refusal: EpochRefusal) -> Option<Self> {
         match refusal {
-            WireRefusal::CLAIM_REFUSAL_UNSPECIFIED => None,
-            WireRefusal::CLAIM_REFUSAL_EPOCH_EXPIRED => Some(Self::EpochExpired),
-            WireRefusal::CLAIM_REFUSAL_EPOCH_AHEAD => Some(Self::EpochAhead),
+            EpochRefusal::EPOCH_REFUSAL_UNSPECIFIED => None,
+            EpochRefusal::EPOCH_REFUSAL_EXPIRED => Some(Self::EpochExpired),
+            EpochRefusal::EPOCH_REFUSAL_AHEAD => Some(Self::EpochAhead),
             other => Some(Self::Unknown(other.inner())),
         }
     }
@@ -334,33 +376,38 @@ pub struct SealProposal {
     pub enclave_sig: [u8; ENCLAVE_SIG_LEN],
 }
 
-/// One page of records to claim, built for the wire and not yet signed.
+/// One key epoch's blinded points, built for the wire and not yet signed.
 ///
-/// A claim page writes to the service's replicated state — the first claim of
-/// a fingerprint wins it — so the service accepts one only with the enclave's
-/// signature over it (`page_sig`, `bdp_seal_codec::request::ClaimPageFields`).
-/// The page is built here, once, and the bytes to sign are rebuilt from the
-/// request itself ([`signing_body`](Self::signing_body)), exactly as the
-/// service rebuilds them from what it receives: what is signed is what is
-/// sent, with no second mapping of the records to drift from the first.
+/// An evaluation applies the epoch's key to whatever points it is handed, so
+/// the service evaluates a page only with the enclave's signature over it
+/// (`page_sig`, tag `0x18`). The page is built here, once, and the bytes to
+/// sign are rebuilt from the request itself
+/// ([`signing_body`](Self::signing_body)), exactly as the service rebuilds
+/// them from what it receives: what is signed is what is sent.
 #[derive(Debug, Clone)]
-pub struct UnsignedClaimPage {
-    request: ComputeBatchFingerprintRequest,
+pub struct UnsignedEvaluatePage {
+    request: EvaluateBlindedRequest,
 }
 
-impl UnsignedClaimPage {
-    /// A page of `items` claimed under the batch cursor `ctx`, for
-    /// `attester`, to be signed by the enclave whose key is `enclave_pk`.
-    pub fn new(
-        ctx: &[u8; 32],
+impl UnsignedEvaluatePage {
+    /// A page of `blinded` points to evaluate under the key of `pool_epoch`,
+    /// for `attester` on the L2 `l2_chain_id`, to be signed by the enclave
+    /// whose key is `enclave_pk`.
+    pub fn new<'a>(
+        l2_chain_id: u64,
         attester: &[u8; ATTESTER_ADDRESS_LEN],
         enclave_pk: &[u8; ENCLAVE_PK_LEN],
-        items: &[FingerprintRequestItem],
+        pool_epoch: u32,
+        blinded: impl IntoIterator<Item = &'a [u8; BLINDED_POINT_LEN]>,
     ) -> Self {
         Self {
-            request: ComputeBatchFingerprintRequest {
-                transaction_batch: items.iter().map(build_item).collect(),
-                loader_context: Bytes::copy_from_slice(ctx),
+            request: EvaluateBlindedRequest {
+                l2_chain_id,
+                fs_epoch: pool_epoch,
+                blinded: blinded
+                    .into_iter()
+                    .map(|point| Bytes::copy_from_slice(point))
+                    .collect(),
                 attester: Bytes::copy_from_slice(attester),
                 enclave_pk: Bytes::copy_from_slice(enclave_pk),
                 page_sig: Bytes::new(),
@@ -369,69 +416,138 @@ impl UnsignedClaimPage {
         }
     }
 
-    /// Whether the page has no items: there is nothing to claim and nothing
-    /// is sent.
-    pub fn is_empty(&self) -> bool {
-        self.request.transaction_batch.is_empty()
-    }
-
     /// The bytes the enclave signs for this page, before the domain separator
-    /// and tag: `ClaimPageFields::to_bytes` over the request's own fields.
+    /// and tag: the service's `evaluate_page_message` over the request's own
+    /// fields.
     pub fn signing_body(&self) -> Vec<u8> {
-        claim_page_body(&self.request)
+        evaluate_page_body(&self.request)
     }
 
     /// The page with the enclave's signature over
     /// [`signing_body`](Self::signing_body), ready to send.
-    pub fn signed(mut self, page_sig: &[u8; ENCLAVE_SIG_LEN]) -> ClaimPage {
+    pub fn signed(mut self, page_sig: &[u8; ENCLAVE_SIG_LEN]) -> EvaluatePage {
         self.request.page_sig = Bytes::copy_from_slice(page_sig);
-        ClaimPage {
+        EvaluatePage {
             request: self.request,
         }
     }
 }
 
-/// A signed claim page, for [`FingerprintClient::compute_batch`].
+/// A signed page of blinded points, for
+/// [`FingerprintClient::evaluate_blinded`].
 #[derive(Debug, Clone)]
-pub struct ClaimPage {
-    request: ComputeBatchFingerprintRequest,
+pub struct EvaluatePage {
+    request: EvaluateBlindedRequest,
 }
 
-/// `ClaimPageFields::to_bytes` over a request's decoded fields: what the
-/// service rebuilds before it verifies `page_sig`.
+/// One key epoch's fingerprints to record, built for the wire and not yet
+/// signed.
 ///
-/// The values are the request's own, exactly as they travel: no
-/// normalisation, the enum numbers as numbers, and an absent
-/// `transaction_data` or `amount` as its proto3 defaults.
-fn claim_page_body(request: &ComputeBatchFingerprintRequest) -> Vec<u8> {
-    let items: Vec<ClaimPageItem<'_>> = request
-        .transaction_batch
-        .iter()
-        .map(|item| {
-            let data = item.transaction_data.as_ref();
-            let amount = data.and_then(|data| data.amount.as_ref());
-            ClaimPageItem {
-                item_id: item.item_id.as_str(),
-                bank_identifier: data.map_or("", |data| data.bank_identifier.as_str()),
-                // The enum number's bits, read as the `u32` the layout writes.
-                currency: amount.map_or(0, |amount| {
-                    u32::from_le_bytes(amount.currency.inner().to_le_bytes())
-                }),
-                units: amount.map_or(0, |amount| amount.units),
-                atto: amount.map_or(0, |amount| amount.atto),
-                settlement_date: data.map_or(0, |data| data.settlement_date),
-                // The layout's one byte: every direction the service knows
-                // fits it, so the low byte is the whole number.
-                direction: data.map_or(0, |data| data.direction.inner().to_le_bytes()[0]),
-            }
-        })
-        .collect();
-    ClaimPageFields {
-        attester: &fixed_or_zero(&request.attester),
-        loader_context: &fixed_or_zero(&request.loader_context),
-        items: &items,
+/// A claim writes to the service's replicated state — the first claim of a
+/// fingerprint wins it — so the service accepts one only with the enclave's
+/// signature over it (`claim_sig`, tag `0x19`), rebuilt from the request
+/// like an [`UnsignedEvaluatePage`]'s.
+#[derive(Debug, Clone)]
+pub struct UnsignedFingerprintClaim {
+    request: ClaimBatchRequest,
+}
+
+impl UnsignedFingerprintClaim {
+    /// A claim of `items` — each a record's id and its fingerprint — in the
+    /// `(ctx, pool_epoch)` pool, for `attester` on the L2 `l2_chain_id`, to
+    /// be signed by the enclave whose key is `enclave_pk`.
+    pub fn new<'a>(
+        l2_chain_id: u64,
+        ctx: &[u8; 32],
+        attester: &[u8; ATTESTER_ADDRESS_LEN],
+        enclave_pk: &[u8; ENCLAVE_PK_LEN],
+        pool_epoch: u32,
+        items: impl IntoIterator<Item = (&'a str, &'a [u8; 32])>,
+    ) -> Self {
+        Self {
+            request: ClaimBatchRequest {
+                l2_chain_id,
+                loader_context: Bytes::copy_from_slice(ctx),
+                fs_epoch: pool_epoch,
+                items: items
+                    .into_iter()
+                    .map(|(item_id, fingerprint)| Item {
+                        item_id: FastStr::new(item_id),
+                        fingerprint: Bytes::copy_from_slice(fingerprint),
+                    })
+                    .collect(),
+                attester: Bytes::copy_from_slice(attester),
+                enclave_pk: Bytes::copy_from_slice(enclave_pk),
+                claim_sig: Bytes::new(),
+                _unknown_fields: Default::default(),
+            },
+        }
     }
-    .to_bytes()
+
+    /// The bytes the enclave signs for this claim, before the domain
+    /// separator and tag: the service's `fingerprint_claim_message` over the
+    /// request's own fields.
+    pub fn signing_body(&self) -> Vec<u8> {
+        fingerprint_claim_body(&self.request)
+    }
+
+    /// The claim with the enclave's signature over
+    /// [`signing_body`](Self::signing_body), ready to send.
+    pub fn signed(mut self, claim_sig: &[u8; ENCLAVE_SIG_LEN]) -> FingerprintClaim {
+        self.request.claim_sig = Bytes::copy_from_slice(claim_sig);
+        FingerprintClaim {
+            request: self.request,
+        }
+    }
+}
+
+/// A signed claim of fingerprints, for [`FingerprintClient::claim_batch`].
+#[derive(Debug, Clone)]
+pub struct FingerprintClaim {
+    request: ClaimBatchRequest,
+}
+
+/// The body of the service's `evaluate_page_message` over a request's
+/// decoded fields: what the service rebuilds before it verifies `page_sig`.
+fn evaluate_page_body(request: &EvaluateBlindedRequest) -> Vec<u8> {
+    let blinded: Vec<[u8; BLINDED_POINT_LEN]> = request
+        .blinded
+        .iter()
+        .map(|point| fixed_or_zero(point))
+        .collect();
+    body_of(evaluate_page_message(
+        request.l2_chain_id,
+        &fixed_or_zero(&request.attester),
+        request.fs_epoch,
+        blinded.iter(),
+    ))
+}
+
+/// The body of the service's `fingerprint_claim_message` over a request's
+/// decoded fields: what the service rebuilds before it verifies `claim_sig`.
+fn fingerprint_claim_body(request: &ClaimBatchRequest) -> Vec<u8> {
+    let fingerprints: Vec<[u8; 32]> = request
+        .items
+        .iter()
+        .map(|item| fixed_or_zero(&item.fingerprint))
+        .collect();
+    body_of(fingerprint_claim_message(
+        request.l2_chain_id,
+        &fixed_or_zero(&request.attester),
+        &fixed_or_zero(&request.loader_context),
+        request.fs_epoch,
+        request
+            .items
+            .iter()
+            .map(|item| item.item_id.as_str())
+            .zip(&fingerprints),
+    ))
+}
+
+/// What follows `DST ‖ tag` in a message the service's layout built: the
+/// body the enclave's signer frames under the same separator and tag.
+fn body_of(mut message: Vec<u8>) -> Vec<u8> {
+    message.split_off(ENCLAVE_DOMAIN.len() + 1)
 }
 
 /// A fixed-width field of a request this client built itself, so always of
@@ -521,22 +637,20 @@ fn epoch_entry_of(e: &ProtoEpochEntry) -> EpochEntry {
 
 /// The same mapping the other way, for anything that serves an entry: the
 /// CLI's directory tests, the stand-in service and the fake one all put a
-/// delivered entry back on the wire, and a resynced IDL field is then one
+/// delivered entry back on the wire, and a changed IDL field is then one
 /// edit rather than four.
-impl From<&EpochEntry> for ProtoEpochEntry {
-    fn from(e: &EpochEntry) -> Self {
-        Self {
-            epoch: e.epoch,
-            canonical: Bytes::from(e.canonical.clone()),
-            digest: Bytes::from(e.digest.clone()),
-            sig_prev: Bytes::from(e.sig_prev.clone()),
-            pk_att: Bytes::from(e.pk_att.clone()),
-            dst: FastStr::from(e.dst.clone()),
-            start_wwd: e.start_wwd,
-            members_hash: Bytes::from(e.members_hash.clone()),
-            prev_hash: Bytes::from(e.prev_hash.clone()),
-            _unknown_fields: Default::default(),
-        }
+pub fn wire_epoch_entry(e: &EpochEntry) -> ProtoEpochEntry {
+    ProtoEpochEntry {
+        epoch: e.epoch,
+        canonical: Bytes::from(e.canonical.clone()),
+        digest: Bytes::from(e.digest.clone()),
+        sig_prev: Bytes::from(e.sig_prev.clone()),
+        pk_att: Bytes::from(e.pk_att.clone()),
+        dst: FastStr::from(e.dst.clone()),
+        start_wwd: e.start_wwd,
+        members_hash: Bytes::from(e.members_hash.clone()),
+        prev_hash: Bytes::from(e.prev_hash.clone()),
+        _unknown_fields: Default::default(),
     }
 }
 
@@ -544,7 +658,13 @@ impl From<&EpochEntry> for ProtoEpochEntry {
 #[derive(Clone)]
 pub struct FingerprintClient {
     inner: FingerprintServiceClient,
+    /// The blinded evaluation, a service of its own on the same endpoint.
+    evaluation: EvaluationServiceClient,
     timeout: Duration,
+    /// The L2 the deployment is registered on (`fingerprint.l2_chain_id`).
+    l2_chain_id: u64,
+    /// The service's epoch calendar (`fingerprint.calendar`).
+    calendar: Calendar,
 }
 
 impl std::fmt::Debug for FingerprintClient {
@@ -595,6 +715,7 @@ impl FingerprintClient {
     pub fn new(config: &FingerprintConfig) -> Result<Self, FingerprintError> {
         let endpoint = &config.endpoint;
         let mut builder = FingerprintServiceClientBuilder::new(endpoint);
+        let mut evaluation = EvaluationServiceClientBuilder::new(endpoint);
 
         if !config.uses_tls() && config.tls.is_some() {
             return Err(FingerprintError::TlsSettingsWithoutTls);
@@ -605,8 +726,12 @@ impl FingerprintClient {
                 .tls_server_name()
                 .expect("a TLS connection always yields a server name")
                 .to_string();
-            let connector = tls_connector(config.tls.as_ref())?;
-            builder = builder.tls_config(ClientTlsConfig::new(server_name.clone(), connector));
+            // One connector for both services: they are one endpoint, and
+            // verified the same way.
+            let tls =
+                ClientTlsConfig::new(server_name.clone(), tls_connector(config.tls.as_ref())?);
+            builder = builder.tls_config(tls.clone());
+            evaluation = evaluation.tls_config(tls);
             debug!(endpoint = %endpoint, %server_name, "fingerprint client will use TLS");
         }
 
@@ -614,64 +739,126 @@ impl FingerprintClient {
 
         Ok(Self {
             inner: builder.build(),
+            evaluation: evaluation.build(),
             timeout: Duration::from_secs(config.timeout_secs.get()),
+            l2_chain_id: config.l2_chain_id,
+            calendar: Calendar::new(
+                config.calendar.genesis_secs,
+                u64::from(config.calendar.day_secs.get()),
+            ),
         })
     }
 
-    /// Fingerprint and claim one signed page of records
-    /// ([`UnsignedClaimPage`]).
+    /// The L2 every evaluate page and fingerprint claim is signed for.
+    pub fn l2_chain_id(&self) -> u64 {
+        self.l2_chain_id
+    }
+
+    /// The key epoch of a record settled at `settlement_secs` on the
+    /// deployment's calendar: the epoch whose key evaluates its blinded
+    /// point, and the claim pool its fingerprint is recorded in (RFC-0020).
     ///
-    /// The page's batch cursor spans the whole batch, not this page: a batch
-    /// is every record in the requested window, which pages many times, and
-    /// all of those pages share one context.
+    /// The epoch is derived, never chosen: a fingerprint evaluated under
+    /// another epoch's key is another value, deduplicates against nothing
+    /// and raises no error.
+    pub fn pool_epoch(&self, settlement_secs: u64) -> u32 {
+        self.calendar.epoch_of(settlement_secs)
+    }
+
+    /// Have the service evaluate one signed page of blinded points
+    /// ([`UnsignedEvaluatePage`]) under its key epoch.
     ///
-    /// The service verifies `page_sig` before anything is claimed: under
-    /// `enclave_pk`, which must be an active L2 deployment of the page's
-    /// attester. A page it refuses for that comes back `permission_denied`;
-    /// one it cannot check because its view of L2 is unavailable comes back
-    /// `unavailable`, which [`FingerprintError::is_retryable`] retries.
+    /// The service verifies `page_sig` before it spends a committee round:
+    /// under `enclave_pk`, which must be an active L2 deployment of the
+    /// page's attester. A page it refuses for that comes back
+    /// `permission_denied`; one it cannot check because its view of L2 is
+    /// unavailable comes back `unavailable`, which
+    /// [`FingerprintError::is_retryable`] retries.
     ///
-    /// An item whose key epoch the service does not serve comes back refused
-    /// ([`DedupVerdict::Refused`]) without failing the page (RFC-0019).
+    /// `Ok(Ok(points))` is one evaluated point per blinded point, in the
+    /// page's order, as delivered: whether each is a point at all is the
+    /// unblinding's check. `Ok(Err(refusal))` is the service refusing the
+    /// page's key epoch (RFC-0019); nothing was evaluated.
+    ///
+    /// An evaluation records nothing: a sync that fails after it has claimed
+    /// nothing, and its retry blinds again.
     ///
     /// # Errors
     ///
-    /// Every error means the page has no fingerprints;
+    /// Every error means the page has no evaluation;
     /// [`FingerprintError::is_retryable`] says whether the caller should fail
-    /// the sync for a retry or serve the page without them.
-    pub async fn compute_batch(
+    /// the sync for a retry or serve the records without fingerprints.
+    pub async fn evaluate_blinded(
         &self,
-        page: ClaimPage,
-    ) -> Result<HashMap<String, FingerprintOutcome>, FingerprintError> {
+        page: EvaluatePage,
+    ) -> Result<Result<Vec<Vec<u8>>, ClaimRefusal>, FingerprintError> {
         let request = page.request;
-        if request.transaction_batch.is_empty() {
-            return Ok(HashMap::new());
+        let of = request.blinded.len();
+        if of == 0 {
+            return Ok(Ok(Vec::new()));
+        }
+
+        let response = self
+            .page_call(self.evaluation.evaluate_blinded(request))
+            .await?;
+        if let Some(refusal) = ClaimRefusal::from_wire(response.refusal) {
+            return Ok(Err(refusal));
+        }
+        let got = response.evaluated.len();
+        if got < of {
+            return Err(FingerprintError::MissingResult { index: got, of });
+        }
+        if got > of {
+            return Err(FingerprintError::SurplusResult { got, of });
+        }
+        Ok(Ok(response
+            .evaluated
+            .iter()
+            .map(|point| point.to_vec())
+            .collect()))
+    }
+
+    /// Record one signed claim of fingerprints ([`UnsignedFingerprintClaim`])
+    /// in its `(ctx, pool_epoch)` pool.
+    ///
+    /// The claim's batch cursor spans the whole batch, not this page: a batch
+    /// is every record in the requested window, which pages many times, and
+    /// all of those pages share one context.
+    ///
+    /// The service verifies `claim_sig` before anything is recorded, as it
+    /// verifies an evaluate page's
+    /// ([`evaluate_blinded`](Self::evaluate_blinded)).
+    ///
+    /// `Ok(Ok(verdicts))` is one verdict per item, in the claim's order.
+    /// `Ok(Err(refusal))` is the service refusing the claim's key epoch
+    /// (RFC-0019); nothing was recorded.
+    ///
+    /// # Errors
+    ///
+    /// Every error means the caller holds no verdict for the claim's
+    /// records; [`FingerprintError::is_retryable`] says whether the caller
+    /// should fail the sync for a retry or serve the records without
+    /// fingerprints. A re-sent claim under the same context re-claims
+    /// idempotently.
+    pub async fn claim_batch(
+        &self,
+        claim: FingerprintClaim,
+    ) -> Result<Result<Vec<DedupVerdict>, ClaimRefusal>, FingerprintError> {
+        let request = claim.request;
+        if request.items.is_empty() {
+            return Ok(Ok(Vec::new()));
         }
         let item_ids: Vec<String> = request
-            .transaction_batch
+            .items
             .iter()
             .map(|item| item.item_id.to_string())
             .collect();
 
-        let response =
-            match tokio::time::timeout(self.timeout, self.inner.compute_batch_fingerprint(request))
-                .await
-            {
-                Ok(Ok(response)) => response.into_inner(),
-                Ok(Err(status)) => {
-                    return Err(FingerprintError::Status {
-                        code: status_label(&status),
-                        message: status.message().to_string(),
-                    })
-                }
-                Err(_elapsed) => {
-                    return Err(FingerprintError::Timeout {
-                        timeout_secs: self.timeout.as_secs(),
-                    })
-                }
-            };
-
-        outcomes_of(&response, &item_ids)
+        let response = self.page_call(self.inner.claim_batch(request)).await?;
+        if let Some(refusal) = ClaimRefusal::from_wire(response.refusal) {
+            return Ok(Err(refusal));
+        }
+        verdicts_of(&response, &item_ids).map(Ok)
     }
 
     /// Propose a seal for one batch (RFC-0015 `SealBatch`).
@@ -779,6 +966,25 @@ impl FingerprintClient {
         }
     }
 
+    /// Run one call of the claim path under the configured deadline. A
+    /// status keeps its code: a page or a claim the service refuses is
+    /// reported, and counted, by the status it was refused with.
+    async fn page_call<T>(
+        &self,
+        call: impl std::future::Future<Output = Result<volo_grpc::Response<T>, volo_grpc::Status>>,
+    ) -> Result<T, FingerprintError> {
+        match tokio::time::timeout(self.timeout, call).await {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(status)) => Err(FingerprintError::Status {
+                code: status_label(&status),
+                message: status.message().to_string(),
+            }),
+            Err(_elapsed) => Err(FingerprintError::Timeout {
+                timeout_secs: self.timeout.as_secs(),
+            }),
+        }
+    }
+
     /// Run one call under the configured deadline, mapping a status — typed
     /// detail included — onto a [`FingerprintError`].
     async fn call<T>(
@@ -849,91 +1055,36 @@ fn typed_reason(status: &volo_grpc::Status) -> Option<TypedReason> {
     }
 }
 
-/// Map one record onto the wire message.
+/// Read one verdict per item out of a `ClaimBatch` answer, in the claim's
+/// order.
 ///
-/// `direction` is always debit. The canonical-transaction spec makes direction
-/// intrinsic to the record — debit is money out, credit is money in — and keeps
-/// it separate from spending classification, which it expresses by *batch
-/// inclusion* instead. This provider's domain amount is unsigned and its only
-/// direction signal is the consumption flag, so it includes consumption records
-/// and no others, and every record it includes is money out. Sending anything
-/// else here would produce a different fingerprint for the same transaction and
-/// fork deduplication.
-fn build_item(item: &FingerprintRequestItem) -> Item {
-    Item {
-        item_id: item.item_id.clone().into(),
-        transaction_data: Some(TransactionFingerprintData {
-            bank_identifier: item.bank_identifier.clone().into(),
-            amount: Some(Money {
-                currency: item.currency,
-                units: item.base,
-                atto: item.atto,
-                _unknown_fields: Default::default(),
-            }),
-            settlement_date: item.settlement_secs,
-            direction: Direction::DIRECTION_DEBIT,
-            _unknown_fields: Default::default(),
-        }),
-    }
-}
-
-/// Read one record's outcome per item out of a `ComputeBatchFingerprint`
-/// answer, correlated by id.
-fn outcomes_of(
-    response: &ComputeBatchFingerprintResponse,
+/// Correlated by id rather than taken by position: an answer that leaves an
+/// item out, names one twice or holds more results than items is not an
+/// answer to this claim, and is refused whole.
+fn verdicts_of(
+    response: &ClaimBatchResponse,
     item_ids: &[String],
-) -> Result<HashMap<String, FingerprintOutcome>, FingerprintError> {
-    // Results are explicitly unordered, so correlate by id rather than position.
-    let mut by_id: HashMap<&str, _> = HashMap::with_capacity(response.results.len());
-    for result in &response.results {
-        by_id.insert(result.item_id.as_ref(), result);
-    }
-
+) -> Result<Vec<DedupVerdict>, FingerprintError> {
     let of = item_ids.len();
-    let mut outcomes = HashMap::with_capacity(of);
-    for (index, item_id) in item_ids.iter().enumerate() {
-        let result = by_id
-            .get(item_id.as_str())
-            .ok_or(FingerprintError::MissingResult { index, of })?;
-
-        // A refused item carries no fingerprint (RFC-0019): its epoch is one
-        // the service does not serve, and the rest of the page was claimed as
-        // usual.
-        if let Some(refusal) = ClaimRefusal::from_wire(result.refusal) {
-            outcomes.insert(
-                item_id.clone(),
-                FingerprintOutcome {
-                    fingerprint: RecordFingerprint::new([0; 32], result.fs_epoch),
-                    dedup: DedupVerdict::Refused(refusal),
-                },
-            );
-            continue;
-        }
-
-        let bytes = result
-            .fingerprint
-            .as_ref()
-            .map(|f| f.fingerprint.as_ref())
-            .unwrap_or_default();
-        let fingerprint: [u8; 32] =
-            bytes
-                .try_into()
-                .map_err(|_| FingerprintError::MalformedFingerprint {
-                    index,
-                    of,
-                    len: bytes.len(),
-                })?;
-
-        outcomes.insert(
-            item_id.clone(),
-            FingerprintOutcome {
-                fingerprint: RecordFingerprint::new(fingerprint, result.fs_epoch),
-                dedup: DedupVerdict::from_wire(result.dedup_status),
-            },
-        );
+    let got = response.results.len();
+    if got > of {
+        return Err(FingerprintError::SurplusResult { got, of });
     }
-
-    Ok(outcomes)
+    let by_id: HashMap<&str, DedupStatus> = response
+        .results
+        .iter()
+        .map(|result| (result.item_id.as_ref(), result.dedup_status))
+        .collect();
+    item_ids
+        .iter()
+        .enumerate()
+        .map(|(index, item_id)| {
+            by_id
+                .get(item_id.as_str())
+                .map(|status| DedupVerdict::from_wire(*status))
+                .ok_or(FingerprintError::MissingResult { index, of })
+        })
+        .collect()
 }
 
 /// Build the TLS connector, with or without extra settings.
@@ -996,49 +1147,89 @@ fn status_label(status: &volo_grpc::Status) -> &'static str {
 mod tests {
     use super::*;
 
-    /// A settled-two-days-ago GBP record, built the only way one can be.
+    /// The record of the fingerprint service's first frozen vector: a
+    /// £12.34 debit at `dbc:GB:NWBK` settled 2025-09-23, built the only way
+    /// an item can be.
     fn item() -> FingerprintRequestItem {
-        let now = DateTime::from_timestamp(1_800_000_000, 0).expect("valid timestamp");
+        let settled = DateTime::from_timestamp(1_758_628_800, 0).expect("valid timestamp");
         FingerprintRequestItem::new(
             "tx-1",
             "dbc:GB:NWBK",
             826,
             12,
             340_000_000_000_000_000,
-            Some(now - chrono::Duration::days(2)),
-            now,
+            Some(settled),
+            settled + chrono::Duration::days(2),
         )
         .expect("inside the window, in a known currency")
     }
 
+    /// **The cross-repo pin of the preimage.** The item's preimage is the
+    /// service's frozen `canonical(tx)` for the same record, byte for byte:
+    /// the bytes whose hash the service's vectors continue from
+    /// (`bdp_sync_prover::oprf`).
     #[test]
-    fn a_record_maps_onto_the_wire_unchanged() {
-        let wire = build_item(&item());
-        assert_eq!(wire.item_id.as_str(), "tx-1");
-
-        let data = wire
-            .transaction_data
-            .expect("transaction data is always set");
-        // Forwarded verbatim — no normalization on this side.
-        assert_eq!(data.bank_identifier.as_str(), "dbc:GB:NWBK");
+    fn an_item_holds_the_canonical_preimage_of_its_record() {
+        let item = item();
+        assert_eq!(item.item_id(), "tx-1");
         assert_eq!(
-            data.settlement_date,
-            1_800_000_000 - 2 * 86_400,
+            item.settlement_secs(),
+            1_758_628_800,
             "the settlement instant, at full precision",
         );
-
-        let amount = data.amount.expect("amount is always set");
-        assert_eq!(amount.currency.inner(), 826);
-        assert_eq!(amount.units, 12);
-        assert_eq!(amount.atto, 340_000_000_000_000_000);
+        assert_eq!(
+            item.preimage(),
+            [
+                b"PSO-FP-v1\x01".as_slice(),
+                // The bank identifier, length-prefixed.
+                &[0x00, 0x0b],
+                b"dbc:GB:NWBK",
+                // GBP, 12 units, 0.34 in atto.
+                &826u16.to_be_bytes(),
+                &12u64.to_be_bytes(),
+                &340_000_000_000_000_000u64.to_be_bytes(),
+                // Debit.
+                &[0x01],
+                &1_758_628_800u64.to_be_bytes(),
+            ]
+            .concat(),
+        );
     }
 
     #[test]
     fn direction_is_always_debit() {
-        // Only consumption records are fingerprinted, and the consuming processor
-        // sends debit unconditionally. Any divergence here forks the fingerprint.
-        let data = build_item(&item()).transaction_data.expect("set");
-        assert_eq!(data.direction, Direction::DIRECTION_DEBIT);
+        // Only consumption records are fingerprinted, and every producer
+        // states them as debits. Any divergence here forks the fingerprint.
+        let preimage = item().preimage().to_vec();
+        assert_eq!(preimage[preimage.len() - 9], 0x01);
+    }
+
+    #[test]
+    fn the_bank_identifier_is_normalised_into_the_preimage() {
+        // The scheme is lowercased and a `dbc` value uppercased, so two
+        // spellings of one bank are one preimage.
+        let end = DateTime::from_timestamp(1_800_000_000, 0).expect("valid timestamp");
+        let preimage = |bank_identifier| {
+            FingerprintRequestItem::new("tx-1", bank_identifier, 826, 12, 0, Some(end), end)
+                .expect("sendable")
+                .preimage()
+                .to_vec()
+        };
+        assert_eq!(preimage("DBC:gb:nwbk"), preimage("dbc:GB:NWBK"));
+        assert_ne!(preimage("dbc:GB:NWBK"), preimage("dbc:GB:BARC"));
+    }
+
+    #[test]
+    fn an_item_with_a_bank_identifier_the_preimage_cannot_hold_cannot_be_built() {
+        // A record's fault, not the page's: the rest of the page is claimed.
+        let end = DateTime::from_timestamp(1_800_000_000, 0).expect("valid timestamp");
+        for bank_identifier in ["NWBK", ":NWBK", "dbc:", "dbc:  ", ""] {
+            let reason =
+                FingerprintRequestItem::new("tx-1", bank_identifier, 826, 12, 0, Some(end), end)
+                    .expect_err("no scheme-prefixed identifier");
+            assert_eq!(reason, Unsendable::UnsupportedBankIdentifier);
+            assert_eq!(reason.label(), "unsupported_bank_identifier");
+        }
     }
 
     #[test]
@@ -1132,21 +1323,21 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_is_read_off_the_item_and_an_unknown_one_kept() {
+    fn a_refusal_is_read_off_the_response_and_an_unknown_one_kept() {
         assert_eq!(
-            ClaimRefusal::from_wire(WireRefusal::CLAIM_REFUSAL_UNSPECIFIED),
+            ClaimRefusal::from_wire(EpochRefusal::EPOCH_REFUSAL_UNSPECIFIED),
             None
         );
         assert_eq!(
-            ClaimRefusal::from_wire(WireRefusal::CLAIM_REFUSAL_EPOCH_EXPIRED),
+            ClaimRefusal::from_wire(EpochRefusal::EPOCH_REFUSAL_EXPIRED),
             Some(ClaimRefusal::EpochExpired)
         );
         assert_eq!(
-            ClaimRefusal::from_wire(WireRefusal::CLAIM_REFUSAL_EPOCH_AHEAD),
+            ClaimRefusal::from_wire(EpochRefusal::EPOCH_REFUSAL_AHEAD),
             Some(ClaimRefusal::EpochAhead)
         );
         assert_eq!(
-            ClaimRefusal::from_wire(WireRefusal::from(7)),
+            ClaimRefusal::from_wire(EpochRefusal::from(7)),
             Some(ClaimRefusal::Unknown(7))
         );
     }
@@ -1280,7 +1471,7 @@ mod tests {
         let status = with_detail(
             volo_grpc::Code::Unavailable,
             "EnclaveRegistryUnavailableError",
-            &crate::net::pso::transaction_fingerprinting::common::v1::EnclaveRegistryUnavailableError {
+            &fp_client::common::EnclaveRegistryUnavailableError {
                 reason: "no current EnclaveRegistry view".into(),
                 ..Default::default()
             },
@@ -1290,183 +1481,136 @@ mod tests {
         assert!(err.is_retryable());
     }
 
-    fn page_items() -> Vec<FingerprintRequestItem> {
-        let now = Utc::now();
-        vec![
-            FingerprintRequestItem::new(
-                "item-1",
-                "dbc:GB:BARC20000",
-                826,
-                12,
-                500_000_000_000_000_000,
-                Some(now - chrono::Duration::days(1)),
-                now,
-            )
-            .expect("sendable"),
-            FingerprintRequestItem::new(
-                "item-2",
-                "aba:021000021",
-                840,
-                7,
-                0,
-                Some(now - chrono::Duration::days(2)),
-                now,
-            )
-            .expect("sendable"),
-        ]
-    }
-
-    /// What the enclave signs is the codec's layout over exactly the values
-    /// the request carries — the bytes the service rebuilds from what it
-    /// receives.
+    /// What the enclave signs for a page is the service's layout over
+    /// exactly the values the request carries — the bytes the service
+    /// rebuilds from what it receives — under the tag this workspace signs
+    /// pages with.
     #[test]
-    fn a_claim_page_signs_what_it_sends() {
-        let items = page_items();
-        let page = UnsignedClaimPage::new(&[0xC7; 32], &[0xA7; 20], &[0x42; 32], &items);
+    fn an_evaluate_page_signs_what_it_sends() {
+        let points = [[0xB1; BLINDED_POINT_LEN], [0xB2; BLINDED_POINT_LEN]];
+        let page = UnsignedEvaluatePage::new(0x0102, &[0xA7; 20], &[0x42; 32], 9, &points);
         let request = &page.request;
-        let wire: Vec<ClaimPageItem<'_>> = request
-            .transaction_batch
-            .iter()
-            .map(|item| {
-                let data = item.transaction_data.as_ref().expect("data");
-                let amount = data.amount.as_ref().expect("amount");
-                ClaimPageItem {
-                    item_id: item.item_id.as_str(),
-                    bank_identifier: data.bank_identifier.as_str(),
-                    currency: u32::try_from(amount.currency.inner()).expect("an ISO code"),
-                    units: amount.units,
-                    atto: amount.atto,
-                    settlement_date: data.settlement_date,
-                    direction: u8::try_from(data.direction.inner()).expect("a direction"),
-                }
-            })
-            .collect();
-        assert_eq!(wire.len(), 2);
-        assert_eq!(wire[0].currency, 826);
-        assert_eq!(
-            wire[0].direction, 1,
-            "every record this provider sends is a debit"
-        );
-        assert_eq!(
-            page.signing_body(),
-            ClaimPageFields {
-                attester: &[0xA7; 20],
-                loader_context: &[0xC7; 32],
-                items: &wire,
-            }
-            .to_bytes()
-        );
+        assert_eq!(request.l2_chain_id, 0x0102);
+        assert_eq!(request.fs_epoch, 9);
         assert_eq!(request.attester.as_ref(), &[0xA7; 20]);
         assert_eq!(request.enclave_pk.as_ref(), &[0x42; 32]);
+        assert_eq!(request.blinded.len(), 2);
         assert!(request.page_sig.is_empty(), "unsigned until signed");
+        assert_eq!(
+            bdp_seal_codec::domain::tagged_message(
+                bdp_seal_codec::domain::TAG_EVALUATE_PAGE,
+                &page.signing_body()
+            ),
+            evaluate_page_message(0x0102, &[0xA7; 20], 9, points.iter()),
+        );
 
         let signed = page.clone().signed(&[0x5A; 64]);
         assert_eq!(signed.request.page_sig.as_ref(), &[0x5A; 64]);
         // Signing touches nothing the signature covers.
-        assert_eq!(claim_page_body(&signed.request), page.signing_body());
+        assert_eq!(evaluate_page_body(&signed.request), page.signing_body());
     }
 
-    /// Absent nested messages are their proto3 defaults, as the service reads
-    /// them, rather than a refusal to build the bytes.
+    /// Likewise for a claim: the cursor, the pool and each record's id and
+    /// fingerprint, in the claim's order.
     #[test]
-    fn an_absent_transaction_is_its_defaults() {
-        let request = ComputeBatchFingerprintRequest {
-            transaction_batch: vec![Item {
-                item_id: "x".into(),
-                transaction_data: None,
-            }],
-            loader_context: Bytes::copy_from_slice(&[0xC7; 32]),
-            attester: Bytes::copy_from_slice(&[0xA7; 20]),
-            ..Default::default()
-        };
+    fn a_fingerprint_claim_signs_what_it_sends() {
+        let items = [("item-1", [0xF1; 32]), ("it2", [0xF2; 32])];
+        let claim = UnsignedFingerprintClaim::new(
+            0x0102,
+            &[0xC7; 32],
+            &[0xA7; 20],
+            &[0x42; 32],
+            9,
+            items.iter().map(|(id, f)| (*id, f)),
+        );
+        let request = &claim.request;
+        assert_eq!(request.loader_context.as_ref(), &[0xC7; 32]);
+        assert_eq!(request.fs_epoch, 9);
+        assert_eq!(request.items[1].item_id.as_str(), "it2");
+        assert_eq!(request.items[1].fingerprint.as_ref(), &[0xF2; 32]);
+        assert!(request.claim_sig.is_empty(), "unsigned until signed");
         assert_eq!(
-            claim_page_body(&request),
-            ClaimPageFields {
-                attester: &[0xA7; 20],
-                loader_context: &[0xC7; 32],
-                items: &[ClaimPageItem {
-                    item_id: "x",
-                    bank_identifier: "",
-                    currency: 0,
-                    units: 0,
-                    atto: 0,
-                    settlement_date: 0,
-                    direction: 0,
-                }],
-            }
-            .to_bytes()
+            bdp_seal_codec::domain::tagged_message(
+                bdp_seal_codec::domain::TAG_FINGERPRINT_CLAIM,
+                &claim.signing_body()
+            ),
+            fingerprint_claim_message(
+                0x0102,
+                &[0xA7; 20],
+                &[0xC7; 32],
+                9,
+                items.iter().map(|(id, f)| (*id, f)),
+            ),
+        );
+
+        let signed = claim.clone().signed(&[0x5A; 64]);
+        assert_eq!(signed.request.claim_sig.as_ref(), &[0x5A; 64]);
+        assert_eq!(
+            fingerprint_claim_body(&signed.request),
+            claim.signing_body()
         );
     }
 
-    fn answer(
-        item_id: &str,
-        status: DedupStatus,
-        bytes: Option<Vec<u8>>,
-    ) -> ComputeBatchFingerprintResponse {
-        use crate::net::pso::transaction_fingerprinting::fingerprint::v2::compute_batch_fingerprint_response::ItemFingerprint;
-        use crate::net::pso::transaction_fingerprinting::fingerprint::v2::Fingerprint;
-        ComputeBatchFingerprintResponse {
-            results: vec![ItemFingerprint {
-                item_id: item_id.to_string().into(),
-                fingerprint: bytes.map(|b| Fingerprint {
-                    fingerprint: b.into(),
+    fn answer(results: &[(&str, DedupStatus)]) -> ClaimBatchResponse {
+        use fp_client::v2::claim_batch_response::ItemResult;
+        ClaimBatchResponse {
+            results: results
+                .iter()
+                .map(|(item_id, status)| ItemResult {
+                    item_id: item_id.to_string().into(),
+                    dedup_status: *status,
                     ..Default::default()
-                }),
-                dedup_status: status,
-                fs_epoch: 7,
-                ..Default::default()
-            }],
+                })
+                .collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_claim_answer_is_read_in_the_claims_order() {
+        let ids = ["tx-1".to_string(), "tx-2".to_string()];
+        let verdicts = verdicts_of(
+            &answer(&[
+                ("tx-2", DedupStatus::DEDUP_STATUS_DUPLICATE),
+                ("tx-1", DedupStatus::DEDUP_STATUS_FIRST),
+            ]),
+            &ids,
+        )
+        .expect("one result per item");
+        assert_eq!(verdicts, vec![DedupVerdict::First, DedupVerdict::Duplicate]);
     }
 
     #[test]
     fn an_incomplete_answer_is_retried() {
-        let missing = outcomes_of(
-            &answer(
-                "tx-other",
-                DedupStatus::DEDUP_STATUS_FIRST,
-                Some(vec![1; 32]),
-            ),
-            &[item().item_id],
-        )
-        .unwrap_err();
+        let ids = ["tx-1".to_string(), "tx-2".to_string()];
+        let first = DedupStatus::DEDUP_STATUS_FIRST;
+
+        let missing = verdicts_of(&answer(&[("tx-1", first)]), &ids).unwrap_err();
         assert_eq!(missing.label(), "missing_result");
         assert_eq!(
             missing.to_string(),
-            "fingerprint service response is missing request item 0 of 1"
+            "fingerprint service response is missing request item 1 of 2"
         );
         assert!(missing.is_retryable());
+        assert!(missing.is_incomplete_answer());
 
-        let malformed = outcomes_of(
-            &answer("tx-1", DedupStatus::DEDUP_STATUS_FIRST, Some(vec![1; 31])),
-            &[item().item_id],
+        // Named twice: as many results as items, and one item without any.
+        let twice = verdicts_of(&answer(&[("tx-1", first), ("tx-1", first)]), &ids).unwrap_err();
+        assert_eq!(twice.request_item(), Some(1));
+
+        // Named twice beside a whole answer: more results than items.
+        let surplus = verdicts_of(
+            &answer(&[("tx-1", first), ("tx-2", first), ("tx-2", first)]),
+            &ids,
         )
         .unwrap_err();
-        assert_eq!(malformed.label(), "malformed_fingerprint");
+        assert_eq!(surplus.label(), "surplus_result");
         assert_eq!(
-            malformed.to_string(),
-            "fingerprint for request item 0 of 1 is 31 bytes, expected 32"
+            surplus.to_string(),
+            "fingerprint service response holds 3 results for 2 request items"
         );
-        assert!(malformed.is_retryable());
-    }
-
-    #[test]
-    fn an_answer_without_a_fingerprint_is_retried() {
-        for (status, bytes) in [
-            (DedupStatus::DEDUP_STATUS_DUPLICATE, None),
-            (DedupStatus::DEDUP_STATUS_DUPLICATE, Some(vec![])),
-            (DedupStatus::DEDUP_STATUS_UNSPECIFIED, None),
-            (DedupStatus::DEDUP_STATUS_FIRST, None),
-        ] {
-            let err = outcomes_of(&answer("tx-1", status, bytes), &[item().item_id])
-                .expect_err("only a refused item comes without a fingerprint");
-            assert_eq!(
-                err.to_string(),
-                "fingerprint for request item 0 of 1 is 0 bytes, expected 32"
-            );
-            assert!(err.is_retryable());
-        }
+        assert!(surplus.is_retryable());
+        assert!(surplus.is_incomplete_answer());
     }
 
     #[test]
@@ -1608,16 +1752,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_page_makes_no_call() {
+    async fn an_empty_page_or_claim_makes_no_call() {
         let config = FingerprintConfig::new("127.0.0.1:9090").expect("valid endpoint");
         let client = FingerprintClient::new(&config).expect("plaintext needs no TLS setup");
-        // Nothing is listening, so a call would fail; an empty page must not make one.
-        let page = UnsignedClaimPage::new(&[0u8; 32], &[0u8; 20], &[0u8; 32], &[]);
-        assert!(page.is_empty());
-        let outcomes = client
-            .compute_batch(page.signed(&[0u8; 64]))
+        // Nothing is listening, so a call would fail; an empty request must
+        // not make one.
+        let page = UnsignedEvaluatePage::new(0, &[0u8; 20], &[0u8; 32], 1, []);
+        let evaluated = client
+            .evaluate_blinded(page.signed(&[0u8; 64]))
             .await
             .expect("no call attempted");
-        assert!(outcomes.is_empty());
+        assert_eq!(evaluated, Ok(Vec::new()));
+
+        let claim = UnsignedFingerprintClaim::new(0, &[0u8; 32], &[0u8; 20], &[0u8; 32], 1, []);
+        let verdicts = client
+            .claim_batch(claim.signed(&[0u8; 64]))
+            .await
+            .expect("no call attempted");
+        assert_eq!(verdicts, Ok(Vec::new()));
+    }
+
+    #[test]
+    fn the_pool_epoch_is_the_calendars() {
+        // Seven-day epochs from the configured genesis; a record settled
+        // before it belongs to epoch 0.
+        let genesis_secs = 1_767_225_600;
+        let client = FingerprintClient::new(&FingerprintConfig {
+            l2_chain_id: 54_321,
+            calendar: crate::config::CalendarConfig {
+                genesis_secs,
+                ..FingerprintConfig::new("127.0.0.1:9090")
+                    .expect("valid endpoint")
+                    .calendar
+            },
+            ..FingerprintConfig::new("127.0.0.1:9090").expect("valid endpoint")
+        })
+        .expect("plaintext needs no TLS setup");
+        assert_eq!(client.l2_chain_id(), 54_321);
+        assert_eq!(client.pool_epoch(genesis_secs - 1), 0);
+        assert_eq!(client.pool_epoch(genesis_secs), 0);
+        assert_eq!(client.pool_epoch(genesis_secs + 7 * 86_400 - 1), 0);
+        assert_eq!(client.pool_epoch(genesis_secs + 7 * 86_400), 1);
+        assert_eq!(client.pool_epoch(genesis_secs + 70 * 86_400), 10);
     }
 }

@@ -164,7 +164,7 @@ pub struct Metrics {
     ///
     /// The `delivered` share against the total is the fingerprint-coverage
     /// ratio. `too_old` is a record the service refused as settled in a key
-    /// epoch it has already erased (`CLAIM_REFUSAL_EPOCH_EXPIRED`, RFC-0019).
+    /// epoch it has already erased (`EPOCH_REFUSAL_EXPIRED`, RFC-0019).
     ///
     /// This is also where the reasons a record carried no fingerprint stay
     /// distinguishable — the wire does not distinguish them. `duplicate` in
@@ -174,7 +174,7 @@ pub struct Metrics {
     /// settlement currency, so it was not claimed (RFC-0017) — the
     /// `exchange_rate_records_total` outcome says why.
     pub fingerprint_records_total: Family<OutcomeLabel, Counter>,
-    /// Per-page fingerprint-service call time (seconds)
+    /// Fingerprint-service call time, per evaluation or claim (seconds)
     pub fingerprint_call_duration_seconds: Histogram,
     /// Per-record verdicts the service reported: `first`, `duplicate`,
     /// `idempotent`, `not_run`, `unknown`, or a refusal
@@ -423,7 +423,7 @@ impl Metrics {
         let fingerprint_call_duration_seconds = Histogram::new(exponential_buckets(0.01, 2.0, 12));
         registry.register(
             "fingerprint_call_duration_seconds",
-            "Per-page fingerprint service call time",
+            "Fingerprint service call time, per evaluation or claim",
             fingerprint_call_duration_seconds.clone(),
         );
 

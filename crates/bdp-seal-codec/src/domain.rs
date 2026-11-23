@@ -9,8 +9,9 @@
 //! SYNC_COMMITMENT 0x13   sig = Ed25519(DST ‖ 0x13 ‖ ctx ‖ commitment_payload)
 //! RA_TLS          0x14   report_data = SHA-512(DST ‖ 0x14 ‖ SHA-256(tls_public_key) ‖ rm_digest)
 //! ATTESTER_BINDING 0x15  sig = Ed25519(DST ‖ 0x15 ‖ attester_address)
-//! CLAIM_PAGE      0x16   sig = Ed25519(DST ‖ 0x16 ‖ claim_page_payload)
 //! SEAL_REQUEST    0x17   sig = Ed25519(DST ‖ 0x17 ‖ seal_request_payload)
+//! EVALUATE_PAGE   0x18   sig = Ed25519(DST ‖ 0x18 ‖ evaluate_page_payload)
+//! FINGERPRINT_CLAIM 0x19 sig = Ed25519(DST ‖ 0x19 ‖ fingerprint_claim_payload)
 //! REGISTRATION    0x21   sig = secp256k1_recoverable_attester(
 //!                              keccak256(DST ‖ 0x21 ‖ registration_payload))
 //! ```
@@ -39,16 +40,19 @@ pub const TAG_RA_TLS: u8 = 0x14;
 /// the deployment under its own address (L2 `EnclaveRegistry`, payload
 /// version 2).
 pub const TAG_ATTESTER_BINDING: u8 = 0x15;
-/// Tag of the enclave's authorisation of one claim page it sends the
-/// deduplication service (`ComputeBatchFingerprint`): see
-/// [`crate::request::ClaimPageFields`].
-pub const TAG_CLAIM_PAGE: u8 = 0x16;
 /// Tag of the enclave's authorisation of one seal proposal it sends the
 /// deduplication service (`SealBatch`): see
-/// [`crate::request::SealRequestFields`]. Numbered after the claim page
-/// because it comes after it in the flow: a batch's pages are claimed, then
-/// the batch is sealed.
+/// [`crate::request::SealRequestFields`].
 pub const TAG_SEAL_REQUEST: u8 = 0x17;
+/// Tag of the enclave's authorisation of one page of blinded points it
+/// sends the deduplication service to evaluate (`EvaluateBlinded`,
+/// RFC-0020). The body is the service's own layout, `fp-canonical`'s
+/// `enclave::evaluate_page_message`.
+pub const TAG_EVALUATE_PAGE: u8 = 0x18;
+/// Tag of the enclave's authorisation of one claim of the fingerprints it
+/// computed (`ClaimBatch`, RFC-0020). The body is the service's own layout,
+/// `fp-canonical`'s `enclave::fingerprint_claim_message`.
+pub const TAG_FINGERPRINT_CLAIM: u8 = 0x19;
 /// Tag of the deployment registration: signed by the SRA's **attester**
 /// secp256k1 key over `keccak256` of the tagged message, not by the enclave
 /// key. It shares the tag space so no artefact of one key can be mistaken
@@ -77,8 +81,9 @@ mod tests {
         assert_eq!(TAG_SYNC_COMMITMENT, 0x13);
         assert_eq!(TAG_RA_TLS, 0x14);
         assert_eq!(TAG_ATTESTER_BINDING, 0x15);
-        assert_eq!(TAG_CLAIM_PAGE, 0x16);
         assert_eq!(TAG_SEAL_REQUEST, 0x17);
+        assert_eq!(TAG_EVALUATE_PAGE, 0x18);
+        assert_eq!(TAG_FINGERPRINT_CLAIM, 0x19);
         assert_eq!(TAG_DEPLOYMENT_REGISTRATION, 0x21);
     }
 

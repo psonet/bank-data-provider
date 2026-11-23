@@ -43,7 +43,8 @@ pub struct TeeBoot {
     /// configured.
     pub registration: RegistrationSlot,
     /// The enclave's signer for the requests sent to the deduplication
-    /// service: claim pages and seal proposals. It signs nothing while
+    /// service: evaluate pages, fingerprint claims and seal proposals. It
+    /// signs nothing while
     /// [`registration`](Self::registration) is empty.
     pub signer: RequestSigner,
     /// Where the prover asks for batch seals (RFC-0015).
@@ -225,8 +226,8 @@ pub type BootedProver<B> = TransactionSyncProver<
 /// RFC-0015: no committee is configured here. The fingerprint service
 /// discloses the group key and the hash-to-curve tag with every seal it
 /// signs, the enclave verifies the handle under exactly those, and the seal
-/// carries both. No attester credential is held either: claim pages and
-/// seal proposals are signed by the enclave, which is why the fingerprint
+/// carries both. No attester credential is held either: every request to
+/// the service is signed by the enclave, which is why the fingerprint
 /// stage is assembled after [`boot_tee`] has built it.
 ///
 /// `cursor_keys` is the slot the provider's integration issues and reads its

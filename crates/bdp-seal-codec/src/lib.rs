@@ -11,8 +11,8 @@
 //!   encoding is written and read with;
 //! - [`settlement`]: the seal and settlement ids and the settlement
 //!   statement the enclave signs once per sync (RFC-0015);
-//! - [`request`]: what the enclave signs to authorise the requests it
-//!   sends the deduplication service — a claim page and a seal proposal;
+//! - [`request`]: what the enclave signs to authorise a seal proposal it
+//!   sends the deduplication service;
 //! - [`handle`]: the message the deduplication committee signs for a seal;
 //! - [`group_key`]: decoding of the committee key a seal discloses;
 //! - [`epoch_entry`]: the fingerprint service's epoch directory entry, the

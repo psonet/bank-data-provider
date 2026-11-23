@@ -705,6 +705,7 @@ mod tests {
             fingerprint {
                 endpoint = "fingerprint.example:8443"
                 attester = "0x00112233445566778899aabbccddeeff00112233"
+                l2_chain_id = 0
                 calendar { genesis_secs = 0 }
             }
             exchange_rate { endpoint = "rates.example:8443" }
@@ -734,7 +735,7 @@ mod tests {
                 client_id = "test"
                 secret = "test"
                 callback_url = "https://example.com/callback"
-                fingerprint {{ endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000", calendar {{ genesis_secs = 0 }} }}
+                fingerprint {{ endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000", l2_chain_id = 0, calendar {{ genesis_secs = 0 }} }}
                 exchange_rate {{ endpoint = "127.0.0.1:9091" }}
                 {plaid_body}
             }}"#,

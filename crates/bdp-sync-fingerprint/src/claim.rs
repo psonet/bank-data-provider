@@ -14,11 +14,12 @@
 //!     [`ZeroAmount`](NotFingerprinted::ZeroAmount),
 //!     [`NotSettleable`](NotFingerprinted::NotSettleable)), it is not this
 //!     sync's to claim (not settled, or settled after the request's end), or
-//!     no party can fingerprint it consistently (the currency check).
+//!     no party can fingerprint it consistently (the currency and
+//!     bank-identifier checks).
 //!   - **After the call** — the network answered, and its answer was not a
 //!     claim for this batch: another party holds the record, or the service
 //!     refused the record's key epoch as past its retention (RFC-0019),
-//!     which it does per record while claiming the rest of the page. A
+//!     which it does per epoch while claiming the rest of the page. A
 //!     refusal of an epoch *ahead* of the service's is not a reason a record
 //!     goes unclaimed: it fails the request ([`fails_the_request`]).
 //!
@@ -71,13 +72,17 @@ pub enum NotFingerprinted {
     /// ([`fails_the_request`]).
     FutureDated,
     /// The service refused the record's key epoch as past its retention
-    /// (`CLAIM_REFUSAL_EPOCH_EXPIRED`). The epoch key is destroyed, so this
+    /// (`EPOCH_REFUSAL_EXPIRED`). The epoch key is destroyed, so this
     /// record's fingerprint is not computable by anyone, ever — no later
     /// delivery recovers it.
     SettledTooLongAgo,
     /// The currency is not one the deduplication network knows, so no party
     /// can fingerprint the record consistently.
     UnsupportedCurrency,
+    /// The bank identifier is not one the canonical preimage can hold — no
+    /// `scheme:value` form, or an empty scheme or value — so the record has
+    /// no fingerprint any party would agree on.
+    UnsupportedBankIdentifier,
     /// The request named a settlement currency and the record has no
     /// amount in it (RFC-0017): no rate for its pair or instant, a rate
     /// service that failed permanently, an amount that overflows, or — in
@@ -112,6 +117,7 @@ impl NotFingerprinted {
             Self::FutureDated => "future_dated",
             Self::SettledTooLongAgo => "too_old",
             Self::UnsupportedCurrency => "unsupported_currency",
+            Self::UnsupportedBankIdentifier => "unsupported_bank_identifier",
             Self::NotSettleable => "not_settleable",
             Self::ClaimedElsewhere => "duplicate",
             Self::ServiceError => "service_error",
@@ -133,7 +139,7 @@ impl NotFingerprinted {
         match verdict {
             claimed if claimed.is_claimed() => None,
             DedupVerdict::Duplicate => Some(Self::ClaimedElsewhere),
-            // The service's per-record rule, by its consensus clock (RFC-0019).
+            // The service's per-epoch rule, by its consensus clock (RFC-0019).
             DedupVerdict::Refused(ClaimRefusal::EpochExpired) => Some(Self::SettledTooLongAgo),
             // `NotRun`, a refusal or a verdict this build does not know — or
             // an epoch ahead, which the stage fails the request on before it
@@ -160,16 +166,17 @@ impl From<Unsendable> for NotFingerprinted {
         match reason {
             Unsendable::Ineligible(reason) => reason.into(),
             Unsendable::UnsupportedCurrency { .. } => Self::UnsupportedCurrency,
+            Unsendable::UnsupportedBankIdentifier => Self::UnsupportedBankIdentifier,
         }
     }
 }
 
 /// Whether a verdict fails the whole request instead of leaving its record
 /// unclaimed: the service refused the record's key epoch as ahead of its own
-/// (`CLAIM_REFUSAL_EPOCH_AHEAD`, RFC-0019).
+/// (`EPOCH_REFUSAL_AHEAD`, RFC-0019).
 ///
-/// No record this stage sends can be ahead of a service that is keeping
-/// time: none settled after the request's end is sent (B4), that end lies at
+/// No record this stage claims can be ahead of a service that is keeping
+/// time: none settled after the request's end is claimed (B4), that end lies at
 /// most the provider's tolerance past its clock (B5), and the service is
 /// dealt the next epoch's key `rollover_lead_days` before that epoch opens.
 /// So the refusal says the service's applied time lags by about a week, not
@@ -180,12 +187,12 @@ pub(crate) fn fails_the_request(verdict: DedupVerdict) -> bool {
     matches!(verdict, DedupVerdict::Refused(ClaimRefusal::EpochAhead))
 }
 
-/// A record ready to be claimed: what the service is sent, and the amount
-/// the seal totals for it — the record's settlement amount, so a claimed
-/// record always has one.
+/// A record ready to be claimed: what it is fingerprinted from, and the
+/// amount the seal totals for it — the record's settlement amount, so a
+/// claimed record always has one.
 #[derive(Debug, Clone)]
 pub struct ClaimRequest {
-    /// The item for the service's batch.
+    /// The record's id, canonical preimage and settlement instant.
     pub item: FingerprintRequestItem,
     /// The record's amount in the request's settlement currency.
     pub amount: Money,
@@ -205,7 +212,7 @@ pub fn request_for(
     let tx = record.ok_or(NotFingerprinted::NoRecord)?;
 
     // Only consumption records enter a claim batch, which is also why the
-    // request can state a single direction — see `bdp_fingerprint::client`.
+    // preimage can state a single direction — see `bdp_fingerprint::client`.
     if !tx.is_spending {
         return Err(NotFingerprinted::NotConsumption);
     }
@@ -229,11 +236,11 @@ pub fn request_for(
         return Err(NotFingerprinted::ZeroAmount);
     }
 
-    // The constructor applies the window and currency checks, so an item that
-    // would cost the page its fingerprints cannot be built at all.
+    // The constructor applies the window, currency and bank-identifier
+    // checks, so an item that has no fingerprint cannot be built at all.
     let item = FingerprintRequestItem::new(
         tx.id.clone(),
-        tx.bank_identifier.clone(),
+        &tx.bank_identifier,
         i32::from(tx.amount.currency as u16),
         tx.amount.base,
         tx.amount.atto,
@@ -255,22 +262,17 @@ pub fn request_for(
     })
 }
 
-/// Read one record's outcome out of the service's answer.
+/// Read one record's outcome out of the page's answers.
 ///
-/// `outcomes` is `None` when the page failed in a way retrying cannot fix, so
-/// every record it carried is [`ServiceError`](NotFingerprinted::ServiceError).
+/// A record absent from `outcomes` was in a request that failed in a way
+/// retrying cannot fix — the client answers a request with every record or
+/// an error — so it is
+/// [`ServiceError`](NotFingerprinted::ServiceError): the service fault it
+/// is, rather than a record nobody claimed.
 pub(crate) fn outcome_for(
     item_id: &str,
-    outcomes: Option<&std::collections::HashMap<String, bdp_fingerprint::FingerprintOutcome>>,
+    outcomes: &std::collections::HashMap<String, bdp_fingerprint::FingerprintOutcome>,
 ) -> Result<bdp_fingerprint::RecordFingerprint, NotFingerprinted> {
-    let Some(outcomes) = outcomes else {
-        return Err(NotFingerprinted::ServiceError);
-    };
-
-    // Absent from a page that otherwise succeeded: the client treats a missing
-    // result as an error for the whole page, so reaching here would mean that
-    // guarantee broke. Report it as the service fault it is rather than as a
-    // record nobody claimed.
     let outcome = outcomes
         .get(item_id)
         .ok_or(NotFingerprinted::ServiceError)?;
@@ -449,8 +451,9 @@ mod tests {
             NotFingerprinted::FutureDated
         );
 
-        // Age is the service's per-record rule (RFC-0019): an old record is
-        // sent, and the service refuses its epoch if it is past retention.
+        // Age is the service's per-epoch rule (RFC-0019): an old record is
+        // asked for, and the service refuses its epoch if it is past
+        // retention.
         let ancient = tx(
             TransactionStatus::TransactionStatusPosted,
             money(12, 0),
@@ -471,6 +474,7 @@ mod tests {
             NotFingerprinted::ZeroAmount,
             NotFingerprinted::SettledTooLongAgo,
             NotFingerprinted::UnsupportedCurrency,
+            NotFingerprinted::UnsupportedBankIdentifier,
             NotFingerprinted::NotSettleable,
             NotFingerprinted::ClaimedElsewhere,
             NotFingerprinted::ServiceError,
@@ -492,7 +496,7 @@ mod tests {
         );
     }
 
-    /// RFC-0019: the service's per-record refusal of an expired epoch
+    /// RFC-0019: the service's refusal of an expired epoch
     /// arrives under the reason a consumer already acts on, and is no claim.
     /// An epoch ahead is no reason a record goes unclaimed: it fails the
     /// request, and nothing else does.
@@ -531,6 +535,23 @@ mod tests {
         assert_eq!(
             NotFingerprinted::from_verdict(DedupVerdict::Unknown(42)),
             Some(NotFingerprinted::ServiceError)
+        );
+    }
+
+    /// A record whose bank identifier the canonical preimage cannot hold is
+    /// that record's own reason, decided before any call.
+    #[test]
+    fn a_record_without_a_scheme_prefixed_bank_identifier_is_not_claimable() {
+        let now = Utc::now();
+        let mut record = tx(
+            TransactionStatus::TransactionStatusPosted,
+            money(12, 0),
+            Some(now - Duration::days(1)),
+        );
+        record.bank_identifier = "NWBK".to_string();
+        assert_eq!(
+            request_for(Some(&record), settled(), now).expect_err("no scheme"),
+            NotFingerprinted::UnsupportedBankIdentifier
         );
     }
 
