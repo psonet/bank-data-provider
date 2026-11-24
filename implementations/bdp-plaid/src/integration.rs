@@ -1185,10 +1185,8 @@ impl RawTransactionIntegration for PlaidIntegration {
     ///
     /// Not `/transactions/sync`: this endpoint takes the range, has no
     /// cursor, and so cannot touch the stream a sync reads (RFC-0020). It
-    /// takes calendar dates, both inclusive, so the range is asked for one
-    /// day wider on each side: a record's `datetime` may fall on another UTC
-    /// date than the `date` Plaid filters on. The caller applies the exact
-    /// bounds.
+    /// takes calendar dates, both inclusive: the UTC dates of the range's
+    /// bounds. The caller applies the exact bounds.
     async fn load_raw(
         &self,
         consent_id: &str,
@@ -1202,15 +1200,8 @@ impl RawTransactionIntegration for PlaidIntegration {
             .map(BankIdentifier::to_wire_string)
             .unwrap_or_default();
         let offset = options.page.map_or(0, |page| page.offset);
-        // Checked: a bound at the edge of what a date can hold stays as it is.
         let start_date = options.start_timestamp.date_naive();
-        let start_date = start_date
-            .checked_sub_days(chrono::Days::new(1))
-            .unwrap_or(start_date);
         let end_date = options.end_timestamp.date_naive();
-        let end_date = end_date
-            .checked_add_days(chrono::Days::new(1))
-            .unwrap_or(end_date);
 
         // Plaid pulls recent history first and the rest later, and
         // `/transactions/get` returns whatever is loaded without saying
@@ -2980,8 +2971,8 @@ mod tests {
             .await;
     }
 
-    /// A raw read asks `/transactions/get` for the range one day wider on
-    /// each side and keeps both directions. It asks `/transactions/sync`
+    /// A raw read asks `/transactions/get` for the dates of the range and
+    /// keeps both directions. It asks `/transactions/sync`
     /// for the Item's status once, before the first page only.
     #[tokio::test]
     async fn test_load_raw_reads_the_range_page_by_page() {
@@ -2994,8 +2985,8 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/transactions/get"))
             .and(body_partial_json(json!({
-                "start_date": "2024-12-31",
-                "end_date": "2025-04-02",
+                "start_date": "2025-01-01",
+                "end_date": "2025-04-01",
                 "options": { "account_ids": ["acct-1"], "count": 500, "offset": 0 }
             })))
             .respond_with(

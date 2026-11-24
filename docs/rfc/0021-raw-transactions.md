@@ -208,7 +208,7 @@ pub struct RawBatch<P> { pub records: Vec<RawRecord>, pub next: Option<P> }
 |---|---|---|
 | Yapily | The existing date-range call (`from`, `before`, paged by offset), with the request's range. | The direction its client already derives from the sign: negative is an outflow (`Debit`), positive an inflow (`Credit`). |
 | Teller | The existing newest-first paging, stopped once a page passes `start_timestamp`. | Sign of the reported amount: negative is an outflow, as `is_spending` reads it today. |
-| Plaid | `/transactions/get` with `start_date`, `end_date`, `options.account_ids`, `count = 500`, paged by `offset`. The dates are asked one day wider on each side, because a record's `datetime` can fall on another UTC date than the `date` Plaid filters on. | Sign of the reported amount: positive is an outflow. |
+| Plaid | `/transactions/get` with `start_date`, `end_date`, `options.account_ids`, `count = 500`, paged by `offset`. The dates are the UTC dates of the request's bounds. | Sign of the reported amount: positive is an outflow. |
 | Mock | A range query of its own on its store, on `COALESCE(settlement_date, initiation_date)`, ordered by id. The sync's query is not reused: it leaves cancelled records out and carries pending ones from before the window. | From `is_spending`: its store keeps unsigned amounts, and its generator makes spending records and funding (income) records. Spending is an outflow, anything else an inflow. |
 
 A zero amount has direction `UNSPECIFIED` for every provider.
