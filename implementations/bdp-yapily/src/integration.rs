@@ -1137,21 +1137,8 @@ impl RawTransactionIntegration for YapilyIntegration {
                 consent_token,
                 account_id,
                 &crate::client::TransactionOptions {
-                    // One day wider on each side: the range is applied by
-                    // the caller on the booking time, which can fall on
-                    // another day than the date the provider filters on.
-                    from: Some(
-                        options
-                            .start_timestamp
-                            .checked_sub_days(chrono::Days::new(1))
-                            .unwrap_or(options.start_timestamp),
-                    ),
-                    before: Some(
-                        options
-                            .end_timestamp
-                            .checked_add_days(chrono::Days::new(1))
-                            .unwrap_or(options.end_timestamp),
-                    ),
+                    from: Some(options.start_timestamp),
+                    before: Some(options.end_timestamp),
                     limit: Some(PAGE_LIMIT),
                     offset: Some(i32::try_from(offset).unwrap_or(i32::MAX)),
                 },
