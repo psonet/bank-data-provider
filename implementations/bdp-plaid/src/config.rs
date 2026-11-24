@@ -7,7 +7,7 @@
 use bdp_exchange_rate::ExchangeRateConfig;
 use bdp_fingerprint::FingerprintConfig;
 
-use bdp_grpc::config::GrpcServerConfig;
+use bdp_grpc::config::{AuthConfig, GrpcServerConfig};
 use bdp_integration::bank_identifier::BankIdentifierScheme;
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
@@ -192,6 +192,19 @@ pub struct PlaidConfig {
     /// ```
     #[serde(default)]
     pub management: ManagementConfig,
+
+    /// Inbound gRPC authentication (service token verification).
+    ///
+    /// # HOCON
+    ///
+    /// ```hocon
+    /// auth {
+    ///     jwks_url = "https://auth.example.com/.well-known/jwks.json"
+    ///     allowed_issuers = ["https://auth.example.com"]
+    /// }
+    /// ```
+    #[serde(default)]
+    pub auth: AuthConfig,
 }
 
 impl PlaidConfig {
@@ -293,6 +306,12 @@ impl PlaidConfig {
                  Accepted: \"US\", \"GB\", \"EU\", or one of {EU_COUNTRY_CODES:?}.",
             );
         }
+
+        // Inbound gRPC auth is mandatory in all build modes; devmode only
+        // relaxes the HTTPS requirement on the JWKS URL.
+        if let Err(err) = self.auth.validate(cfg!(feature = "devmode")) {
+            panic!("{err:#}");
+        }
     }
 }
 
@@ -317,6 +336,7 @@ impl std::fmt::Debug for PlaidConfig {
             .field("webhook_url", &self.webhook_url)
             .field("consent", &self.consent)
             .field("management", &self.management)
+            .field("auth", &self.auth)
             .finish()
     }
 }
@@ -406,6 +426,14 @@ mod tests {
         make_config_with_jurisdiction(callback_url, webhook_url, "US")
     }
 
+    fn make_auth_config() -> AuthConfig {
+        AuthConfig {
+            jwks_url: "https://auth.example.com/.well-known/jwks.json".to_string(),
+            allowed_issuers: vec!["https://auth.example.com".to_string()],
+            ..AuthConfig::default()
+        }
+    }
+
     fn make_config_with_jurisdiction(
         callback_url: &str,
         webhook_url: Option<&str>,
@@ -430,6 +458,7 @@ mod tests {
             webhook_url: webhook_url.map(String::from),
             consent: ConsentConfig::default(),
             management: ManagementConfig::default(),
+            auth: make_auth_config(),
         }
     }
 
@@ -505,6 +534,7 @@ mod tests {
             webhook_url: None,
             consent: ConsentConfig::default(),
             management: ManagementConfig::default(),
+            auth: make_auth_config(),
         };
 
         let debug = format!("{config:?}");
@@ -517,6 +547,7 @@ mod tests {
         // field is listed, including `management` (a regression guard — it
         // was previously omitted).
         assert!(debug.contains("management"));
+        assert!(debug.contains("auth"));
     }
 
     /// P1-21: `Debug` impl must surface the actual `jurisdiction` value
@@ -735,6 +766,10 @@ mod tests {
                 callback_url = "https://example.com/callback"
                 fingerprint {{ endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }}
                 exchange_rate {{ endpoint = "127.0.0.1:9091" }}
+                auth {{
+                    jwks_url = "https://auth.example.com/.well-known/jwks.json"
+                    allowed_issuers = ["https://auth.example.com"]
+                }}
                 {plaid_body}
             }}"#,
         )
@@ -911,6 +946,14 @@ mod tests {
             !raw.contains("bank_identifier_scheme"),
             "default.conf must not contain the legacy `bank_identifier_scheme` key",
         );
+
+        // The auth template must ship empty: the operator has to provide
+        // JWKS settings before `validate()` accepts the configuration.
+        assert!(
+            raw.contains("auth {"),
+            "default.conf must carry the `auth` template block",
+        );
+        assert!(root.plaid.auth.jwks_url.is_empty());
     }
 
     /// P4-02: the operator-facing `config.example.conf` deserializes
@@ -926,9 +969,11 @@ mod tests {
             "config.example.conf ships with the US jurisdiction default",
         );
         // Validate the example file end-to-end: it ships with a
-        // production-realistic HTTPS callback URL and a non-empty
-        // jurisdiction, so `validate()` must accept it.
+        // production-realistic HTTPS callback URL, a non-empty
+        // jurisdiction, and a complete `auth` block, so `validate()`
+        // must accept it.
         root.plaid.validate();
+        assert!(!root.plaid.auth.allowed_issuers.is_empty());
     }
 
     /// P4-03: `config.example.conf` must carry the verbatim operator

@@ -3,6 +3,7 @@ mod r#gen {
 }
 
 pub mod account_service;
+pub mod auth;
 pub mod config;
 pub mod consent_service;
 pub mod error;

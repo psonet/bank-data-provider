@@ -84,8 +84,47 @@ struct Cli {
     #[arg(long, default_value = "[::1]:8080", global = true)]
     addr: SocketAddr,
 
+    /// Service token (JWT) sent as `authorization: Bearer <token>` metadata.
+    /// The server rejects unauthenticated requests. Falls back to the
+    /// BDP_AUTH_TOKEN environment variable — prefer the variable on shared
+    /// hosts, where command-line arguments are visible to other users.
+    #[arg(long, global = true)]
+    auth_token: Option<String>,
+
     #[command(subcommand)]
     command: Command,
+}
+
+/// Wraps a request message into a [`volo_grpc::Request`], attaching the
+/// service token expected by the server's auth layer (when provided).
+fn with_auth<T>(message: T, token: Option<&str>) -> volo_grpc::Request<T> {
+    let mut request = volo_grpc::Request::new(message);
+    if let Some(token) = token {
+        let value = format!("Bearer {token}")
+            .parse()
+            .expect("auth token was validated at startup");
+        request.metadata_mut().insert("authorization", value);
+    }
+    request
+}
+
+/// Trims the token and refuses one that cannot travel as gRPC metadata, so
+/// a stray newline from a token file fails up front instead of mid-call.
+fn validated_auth_token(raw: Option<String>) -> Option<String> {
+    let token = raw.map(|t| t.trim().to_string())?;
+    if token.is_empty() {
+        return None;
+    }
+    if format!("Bearer {token}")
+        .parse::<volo_grpc::metadata::MetadataValue<volo_grpc::metadata::Ascii>>()
+        .is_err()
+    {
+        eprintln!(
+            "--auth-token / BDP_AUTH_TOKEN contains characters that are not valid in gRPC metadata"
+        );
+        std::process::exit(2);
+    }
+    Some(token)
 }
 
 #[derive(Subcommand)]
@@ -1110,11 +1149,16 @@ impl From<CliLocale> for Locale {
 #[volo::main]
 async fn main() {
     let cli = Cli::parse();
+    let token = validated_auth_token(
+        cli.auth_token
+            .or_else(|| std::env::var("BDP_AUTH_TOKEN").ok()),
+    );
+    let token = token.as_deref();
 
     match cli.command {
-        Command::Consent { action } => handle_consent(cli.addr, action).await,
-        Command::Account { action } => handle_account(cli.addr, action).await,
-        Command::Transaction { action } => handle_transaction(cli.addr, action).await,
+        Command::Consent { action } => handle_consent(cli.addr, token, action).await,
+        Command::Account { action } => handle_account(cli.addr, token, action).await,
+        Command::Transaction { action } => handle_transaction(cli.addr, token, action).await,
         Command::Attester { action } => handle_attester(action).await,
         Command::Tee { action } => handle_tee(action),
         Command::FsEpoch { action } => handle_fs_epoch(action).await,
@@ -2080,7 +2124,7 @@ async fn handle_attester(action: AttesterAction) {
 
 // ── Consent handlers ────────────────────────────────────────────────────────
 
-async fn handle_consent(addr: SocketAddr, action: ConsentAction) {
+async fn handle_consent(addr: SocketAddr, token: Option<&str>, action: ConsentAction) {
     let client: ConsentServiceClient = ConsentServiceClientBuilder::new("bank-data-provider-cli")
         .address(volo::net::Address::from(addr))
         .build();
@@ -2107,7 +2151,7 @@ async fn handle_consent(addr: SocketAddr, action: ConsentAction) {
                 ..Default::default()
             };
 
-            match client.initialize_consent(req).await {
+            match client.initialize_consent(with_auth(req, token)).await {
                 Ok(resp) => {
                     let resp = resp.into_inner();
                     eprintln!();
@@ -2143,7 +2187,7 @@ async fn handle_consent(addr: SocketAddr, action: ConsentAction) {
                 ..Default::default()
             };
 
-            match client.get_consent(req).await {
+            match client.get_consent(with_auth(req, token)).await {
                 Ok(resp) => {
                     let resp = resp.into_inner();
                     eprintln!();
@@ -2170,7 +2214,7 @@ async fn handle_consent(addr: SocketAddr, action: ConsentAction) {
                 ..Default::default()
             };
 
-            match client.revoke_consent(req).await {
+            match client.revoke_consent(with_auth(req, token)).await {
                 Ok(resp) => {
                     let resp = resp.into_inner();
                     eprintln!();
@@ -2193,7 +2237,7 @@ async fn handle_consent(addr: SocketAddr, action: ConsentAction) {
                 ..Default::default()
             };
 
-            match client.delete_consent(req).await {
+            match client.delete_consent(with_auth(req, token)).await {
                 Ok(resp) => {
                     let resp = resp.into_inner();
                     eprintln!();
@@ -2217,7 +2261,7 @@ async fn handle_consent(addr: SocketAddr, action: ConsentAction) {
                 ..Default::default()
             };
 
-            match client.recover_consent(req).await {
+            match client.recover_consent(with_auth(req, token)).await {
                 Ok(resp) => {
                     let resp = resp.into_inner();
                     eprintln!();
@@ -2251,7 +2295,7 @@ async fn handle_consent(addr: SocketAddr, action: ConsentAction) {
                 ..Default::default()
             };
 
-            match client.extend_consent(req).await {
+            match client.extend_consent(with_auth(req, token)).await {
                 Ok(resp) => {
                     let resp = resp.into_inner();
                     eprintln!();
@@ -2273,7 +2317,7 @@ async fn handle_consent(addr: SocketAddr, action: ConsentAction) {
 
 // ── Account handlers ───────────────────────────────────────────────────────
 
-async fn handle_account(addr: SocketAddr, action: AccountAction) {
+async fn handle_account(addr: SocketAddr, token: Option<&str>, action: AccountAction) {
     let client: AccountServiceClient = AccountServiceClientBuilder::new("bank-data-provider-cli")
         .address(volo::net::Address::from(addr))
         .build();
@@ -2289,7 +2333,7 @@ async fn handle_account(addr: SocketAddr, action: AccountAction) {
                 ..Default::default()
             };
 
-            match client.list_accounts(req).await {
+            match client.list_accounts(with_auth(req, token)).await {
                 Ok(resp) => {
                     let resp = resp.into_inner();
                     let accounts = &resp.accounts;
@@ -2402,7 +2446,7 @@ async fn fetch_reference_chain(
 }
 
 #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
+async fn handle_transaction(addr: SocketAddr, token: Option<&str>, action: TransactionAction) {
     let client: TransactionServiceClient =
         TransactionServiceClientBuilder::new("bank-data-provider-cli")
             .address(volo::net::Address::from(addr))
@@ -2622,7 +2666,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
 
     let rpc_start = Instant::now();
 
-    let response = match client.list_transactions(req).await {
+    let response = match client.list_transactions(with_auth(req, token)).await {
         Ok(r) => r,
         Err(e) => {
             print_grpc_error(&e);

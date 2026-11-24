@@ -7,6 +7,10 @@
 # Note: The embedded defaults bind to [::1] (loopback only).
 # For container connectivity, provide a config override that binds to
 # [::] or 0.0.0.0 via: command: ["-c", "/config/override.conf"]
+#
+# Note: inbound gRPC authentication is mandatory — the override config must
+# also carry an `auth { jwks_url, allowed_issuers }` block pointing at your
+# authorization server (compose does not ship one). See docker/docker.conf.
 
 services:
   postgres:

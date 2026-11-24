@@ -26,6 +26,14 @@ tokio-stream.workspace = true
 # Cryptography — finite fields
 ark-ff.workspace = true
 
+# Inbound request authentication (JWT over JWKS)
+k256 = { workspace = true, features = ["jwk"] }
+reqwest = { version = "0.13", features = ["rustls"] }
+base64 = "0.22"
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
 # Date/time
 chrono.workspace = true
 
@@ -42,6 +50,7 @@ anyhow.workspace = true
 mockall.workspace = true
 # `test-util` drives the health `Watch` poll interval without sleeping in real time.
 tokio = { workspace = true, features = ["test-util"] }
+wiremock = "0.6"
 
 [build-dependencies]
 # gRPC code generation; the API's buf dependency is exported from the BSR at build time

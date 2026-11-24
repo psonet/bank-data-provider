@@ -19,7 +19,9 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use anyhow::{bail, Context};
 use serde::Deserialize;
+use url::Url;
 use volo_grpc::server::Server;
 
 /// Configuration for a `volo_grpc::server::Server`.
@@ -144,5 +146,171 @@ impl GrpcServerConfig {
             server = server.accept_http1(v);
         }
         server
+    }
+}
+
+/// Configuration for verifying inbound service tokens against the
+/// authorization server's JWKS endpoint.
+///
+/// Verification is always enforced: `jwks_url` and `allowed_issuers` are
+/// required, and an empty configuration is a startup error, never a bypass.
+///
+/// `deny_unknown_fields` does not recurse from parent configs, so it is
+/// declared here too: a typo'd tuning key must fail at startup instead of
+/// silently falling back to its default.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuthConfig {
+    /// URL of the authorization server's JWKS document,
+    /// e.g. `https://auth.example.com/.well-known/jwks.json`. Required.
+    pub jwks_url: String,
+
+    /// Exact-match allow-list of token issuers (`iss` claim). Required.
+    pub allowed_issuers: Vec<String>,
+
+    /// How long fetched keys are cached before a refetch, in seconds.
+    pub jwks_ttl_secs: u64,
+
+    /// Minimum interval between forced refetches triggered by an unknown
+    /// key id, in seconds. Protects the authorization server from being
+    /// hammered by tokens carrying garbage key ids.
+    pub jwks_min_refetch_interval_secs: u64,
+
+    /// Clock-skew leeway applied when checking token expiry, in seconds.
+    pub clock_skew_secs: u64,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            jwks_url: String::new(),
+            allowed_issuers: Vec::new(),
+            jwks_ttl_secs: 300,
+            jwks_min_refetch_interval_secs: 30,
+            clock_skew_secs: 30,
+        }
+    }
+}
+
+impl AuthConfig {
+    /// Validates the configuration at startup.
+    ///
+    /// `allow_http` permits a plain-`http` JWKS URL (development setups);
+    /// loopback hosts are always allowed over `http`.
+    pub fn validate(&self, allow_http: bool) -> anyhow::Result<()> {
+        if self.jwks_url.trim().is_empty() {
+            bail!("auth.jwks_url must be set");
+        }
+        let url = Url::parse(&self.jwks_url).context("auth.jwks_url is not a valid URL")?;
+        let loopback = match url.host() {
+            Some(url::Host::Domain(domain)) => domain == "localhost",
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+        if url.scheme() != "https" && !allow_http && !loopback {
+            bail!("auth.jwks_url must use https");
+        }
+        if self.allowed_issuers.is_empty() {
+            bail!("auth.allowed_issuers must not be empty");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_auth_config() -> AuthConfig {
+        AuthConfig {
+            jwks_url: "https://auth.example.com/.well-known/jwks.json".to_string(),
+            allowed_issuers: vec!["https://auth.example.com".to_string()],
+            ..AuthConfig::default()
+        }
+    }
+
+    #[test]
+    fn auth_validate_accepts_https_config() {
+        assert!(valid_auth_config().validate(false).is_ok());
+    }
+
+    #[test]
+    fn auth_config_rejects_unknown_fields() {
+        let result = serde_json::from_value::<AuthConfig>(serde_json::json!({
+            "jwks_url": "https://auth.example.com/.well-known/jwks.json",
+            "allowed_issuers": ["https://auth.example.com"],
+            "jwks_ttl_sec": 60,
+        }));
+
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("jwks_ttl_sec"), "got: {err}");
+    }
+
+    #[test]
+    fn auth_validate_rejects_empty_jwks_url() {
+        let mut config = valid_auth_config();
+        config.jwks_url = "   ".to_string();
+
+        let err = config.validate(true).unwrap_err();
+        assert!(err.to_string().contains("jwks_url must be set"));
+    }
+
+    #[test]
+    fn auth_validate_rejects_unparseable_jwks_url() {
+        let mut config = valid_auth_config();
+        config.jwks_url = "not a url".to_string();
+
+        let err = config.validate(true).unwrap_err();
+        assert!(err.to_string().contains("not a valid URL"));
+    }
+
+    #[test]
+    fn auth_validate_rejects_http_jwks_url_by_default() {
+        let mut config = valid_auth_config();
+        config.jwks_url = "http://auth.example.com/.well-known/jwks.json".to_string();
+
+        let err = config.validate(false).unwrap_err();
+        assert!(err.to_string().contains("must use https"));
+    }
+
+    #[test]
+    fn auth_validate_allows_http_jwks_url_when_allow_http() {
+        let mut config = valid_auth_config();
+        config.jwks_url = "http://auth.example.com/.well-known/jwks.json".to_string();
+
+        assert!(config.validate(true).is_ok());
+    }
+
+    #[test]
+    fn auth_validate_allows_http_jwks_url_on_loopback_hosts() {
+        for host in ["localhost", "127.0.0.1", "127.0.0.2", "[::1]"] {
+            let mut config = valid_auth_config();
+            config.jwks_url = format!("http://{host}:8083/.well-known/jwks.json");
+
+            assert!(
+                config.validate(false).is_ok(),
+                "expected loopback host {host} to be allowed over http"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_validate_rejects_http_on_loopback_lookalike_host() {
+        let mut config = valid_auth_config();
+        config.jwks_url = "http://localhost.evil.com/.well-known/jwks.json".to_string();
+
+        assert!(config.validate(false).is_err());
+    }
+
+    #[test]
+    fn auth_validate_rejects_empty_allowed_issuers() {
+        let mut config = valid_auth_config();
+        config.allowed_issuers = Vec::new();
+
+        let err = config.validate(false).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("allowed_issuers must not be empty"));
     }
 }

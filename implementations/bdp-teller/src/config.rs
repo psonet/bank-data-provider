@@ -10,7 +10,7 @@ use bdp_fingerprint::FingerprintConfig;
 
 use base64::Engine;
 use bdp_core::integration::bank_identifier::BankIdentifierScheme;
-use bdp_grpc::config::GrpcServerConfig;
+use bdp_grpc::config::{AuthConfig, GrpcServerConfig};
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
 
@@ -158,6 +158,11 @@ pub struct TellerConfig {
     /// Management HTTP interface (metrics + health).
     #[serde(default)]
     pub management: ManagementConfig,
+
+    /// Inbound gRPC authentication (service token verification against the
+    /// authorization server's JWKS).
+    #[serde(default)]
+    pub auth: AuthConfig,
 }
 
 impl TellerConfig {
@@ -225,6 +230,9 @@ impl TellerConfig {
                  account details are inaccessible and every account is filtered from consents"
             );
         }
+        // Inbound gRPC auth is mandatory; sandbox only relaxes the HTTPS
+        // requirement on the JWKS URL (loopback is always allowed).
+        self.auth.validate(is_sandbox)?;
         Ok(())
     }
 
@@ -395,6 +403,7 @@ impl std::fmt::Debug for TellerConfig {
                 &self.authorization_url_ttl_secs,
             )
             .field("bank_identifier_scheme", &self.bank_identifier_scheme)
+            .field("auth", &self.auth)
             .finish()
     }
 }
@@ -412,6 +421,10 @@ mod tests {
                 connect_base_url = "https://example.com"
                 fingerprint { endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }
                 exchange_rate { endpoint = "127.0.0.1:9091" }
+                auth {
+                    jwks_url = "https://auth.example.com/.well-known/jwks.json"
+                    allowed_issuers = ["https://auth.example.com"]
+                }
             }
         "#
     }
@@ -536,6 +549,10 @@ mod tests {
                 connect_base_url = "{connect_base_url}"
                 fingerprint {{ endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }}
                 exchange_rate {{ endpoint = "127.0.0.1:9091" }}
+                auth {{
+                    jwks_url = "https://auth.example.com/.well-known/jwks.json"
+                    allowed_issuers = ["https://auth.example.com"]
+                }}
             }}
         "#
         )

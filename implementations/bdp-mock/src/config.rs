@@ -8,7 +8,7 @@
 use bdp_exchange_rate::ExchangeRateConfig;
 
 use bdp_fingerprint::FingerprintConfig;
-use bdp_grpc::config::GrpcServerConfig;
+use bdp_grpc::config::{AuthConfig, GrpcServerConfig};
 use bdp_metrics::ManagementConfig;
 use serde::Deserialize;
 
@@ -151,6 +151,20 @@ pub struct MockConfig {
     /// ```
     #[serde(default)]
     pub management: ManagementConfig,
+
+    /// Inbound gRPC authentication (service token verification against the
+    /// authorization server's JWKS).
+    ///
+    /// # HOCON
+    ///
+    /// ```hocon
+    /// auth {
+    ///     jwks_url = "https://auth.example.com/.well-known/jwks.json"
+    ///     allowed_issuers = ["https://auth.example.com"]
+    /// }
+    /// ```
+    #[serde(default)]
+    pub auth: AuthConfig,
 }
 
 impl MockConfig {
