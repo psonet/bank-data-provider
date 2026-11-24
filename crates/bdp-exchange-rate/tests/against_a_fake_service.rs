@@ -531,3 +531,21 @@ async fn the_single_call_method_still_works_on_its_own() {
     assert_eq!(rate.quoted_at, at(3, 0));
     assert_eq!(fake.single_calls(), 1);
 }
+
+/// Wiring: a host-name endpoint resolves through `bdp_misc::discover` and the
+/// call reaches the fake. The fallback rules are unit-tested in that module.
+#[tokio::test]
+async fn a_host_name_endpoint_is_resolved_and_dialled_over_ipv4() {
+    let fake = quoting_fake();
+    let served = fake.serve().await;
+    let port = served.rsplit_once(':').expect("host:port").1;
+    let mut config = ExchangeRateConfig::new(format!("localhost:{port}")).expect("valid endpoint");
+    config.timeout_secs = std::num::NonZeroU64::new(10).expect("non-zero");
+    let client = GrpcExchangeRateSource::new(&config).expect("plaintext needs no TLS setup");
+
+    let results = client
+        .rates(&RateSession::new(), Currency::UsDollar, &[eur(1, 9)])
+        .await
+        .expect("the call succeeds");
+    assert_eq!(units(&results[0]), (1, 100_000_000_000_000_000));
+}

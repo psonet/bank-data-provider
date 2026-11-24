@@ -9,5 +9,21 @@ hex = { workspace = true }
 # `endpoint::deserialize`, for `#[serde(deserialize_with)]` on config fields
 serde = { workspace = true }
 
+# `discover`: the DNS discover of the gRPC clients
+async-broadcast = { workspace = true, optional = true }
+faststr = { workspace = true, optional = true }
+hickory-resolver = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+volo = { workspace = true, optional = true }
+
+[features]
+discover = ["dep:async-broadcast", "dep:faststr", "dep:hickory-resolver", "dep:tokio", "dep:tracing", "dep:volo"]
+
+[dev-dependencies]
+bdp-misc = { path = ".", features = ["discover"] }
+# `test-util` moves the clock past the refresh period without waiting.
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

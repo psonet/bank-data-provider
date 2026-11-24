@@ -8,7 +8,7 @@ license.workspace = true
 # Domain money and currency types the rate applies to
 bdp-integration.workspace = true
 # The endpoint rule shared with the fingerprint section
-bdp-misc.workspace = true
+bdp-misc = { workspace = true, features = ["discover"] }
 
 # gRPC transport (Volo framework)
 pilota.workspace = true

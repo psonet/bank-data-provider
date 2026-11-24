@@ -167,6 +167,10 @@ volo = "0.12"
 volo-grpc = "0.12"
 volo-http = { version = "0.5", features = ["server", "http1", "query"] }
 volo-build = "0.12"
+# The DNS discover of the gRPC clients (`bdp_misc::discover`): the versions volo-grpc uses.
+async-broadcast = "0.7"
+faststr = "0.2"
+hickory-resolver = "0.25"
 
 # Error handling
 anyhow = "1"
