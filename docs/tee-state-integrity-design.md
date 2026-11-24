@@ -114,7 +114,7 @@ Adversary: the operator, with full control of hypervisor, host OS, disks (incl. 
 
 ### 3.1 Assets actually at rest (codebase audit, 2026-08-25)
 
-The generic v0.4 draft assumed "plaintext bank data" at rest and aimed the §5–§6 envelope machinery at transaction records. The implemented BDP is a **pull-through streaming service**: PFI (transactions, accounts, balances, identity) exists in memory only and is **never persisted** (RFC-0002; `docs/data-flow-and-classification.md`). This inverts the priority of the threat table above. What the KV store and host actually hold — and what this design must protect — is:
+The generic v0.4 draft assumed "plaintext bank data" at rest and aimed the §5–§6 envelope machinery at transaction records. The implemented BDP is a **pull-through streaming service**: PFI (transactions, accounts, balances, identity) exists in memory only and is **never persisted** (RFC-0002; `docs/data-flow-and-classification.md`), except the held Plaid changes in `plaid_sync` (RFC-0020, last row below). This inverts the priority of the threat table above. What the KV store and host actually hold — and what this design must protect — is:
 
 | Asset | Where | Today | Value to the §3 adversary |
 |---|---|---|---|
@@ -123,11 +123,12 @@ The generic v0.4 draft assumed "plaintext bank data" at rest and aimed the §5�
 | TEE **sealing key** (root of all enclave signing identity) | HOCON config file; **default all-zeros** in every shipped `default.conf` | Plaintext; first 8 hex logged at startup | Whoever holds it can forge every per-change signature and the "attestation". Not TEE-bound. |
 | Re-identifying **index keys** | `pending_index` key = `{installation_id}:{institution_id}`; `snapshots`/`sync_state` key = `{consent_id}:{account_id}:{cursor}` | Plaintext identifiers | A `list_all`/`ORDER BY key` scan maps installations→institutions and the consent↔account graph — the exact leak §6.4's blinded index was meant to prevent. |
 | Content-hash snapshots + Verkle tree state | `snapshots`, `sync_state` | SHA-256 hashes + KZG commitments (no PFI), 21-day TTL | Low: one-way hashes. This is the *only* asset the current "privacy by hashing" story actually covers. |
+| Held Plaid changes (RFC-0020, added after this audit) | `plaid_sync`, keyed `{consent_id}:{account_id}:{cursor}` | PFI fields of transactions not yet delivered, epoch-sealed, retention TTL, erased with the consent | The one exception to "never persisted": confidential at rest by the envelope, not by the data flow. Usually less than a day per account. |
 
 **Consequences for this design:**
 
 1. **Retarget §5–§6 at `provider_data` first, not at transaction records.** The single highest-value at-rest exposure is plaintext bank tokens with no TTL. The immediate, TEE-independent win is wrapping `provider_data` under a KEK and giving it a retention bound — this does not require DKG, sealers, or L2.
-2. **G1 is met for PFI by *not storing it*, not by cryptography.** State that plainly; it is a real and strong property, but it is a data-flow property, not an envelope property, and it can regress silently if any future feature caches PFI.
+2. **G1 is met for PFI by *not storing it*, not by cryptography.** State that plainly; it is a real and strong property, but it is a data-flow property, not an envelope property, and it can regress silently if any future feature caches PFI. RFC-0020's `plaid_sync` is such a feature, made explicit: for that namespace G1 rests on the epoch envelope.
 3. **The state-integrity surface A5–A9 defends (per-consent chains, seals, heads) does not exist in code** (§12). Those dispositions describe the target only; today they are undefended, not mitigated.
 
 ---

@@ -383,6 +383,7 @@ async fn main() {
     open_stores_and_run(
         config.store.clone(),
         &store_namespaces(retention),
+        &[],
         config.tee.store_envelope.clone(),
         &quarantine,
         config.tee.heartbeat_secs,

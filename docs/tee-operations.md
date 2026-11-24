@@ -23,7 +23,7 @@ that applies now.
 | Registration | Signed offline with the attester key, loaded from a file at boot, disclosed in every `SyncCommitment`; submitted to the L2 `EnclaveRegistry` by `cli attester register` (4.3) | — |
 | Verification | `bdp-sync-validator` (Rust + C FFI) and the CLI verify signatures, identity, manifest, SNP chain, registration and, under the disclosed SRS, the RFC-0003 proofs; `bdp-ra-tls` verifies peers | Verifier-side registry of trusted attesters and measurements |
 | Commitment SRS and tree | Fetched at startup from a pinned trusted source (`commitment.srs`, RFC-0010); its digest is in the runtime manifest; the production policy rejects the development SRS. Stem tree with true absence proofs (RFC-0011) | — |
-| Storage | Every store value sealed per record with XChaCha20-Poly1305 (RFC-0010, RFC-0014): consents and sync heads under the deployment key derived from the enclave secret, snapshots and tree states under a random key per UTC day kept in the store and dropped after 60 days (which erases them), heartbeats in plaintext; deleting a consent erases its snapshots, tree states and sync head, and a retention janitor deletes consents that can no longer produce data; transactions never persisted | Threshold (OPRF) derivation of the epoch keys, index-key blinding (design §5–6.4) |
+| Storage | Every store value sealed per record with XChaCha20-Poly1305 (RFC-0010, RFC-0014): consents and sync heads under the deployment key derived from the enclave secret, snapshots, tree states and held Plaid changes under a random key per UTC day kept in the store and dropped after 60 days (which erases them), heartbeats in plaintext; deleting a consent erases its snapshots, tree states, sync head and held Plaid changes, and a retention janitor deletes consents that can no longer produce data; transactions never persisted except the Plaid changes not yet delivered (RFC-0020) | Threshold (OPRF) derivation of the epoch keys, index-key blinding (design §5–6.4) |
 | State continuity | One sync per account at a time across the deployment (lease with CAS), a signed per-account commitment sequence, refusal of a store that went backwards, quarantine of a cloned or restored instance (RFC-0012) | Reconciliation against an external finalized state (settlement path) |
 | What a verifier trusts | The manifest discloses the deployment's `jurisdiction` and the digests of the CA certificates the upstream client trusts exclusively (`upstream_pins`, schema 5); the production policy pairs the scheme with the jurisdiction and requires a pinned upstream the verifier lists; release fragments are signed by the release signing key and a verifier that lists it counts measurements only from signed fragments; the AMD CRL is verified and consulted (required in production), chip ids can be revoked by the verifier, and local-profile signing keys can be pinned (RFC-0016) | Fetching the CRL from the KDS inside the CLI; roots for TDX / Nitro profiles when they exist |
 | Settlement seals | One enclave signature per sync (`BatchSettlement.settle_sig`, tag 0x12) over the context, the manifest digest, the committed state, the total and the sums of the sync's pool seals, refused while any pool could still be sealed by a retry; a seal proposed per claimed pool, signed with the organisation's attester key over the batch's count and fold, and the committee's handle verified in the enclave under the key and tag the fingerprint service delivers with it, both disclosed with the seal (RFC-0015) | The L2 contract |
@@ -1303,9 +1303,10 @@ failed read as a failed handshake.
 Every value in the store is sealed by the enclave (RFC-0010 Stage 2,
 RFC-0014), under one of two keys chosen per namespace: the **deployment
 key** for what must outlive any window (consents and sync heads) and a
-**daily epoch key** for TTL-bounded working state (snapshots and tree
-states), which is erased by dropping the day's key. Heartbeats are
-plaintext. The transaction stream is never persisted. The design's full
+**daily epoch key** for TTL-bounded working state (snapshots, tree
+states and held Plaid changes), which is erased by dropping the day's key.
+Heartbeats are plaintext. The transaction stream is never persisted, except
+the Plaid changes not yet delivered (`plaid_sync`, RFC-0020). The design's full
 scheme (§5–6: epoch KEKs derived by a threshold OPRF) is not built.
 
 ### 6.1 What the store holds
@@ -1317,15 +1318,18 @@ scheme (§5–6: epoch KEKs derived by a threshold OPRF) is not built.
 | `sync_heads` | Per-account commitment sequence, cursor, root and lease (RFC-0012) | Sealed, `seed`: losing a head breaks the account's chain, so it never expires with an epoch; erased with the consent |
 | `snapshots` | `transaction_id → SHA-256(content)` per `(consent, account, cursor)` | Sealed, `epoch` (6.4): unreadable once the day's epoch is dropped; 21-day TTL; erased with the consent on delete (RFC-0014) |
 | `sync_state` | Verkle tree state: KZG commitments and leaf hashes | Sealed, `epoch`; 21-day TTL; erased with the consent on delete (RFC-0014) |
+| `plaid_sync` | Per `(consent, account, cursor)`: the account's Plaid cursor and the transactions its stream reported that the submitter has not received yet (RFC-0020) | Sealed, `epoch` only (the configuration refuses another strategy); 21-day TTL; the next sync deletes its predecessor's state; erased with the consent on delete |
 | `instances` | Instance heartbeats (RFC-0012) | Plaintext (`none`): 15-second liveness records |
 | `store_meta` | One row per UTC day, `epoch:<day>`: that day's epoch key (RFC-0014) | Sealed under the wrap key; inserted with compare-and-swap; dropped after `epoch_retention_days` |
 | `tee.snp.identity_cache_path` (a file, not in the KV store) | The SNP enclave seed | Ciphertext under an HKDF of `SNP_GET_DERIVED_KEY`, so only this guest on this chip (and, by default, this binary) can open it |
 
-Transactions, accounts, balances and names are **never persisted**; they
-exist in memory during a gRPC stream only. Confidentiality of financial
-data at rest is therefore a data-flow property, not a cryptographic one
-(design §3.1 point 2), and it regresses silently if a future feature
-caches PFI.
+Transactions, accounts, balances and names are **never persisted**
+outside `plaid_sync`; they exist in memory during a gRPC stream only.
+`plaid_sync` holds the canonical and descriptive fields of the transactions
+an account's Plaid stream reported and the submitter has not yet received,
+never a raw provider payload. Confidentiality of financial data at rest is
+therefore a data-flow property everywhere else, and a cryptographic one in
+`plaid_sync`, where an operator with database access reads ciphertext.
 
 ### 6.2 The envelope
 
@@ -1368,7 +1372,7 @@ today's epoch key, or none.
 
 ### 6.4 Epoch keys and erasure (RFC-0014)
 
-The `epoch` namespaces (`snapshots`, `sync_state` by default) are sealed
+The `epoch` namespaces (`snapshots` and `sync_state` by default, Plaid's `plaid_sync` always) are sealed
 under a key that changes every UTC day and is **erased by deleting it**:
 
 - **A day's key is created on first use.** The first instance to seal on a
@@ -1428,8 +1432,10 @@ update. The pending window restarts when `RecoverConsent` moves a consent
 back into the pending state, so a user re-authorizing an old consent is
 not swept mid-flow. Deletion goes through the same path as
 `DeleteConsent`: the provider is told, and the consent's snapshots, tree
-states, sync heads and pending-index entry are erased with the record
-(`Consent sync state erased snapshots=… sync_states=… sync_heads=…`).
+states, sync heads, held Plaid changes and pending-index entry are erased
+with the record (`Consent sync state erased snapshots=… sync_states=…
+sync_heads=… extra=…`, where `extra` counts the provider's own
+namespaces: `plaid_sync` for Plaid).
 Authorized consents are never touched.
 
 The janitor is **off by default** (`enabled = false`): consent-service
@@ -1479,11 +1485,12 @@ host migrations, exactly as for the signing identity.
   log access, and revoke and delete consents when a host is suspected
   compromised. Revoking at the provider invalidates the token wherever a
   copy of it went; deleting removes the record from the store.
-- Keep the TTLs on `snapshots` and `sync_state` (`commitment.retention_days`,
+- Keep the TTLs on `snapshots`, `sync_state` and `plaid_sync` (`commitment.retention_days`,
   default 21) at or below `tee.store_envelope.epoch_retention_days`
   (default 60). They are the backstop, not the deletion path: since
   RFC-0014 `DeleteConsent` and the retention janitor erase a consent's
-  snapshots, tree states and sync heads with the record (section 6.5),
+  snapshots, tree states, sync heads and held Plaid changes with the
+  record (section 6.5),
   and a row that outlives its epoch key is unreadable anyway (6.4).
 - On SNP, guest memory is encrypted by the platform, so the in-memory
   transaction stream and the store key are protected from the host; on the
@@ -2578,6 +2585,7 @@ tee {
       sync_heads         = "seed"
       snapshots          = "epoch"
       sync_state         = "epoch"
+      plaid_sync         = "epoch"             # Plaid binary only (the others refuse the key); always "epoch"
       instances          = "none"
     }
   }
@@ -2666,8 +2674,8 @@ commitment {
 | Erased records skipped | `skipped records sealed under an erased epoch erased=…` (a scan) |
 | Another deployment's store (startup failure) | `epoch:<day> is sealed under wrap key … but this deployment's is …: the enclave identity changed, or this store belongs to another deployment` |
 | Bad envelope config (startup failure) | `tee.store_envelope.namespaces names an unknown namespace …`, `… store_meta holds the epoch rows and is always sealed`, `tee.store_envelope.epoch_retention_days must be at least 1` |
-| Consent erased | `Consent sync state erased … snapshots=… sync_states=… sync_heads=…` |
-| Consent with no record erased | `Erased the sync state of a consent with no record … snapshots=… sync_states=… sync_heads=…` |
+| Consent erased | `Consent sync state erased … snapshots=… sync_states=… sync_heads=… extra=…` |
+| Consent with no record erased | `Erased the sync state of a consent with no record … snapshots=… sync_states=… sync_heads=… extra=…` |
 | Retention | `consent retention janitor started (RFC-0014)`, `Consent deleted by retention … reason=…` |
 | Retention failed on one consent | `Retention could not delete consent consent_id=… reason=… error=…` (the sweep goes on; the next one retries) |
 | Retention policy refused (startup failure) | `Invalid \`consent.retention\` config (RFC-0014): consent.retention.terminal_days must be at least 1`; the janitor's own backstop is `consent retention janitor not started: invalid policy` |

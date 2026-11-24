@@ -15,6 +15,7 @@
 
 use std::sync::Arc;
 
+use ark_ff::{BigInteger, PrimeField};
 use bdp_core::integration::error::DomainError;
 use bdp_core::integration::processing_version::ProcessingVersion;
 use bdp_core::integration::transaction::{
@@ -29,7 +30,10 @@ use bdp_kv_store_inmemory::InMemoryBackend;
 use bdp_metrics::Metrics;
 use bdp_store::{CommitmentStoreKv, SyncHeadStoreKv};
 use bdp_sync_commitment::commitment::{CommitmentBatchInfo, TransactionSyncCommitment};
-use bdp_sync_commitment::{CommitmentChange, CommitmentProof, CommitmentSupport, SyncCommitment};
+use bdp_sync_commitment::{
+    CommitmentChange, CommitmentProof, CommitmentSupport, SyncCommitment, SyncCommitmentState,
+    SyncCommitmentStore,
+};
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use chrono::Utc;
 use sha2::{Digest, Sha256};
@@ -408,6 +412,97 @@ async fn test_commitment_guard_processes_added_unconditionally() {
         !proved.curr_proof.proof_data.is_empty(),
         "Added change must produce a non-empty post-mutation proof (curr_proof)"
     );
+}
+
+/// A provider that re-delivers an `Added` for a key an earlier sync committed
+/// gets it proved as a `Modified`: the key's previous proof is a membership
+/// proof of the committed value, which a verifier would reject as absence.
+#[tokio::test]
+async fn test_added_for_a_committed_key_is_proved_as_modified() {
+    let tx_id = "tx-committed";
+    let store = make_store();
+    seed_store(Arc::clone(&store), tx_id).await;
+
+    let mut redelivered = make_tx(tx_id);
+    redelivered.content_hash = [7; 32];
+    let output = run_from_seed(store, vec![TransactionChange::Added(redelivered)]).await;
+
+    assert_eq!(output.len(), 1);
+    let proved = &output[0];
+    assert!(
+        matches!(&proved.change, TransactionChange::Modified(tx) if tx.id == tx_id && tx.content_hash == [7; 32]),
+        "expected Modified, got {:?}",
+        proved.change,
+    );
+
+    let seeded = TransactionChange::Added(make_tx(tx_id));
+    let seeded_value = <TransactionChange as CommitmentSupport<ark_bls12_381::Fr>>::value(&seeded);
+    assert_eq!(
+        proved.prev_value,
+        Some(seeded_value.into_bigint().to_bytes_le())
+    );
+    let mut seeded_tree = VerkleSyncCommitment::new();
+    seeded_tree.insert_element(&seeded);
+    assert!(VerkleSyncCommitment::verify(
+        &seeded_tree.root(),
+        &id_hash(tx_id),
+        Some(&seeded_value),
+        proved
+            .prev_proof
+            .as_ref()
+            .expect("a Modified change carries a previous proof"),
+    ));
+}
+
+/// A re-delivered `Added` followed by a `Removed` of a committed key must
+/// remove it: cancelling the pair as for a key added within the sync would
+/// leave the key in the tree for good.
+#[tokio::test]
+async fn test_redelivered_added_then_removed_removes_the_committed_key() {
+    let tx_id = "tx-committed";
+    let store = make_store();
+    seed_store(Arc::clone(&store), tx_id).await;
+
+    let output = run_from_seed(
+        Arc::clone(&store),
+        vec![
+            TransactionChange::Added(make_tx(tx_id)),
+            TransactionChange::Removed {
+                id: tx_id.to_string(),
+                id_hash: id_hash(tx_id),
+            },
+        ],
+    )
+    .await;
+
+    assert_eq!(output.len(), 1);
+    let proved = &output[0];
+    assert!(
+        matches!(&proved.change, TransactionChange::Removed { id, .. } if id == tx_id),
+        "expected Removed, got {:?}",
+        proved.change,
+    );
+    let seeded = TransactionChange::Added(make_tx(tx_id));
+    let seeded_value = <TransactionChange as CommitmentSupport<ark_bls12_381::Fr>>::value(&seeded);
+    let mut seeded_tree = VerkleSyncCommitment::new();
+    seeded_tree.insert_element(&seeded);
+    assert!(VerkleSyncCommitment::verify(
+        &seeded_tree.root(),
+        &id_hash(tx_id),
+        Some(&seeded_value),
+        proved
+            .prev_proof
+            .as_ref()
+            .expect("a Removed change carries a previous proof"),
+    ));
+
+    let state = store
+        .load("consent-1", "account-1", "test-cursor")
+        .await
+        .expect("state must load")
+        .expect("state stored under the sync's cursor");
+    let tree = VerkleSyncCommitment::from_state(state).expect("state must decode");
+    assert_eq!(SyncCommitment::get(&tree, &id_hash(tx_id)), None);
 }
 
 // ── B5: Commitment metrics tests ──────────────────────────────────────────

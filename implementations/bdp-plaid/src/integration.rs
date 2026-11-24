@@ -158,7 +158,7 @@ impl BatchInfo for PlaidBatchInfo {
 /// - [`TransactionSyncIntegration`] — Plaid `/transactions/sync` (Path B),
 ///   unfiltered: the server syncs through
 ///   [`PlaidDateRangeFilter`](crate::date_filter::PlaidDateRangeFilter),
-///   which holds back what settled after the request's end
+///   which drains each account's own stream (RFC-0020)
 pub struct PlaidIntegration {
     client: Arc<PlaidClient>,
     config: PlaidConfig,
@@ -973,6 +973,7 @@ impl TransactionSyncIntegration for PlaidIntegration {
                     &consent_token,
                     batch_info.plaid_cursor.as_deref(),
                     Some(SYNC_PAGE_COUNT),
+                    None,
                 )
                 .await;
 

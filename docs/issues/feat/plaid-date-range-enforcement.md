@@ -4,6 +4,7 @@
 **Type:** feat
 **Branch:** feat/add-plaid-provider
 **Date:** 2026-03-03
+**Superseded by:** RFC-0020 (the re-call cursor positioning is gone)
 
 ---
 
@@ -14,7 +15,8 @@ Implements hybrid two-layer date-range enforcement for Plaid's
 (`PlaidDateRangeFilter`) filters transactions at the provider level and
 uses a re-call approach for cursor positioning at date boundaries.
 Layer 2 (commitment guard) skips `Modified`/`Removed` changes for
-transactions never committed to the Verkle tree. Also fixes the
+transactions never committed to the Verkle tree and proves an `Added` for
+a transaction already committed as `Modified`. Also fixes the
 `[0u8; 32]` zero-key bug in `CommitmentSupport::key()` for `Removed`
 by pre-computing `id_hash` at construction time.
 
@@ -72,7 +74,7 @@ All security requirements from the assessment are implemented and verified.
 |---|---|---|
 | Zero-key collision (`[0u8; 32]` for all `Removed`) | High | Mitigated — `CommitmentSupport::key()` returns `*id_hash` |
 | Phantom tree entries from uncommitted keys | High | Mitigated — commitment guard checks `tree.prove(key)` |
-| PII in logs (raw transaction ID) | Medium | Mitigated — `warn!` logs `hex::encode(tree_key)` |
+| PII in logs (raw transaction ID) | Medium | Mitigated — the guard's `debug!` logs `hex::encode(tree_key)` |
 | `boundary_count` integer underflow | Low | Mitigated — `saturating_sub` + `debug_assert!` |
 | Re-call doubles Plaid API calls | Low | Accepted — only at date boundaries with `has_more=true` |
 

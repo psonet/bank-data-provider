@@ -219,11 +219,24 @@ impl CursorDomain for Yapily {
     const SCOPE_KEY: &'static [u8] = b"yapily-scope-hash-v1";
 }
 
+/// Plaid cursor domain (RFC-0020). Its label differs from the earlier Plaid
+/// cursor's, so neither format ever verifies as the other.
+#[derive(Debug, Clone, Copy)]
+pub struct Plaid;
+
+impl CursorDomain for Plaid {
+    const TAG_KEY: &'static [u8] = b"bdp-plaid-cursor-v2:";
+    const SCOPE_KEY: &'static [u8] = b"plaid-scope-hash-v1";
+}
+
 /// Cursor state for the Teller provider.
 pub type TellerCursor = CursorState<Teller>;
 
 /// Cursor state for the Yapily provider.
 pub type YapilyCursor = CursorState<Yapily>;
+
+/// Cursor state for the Plaid provider (RFC-0020).
+pub type PlaidCursor = CursorState<Plaid>;
 
 /// Decoded cursor state — 48 bytes on the wire, ~66 chars base58.
 ///

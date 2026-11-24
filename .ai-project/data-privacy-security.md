@@ -17,7 +17,8 @@ Generic principles in `ai-rules/data-handling-principles.md` (DH-1–DH-6).
 > Extends DH-1, DH-4
 
 Raw transaction data (merchant names, amounts, dates, BICs) and account
-data (names, IBANs, masks) must **never** be persisted to any store.
+data (names, IBANs, masks) must **never** be persisted to any store, with
+one exception: `plaid_sync` (RFC-0020).
 
 What is stored:
 - **Snapshots**: `HashMap<String, [u8; 32]>` — transaction ID to
@@ -26,8 +27,13 @@ What is stored:
   SHA-256 leaf values. No raw data.
 - **Consent records**: Metadata + provider credentials (tokens). No
   transaction or account data.
+- **`plaid_sync`**: the canonical and descriptive fields of the
+  transactions an account's Plaid stream reported and the submitter has
+  not yet received, sealed under the epoch envelope, bounded by retention
+  and erased with the consent. Raw provider payloads are never persisted.
 
-Transaction and account data flows in-memory only during gRPC streaming.
+Outside `plaid_sync`, transaction and account data flows in-memory only
+during gRPC streaming.
 
 ### REQ-DP2: Permitted log fields `[CONVENTION]`
 

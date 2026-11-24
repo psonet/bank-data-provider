@@ -184,6 +184,7 @@ family names and TTL policies. Current standard namespaces:
 | `snapshots` | `retention_days` | Path A (Yapily, Fake) |
 | `sync_state` | `retention_days` | All |
 | `sync_heads` | None (persistent; erased with the consent) | All (RFC-0012) |
+| `plaid_sync` | `retention_days` | Plaid only (RFC-0020) |
 | `instances` | None | All (RFC-0012 heartbeat) |
 | `store_meta` | None (persistent) | All (RFC-0014 epoch ledger) |
 
