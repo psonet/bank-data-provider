@@ -2,6 +2,13 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v8.1.1 - 2026-11-24
+#### Bug Fixes
+- (**plaid**) ask the raw read for the dates of the request's range - (eadfa04) - Qooqoot
+- (**yapily**) pass the raw read's range to the provider unchanged - (2ccbe90) - Qooqoot
+
+- - -
+
 ## v8.1.0 - 2026-11-24
 #### Features
 - (**grpc**) ListRawTransactions, a date-range read beside the sync - (ac12ed0) - Qooqoot
