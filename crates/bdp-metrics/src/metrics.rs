@@ -233,6 +233,17 @@ pub struct Metrics {
     /// Full session duration (seconds)
     pub orchestrator_sync_duration_seconds: Histogram,
 
+    // ── Raw Read (RFC-0021) ─────────────────────────────────────────────
+    /// Raw reads by outcome: `ok`, `cancelled` when the reader dropped the
+    /// stream, or the kind of error that ended it. A request refused before
+    /// the read starts (missing or reversed bounds, a quarantined instance)
+    /// is not counted.
+    pub raw_transactions_requests_total: Family<OutcomeLabel, Counter>,
+    /// Transactions streamed by raw reads.
+    pub raw_transactions_returned_total: Counter,
+    /// Provider pages read by raw reads.
+    pub raw_transactions_provider_pages_total: Counter,
+
     // ── Provider Metrics ────────────────────────────────────────────────
     /// API calls by provider and operation
     pub provider_api_calls_total: Family<ProviderOpLabel, Counter>,
@@ -539,6 +550,28 @@ impl Metrics {
             orchestrator_sync_duration_seconds.clone(),
         );
 
+        // Raw read (RFC-0021)
+        let raw_transactions_requests_total = Family::<OutcomeLabel, Counter>::default();
+        registry.register(
+            "raw_transactions_requests",
+            "Raw transaction reads by outcome",
+            raw_transactions_requests_total.clone(),
+        );
+
+        let raw_transactions_returned_total = Counter::default();
+        registry.register(
+            "raw_transactions_returned",
+            "Transactions streamed by raw reads",
+            raw_transactions_returned_total.clone(),
+        );
+
+        let raw_transactions_provider_pages_total = Counter::default();
+        registry.register(
+            "raw_transactions_provider_pages",
+            "Provider pages read by raw reads",
+            raw_transactions_provider_pages_total.clone(),
+        );
+
         // Provider metrics
         let provider_api_calls_total = Family::<ProviderOpLabel, Counter>::default();
         registry.register(
@@ -715,6 +748,9 @@ impl Metrics {
             orchestrator_transactions_total,
             orchestrator_auth_total,
             orchestrator_sync_duration_seconds,
+            raw_transactions_requests_total,
+            raw_transactions_returned_total,
+            raw_transactions_provider_pages_total,
             provider_api_calls_total,
             provider_api_latency_seconds,
             provider_auth_failures_total,

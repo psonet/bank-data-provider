@@ -30,12 +30,14 @@ use bdp_integration::transaction::{
 };
 use bdp_integration::types::Money;
 use bdp_integration::{
-    AccountIntegration, BatchInfo, BatchLoadingState, ChangeBatch, ConsentIntegration,
-    LoadingOptions, TransactionSyncIntegration,
+    AccountIntegration, BatchInfo, BatchLoadingState, ChangeBatch, ConsentIntegration, Direction,
+    LoadingOptions, RawBatch, RawLoadingOptions, RawRecord, RawTransactionIntegration,
+    TransactionSyncIntegration,
 };
 
 use crate::client::{
     AuthGetResponse, CreateLinkTokenRequest, PlaidClient, PlaidError, PlaidTransaction,
+    TransactionsUpdateStatus,
 };
 use crate::config::PlaidConfig;
 use crate::cursor::{compute_scope_hash, PlaidCursorState};
@@ -1075,6 +1077,220 @@ impl TransactionSyncIntegration for PlaidIntegration {
     }
 }
 
+// ── RawTransactionIntegration ─────────────────────────────────────────
+
+/// Transactions asked for per `/transactions/get` page: the endpoint's
+/// maximum.
+const RAW_PAGE_COUNT: u64 = 500;
+
+/// A raw read's position in Plaid's list: the offset of the next page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaidRawPage {
+    pub offset: u64,
+}
+
+impl PlaidIntegration {
+    /// Refuse a raw read until Plaid has pulled the Item's full history.
+    ///
+    /// The status comes from one `/transactions/sync` call with no cursor
+    /// and a single record. Its cursor is dropped: the stored stream of the
+    /// sync (RFC-0020) is neither read nor written.
+    async fn require_history_loaded(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        consent_token: &str,
+    ) -> Result<(), DomainError> {
+        let op_label = ProviderOpLabel {
+            provider: "plaid".into(),
+            operation: "load_raw_status".into(),
+        };
+        self.metrics
+            .provider_api_calls_total
+            .get_or_create(&op_label)
+            .inc();
+        let api_start = Instant::now();
+        let result = self
+            .client
+            .transactions_sync(consent_token, None, Some(1), Some(account_id))
+            .await;
+        self.metrics
+            .provider_api_latency_seconds
+            .get_or_create(&op_label)
+            .observe(api_start.elapsed().as_secs_f64());
+
+        let status = result
+            .map_err(|e| self.raw_error_to_domain(e, consent_id))?
+            .transactions_update_status;
+        match status {
+            TransactionsUpdateStatus::NotReady
+            | TransactionsUpdateStatus::InitialUpdateComplete => {
+                info!(
+                    consent_id,
+                    account_id,
+                    ?status,
+                    "Plaid raw read refused: the historical pull is not complete",
+                );
+                Err(DomainError::TemporarilyUnavailable {
+                    message: "Plaid has not finished pulling this Item's transaction history"
+                        .into(),
+                })
+            }
+            // An unknown status is not held against the read: Plaid gives
+            // it when it cannot tell, and waiting on it could wait forever.
+            TransactionsUpdateStatus::HistoricalUpdateComplete
+            | TransactionsUpdateStatus::Unknown => Ok(()),
+        }
+    }
+
+    /// Map a Plaid error of a raw read as the sync maps it, and count it.
+    fn raw_error_to_domain(&self, e: PlaidError, consent_id: &str) -> DomainError {
+        if let Some(class) = plaid_error_status_class(&e) {
+            self.metrics
+                .provider_api_errors_total
+                .get_or_create(&ProviderErrorLabel {
+                    provider: "plaid".into(),
+                    operation: "load_raw".into(),
+                    status_class: class.to_string(),
+                })
+                .inc();
+        }
+        if e.is_item_login_required() {
+            self.metrics
+                .provider_auth_failures_total
+                .get_or_create(&ProviderReasonLabel {
+                    provider: "plaid".into(),
+                    reason: "item_login_required".into(),
+                })
+                .inc();
+            DomainError::ReauthorizationRequired {
+                consent_id: consent_id.to_string(),
+            }
+        } else if e.is_product_not_ready() {
+            // Plaid has not finished its first pull of the Item: the same
+            // read succeeds once it has.
+            DomainError::TemporarilyUnavailable {
+                message: "Plaid has not finished its first pull of this Item's transactions".into(),
+            }
+        } else {
+            plaid_to_domain(e)
+        }
+    }
+}
+
+impl RawTransactionIntegration for PlaidIntegration {
+    type Page = PlaidRawPage;
+
+    /// Loads one page of the range from `/transactions/get` (RFC-0021).
+    ///
+    /// Not `/transactions/sync`: this endpoint takes the range, has no
+    /// cursor, and so cannot touch the stream a sync reads (RFC-0020). It
+    /// takes calendar dates, both inclusive, so the range is asked for one
+    /// day wider on each side: a record's `datetime` may fall on another UTC
+    /// date than the `date` Plaid filters on. The caller applies the exact
+    /// bounds.
+    async fn load_raw(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        consent_token: &str,
+        options: RawLoadingOptions<PlaidRawPage>,
+    ) -> Result<RawBatch<PlaidRawPage>, DomainError> {
+        let bank_id_str = options
+            .bank_identifier
+            .as_ref()
+            .map(BankIdentifier::to_wire_string)
+            .unwrap_or_default();
+        let offset = options.page.map_or(0, |page| page.offset);
+        // Checked: a bound at the edge of what a date can hold stays as it is.
+        let start_date = options.start_timestamp.date_naive();
+        let start_date = start_date
+            .checked_sub_days(chrono::Days::new(1))
+            .unwrap_or(start_date);
+        let end_date = options.end_timestamp.date_naive();
+        let end_date = end_date
+            .checked_add_days(chrono::Days::new(1))
+            .unwrap_or(end_date);
+
+        // Plaid pulls recent history first and the rest later, and
+        // `/transactions/get` returns whatever is loaded without saying
+        // which. A read that starts in that gap would return a short
+        // history as if it were complete, so the first page waits for the
+        // historical pull.
+        if options.page.is_none() {
+            self.require_history_loaded(consent_id, account_id, consent_token)
+                .await?;
+        }
+
+        let op_label = ProviderOpLabel {
+            provider: "plaid".into(),
+            operation: "load_raw".into(),
+        };
+        self.metrics
+            .provider_api_calls_total
+            .get_or_create(&op_label)
+            .inc();
+        let api_start = Instant::now();
+
+        let result = self
+            .client
+            .transactions_get(
+                consent_token,
+                account_id,
+                start_date,
+                end_date,
+                RAW_PAGE_COUNT,
+                offset,
+            )
+            .await;
+
+        self.metrics
+            .provider_api_latency_seconds
+            .get_or_create(&op_label)
+            .observe(api_start.elapsed().as_secs_f64());
+
+        let response = result.map_err(|e| self.raw_error_to_domain(e, consent_id))?;
+
+        let returned = response.transactions.len() as u64;
+        let read = offset.saturating_add(returned);
+        // An empty page ends the read whatever the total says: the offset
+        // would not advance.
+        let next = (returned > 0 && read < response.total_transactions)
+            .then_some(PlaidRawPage { offset: read });
+
+        // The request names the account; the filter is a backstop for a
+        // response that carries a sibling account's record all the same.
+        //
+        // A record that cannot be mapped (a currency outside ISO 4217, a
+        // date that does not parse) is left out with a warning. Failing the
+        // page would fail every read of a range that holds it.
+        let records = response
+            .transactions
+            .iter()
+            .filter(|tx| tx.account_id == account_id)
+            .filter_map(|tx| match plaid_transaction_to_raw(tx, &bank_id_str) {
+                Ok(record) => Some(record),
+                Err(e) => {
+                    warn!(consent_id, account_id, tx_id = %tx.transaction_id, error = %e, "Skipping unmappable Plaid transaction");
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+
+        info!(
+            consent_id,
+            account_id,
+            offset,
+            returned,
+            total = response.total_transactions,
+            has_more = next.is_some(),
+            "Plaid raw transaction page loaded",
+        );
+
+        Ok(RawBatch { records, next })
+    }
+}
+
 // ── Transaction mapping ───────────────────────────────────────────────
 
 /// Convert a Plaid transaction to the domain `Transaction` model.
@@ -1088,6 +1304,17 @@ pub(crate) fn plaid_transaction_to_domain(
     tx: &PlaidTransaction,
     bank_identifier: &str,
 ) -> Result<Transaction, DomainError> {
+    plaid_transaction_to_raw(tx, bank_identifier).map(|record| record.transaction)
+}
+
+/// Convert a Plaid transaction to a raw record (RFC-0021): the domain
+/// `Transaction` and the direction the sign of the reported amount gave,
+/// before the amount lost it. Plaid reports money leaving the account as a
+/// positive amount; a zero amount has no direction.
+pub(crate) fn plaid_transaction_to_raw(
+    tx: &PlaidTransaction,
+    bank_identifier: &str,
+) -> Result<RawRecord, DomainError> {
     let status = if tx.pending {
         TransactionStatus::TransactionStatusPending
     } else {
@@ -1130,17 +1357,28 @@ pub(crate) fn plaid_transaction_to_domain(
             .is_some_and(|name| !name.is_empty()),
     };
 
-    Ok(Transaction::new(
-        tx.transaction_id.clone(),
-        bank_identifier.to_string(),
-        amount,
-        initiation_date,
-        Some(settlement_date),
-        tx.name.clone(),
-        status,
-        is_spending,
-        is_mutable,
-    ))
+    let direction = if amount.base == 0 && amount.atto == 0 {
+        Direction::Unspecified
+    } else if tx.amount > 0.0 {
+        Direction::Outflow
+    } else {
+        Direction::Inflow
+    };
+
+    Ok(RawRecord {
+        transaction: Transaction::new(
+            tx.transaction_id.clone(),
+            bank_identifier.to_string(),
+            amount,
+            initiation_date,
+            Some(settlement_date),
+            tx.name.clone(),
+            status,
+            is_spending,
+            is_mutable,
+        ),
+        direction,
+    })
 }
 
 /// Parse a date string (YYYY-MM-DD) into a DateTime<Utc>.
@@ -1480,6 +1718,31 @@ mod tests {
         let tx = make_tx("tx-credit", -50.75, false);
         let result = plaid_transaction_to_domain(&tx, "").unwrap();
         assert_eq!(result.amount.base, 50);
+    }
+
+    /// RFC-0021: Plaid reports an outflow as a positive amount; a zero
+    /// amount has no direction.
+    #[test]
+    fn test_raw_direction_is_the_sign_of_the_reported_amount() {
+        for (amount, direction) in [
+            (42.5, Direction::Outflow),
+            (-1500.0, Direction::Inflow),
+            (0.0, Direction::Unspecified),
+        ] {
+            let record = plaid_transaction_to_raw(&make_tx("tx", amount, false), "").unwrap();
+            assert_eq!(record.direction, direction, "{amount}");
+        }
+    }
+
+    /// The sync's mapper is the raw one without the direction: the same
+    /// transaction, so the same content hash.
+    #[test]
+    fn test_raw_mapping_keeps_the_sync_transaction() {
+        let tx = make_tx("tx", -42.5, true);
+        let synced = plaid_transaction_to_domain(&tx, "aba:021000021").unwrap();
+        let raw = plaid_transaction_to_raw(&tx, "aba:021000021").unwrap();
+        assert_eq!(raw.transaction.content_hash, synced.content_hash);
+        assert_eq!(raw.transaction.id_hash, synced.id_hash);
     }
 
     #[test]
@@ -2650,6 +2913,236 @@ mod tests {
             item["error"] = err;
         }
         json!({ "item": item, "request_id": "req-item-1" })
+    }
+
+    // ── load_raw (RFC-0021) ─────────────────────────────────────────────
+
+    /// A `/transactions/get` JSON body: `(transaction_id, account_id,
+    /// amount)` rows and the range's total.
+    fn transactions_get_response_body(
+        rows: Vec<(&str, &str, f64)>,
+        total_transactions: u64,
+    ) -> serde_json::Value {
+        use serde_json::json;
+        json!({
+            "accounts": [],
+            "item": item_get_response_body("item-1", None, None)["item"],
+            "transactions": rows
+                .into_iter()
+                .map(|(id, acct, amount)| sync_transaction_json(id, acct, amount))
+                .collect::<Vec<_>>(),
+            "total_transactions": total_transactions,
+            "request_id": "req-get-1"
+        })
+    }
+
+    fn raw_options(page: Option<PlaidRawPage>) -> RawLoadingOptions<PlaidRawPage> {
+        use chrono::TimeZone;
+        RawLoadingOptions {
+            start_timestamp: Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap(),
+            end_timestamp: Utc.with_ymd_and_hms(2025, 4, 1, 0, 0, 0).unwrap(),
+            processing_version: ProcessingVersion::current(),
+            bank_identifier: Some(BankIdentifier::new(
+                BankIdentifierScheme::Aba,
+                "021000021".to_string(),
+            )),
+            page,
+        }
+    }
+
+    /// What `/transactions/sync` answers to the status question of a raw read.
+    fn update_status_body(status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "accounts": [],
+            "added": [],
+            "modified": [],
+            "removed": [],
+            "next_cursor": "status-cursor",
+            "has_more": false,
+            "request_id": "req-status-1",
+            "transactions_update_status": status
+        })
+    }
+
+    /// Mount the status answer of a raw read on `server`.
+    async fn mount_update_status(server: &wiremock::MockServer, status: &str, calls: u64) {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("POST"))
+            .and(path("/transactions/sync"))
+            .and(body_partial_json(serde_json::json!({
+                "count": 1,
+                "options": { "account_id": "acct-1" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(update_status_body(status)))
+            .expect(calls)
+            .mount(server)
+            .await;
+    }
+
+    /// A raw read asks `/transactions/get` for the range one day wider on
+    /// each side and keeps both directions. It asks `/transactions/sync`
+    /// for the Item's status once, before the first page only.
+    #[tokio::test]
+    async fn test_load_raw_reads_the_range_page_by_page() {
+        use serde_json::json;
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        mount_update_status(&server, "HISTORICAL_UPDATE_COMPLETE", 1).await;
+        Mock::given(method("POST"))
+            .and(path("/transactions/get"))
+            .and(body_partial_json(json!({
+                "start_date": "2024-12-31",
+                "end_date": "2025-04-02",
+                "options": { "account_ids": ["acct-1"], "count": 500, "offset": 0 }
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(transactions_get_response_body(
+                    vec![
+                        ("out", "acct-1", 12.34),
+                        ("in", "acct-1", -1500.0),
+                        ("sibling", "acct-2", 5.0),
+                    ],
+                    4,
+                )),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/transactions/get"))
+            .and(body_partial_json(json!({ "options": { "offset": 3 } })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(transactions_get_response_body(
+                    vec![("zero", "acct-1", 0.0)],
+                    4,
+                )),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let integration = make_integration(&server.uri(), "US");
+
+        let first = integration
+            .load_raw("consent-1", "acct-1", "access-token", raw_options(None))
+            .await
+            .unwrap();
+        let got: Vec<(&str, Direction)> = first
+            .records
+            .iter()
+            .map(|r| (r.transaction.id.as_str(), r.direction))
+            .collect();
+        assert_eq!(
+            got,
+            [("out", Direction::Outflow), ("in", Direction::Inflow)]
+        );
+        assert_eq!(
+            first.records[0].transaction.bank_identifier,
+            "aba:021000021"
+        );
+        let next = first.next.expect("the first page has a successor");
+        assert_eq!(next.offset, 3);
+
+        let second = integration
+            .load_raw(
+                "consent-1",
+                "acct-1",
+                "access-token",
+                raw_options(Some(next)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.records.len(), 1);
+        assert_eq!(second.records[0].direction, Direction::Unspecified);
+        assert!(second.next.is_none());
+    }
+
+    /// `ITEM_LOGIN_REQUIRED` needs reauthorization, `PRODUCT_NOT_READY` is
+    /// worth retrying, anything else is the provider's error.
+    #[tokio::test]
+    async fn test_load_raw_maps_plaid_errors() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for (error_type, error_code, expect) in [
+            ("ITEM_ERROR", "ITEM_LOGIN_REQUIRED", "reauthorization"),
+            ("ITEM_ERROR", "PRODUCT_NOT_READY", "unavailable"),
+            ("API_ERROR", "INTERNAL_SERVER_ERROR", "provider"),
+        ] {
+            // The same mapping applies whichever of the two calls fails.
+            for failing in ["/transactions/sync", "/transactions/get"] {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .and(path(failing))
+                    .respond_with(
+                        ResponseTemplate::new(400)
+                            .set_body_json(plaid_error_body(error_type, error_code, "nope")),
+                    )
+                    .mount(&server)
+                    .await;
+                if failing == "/transactions/get" {
+                    mount_update_status(&server, "HISTORICAL_UPDATE_COMPLETE", 1).await;
+                }
+                let integration = make_integration(&server.uri(), "US");
+
+                let err = integration
+                    .load_raw("consent-1", "acct-1", "access-token", raw_options(None))
+                    .await
+                    .unwrap_err();
+
+                let got = match err {
+                    DomainError::ReauthorizationRequired { .. } => "reauthorization",
+                    DomainError::TemporarilyUnavailable { .. } => "unavailable",
+                    DomainError::ProviderError { .. } => "provider",
+                    _ => "other",
+                };
+                assert_eq!(got, expect, "{error_code} from {failing}");
+            }
+        }
+    }
+
+    /// Until Plaid has pulled the full history a raw read is refused as
+    /// temporarily unavailable, and `/transactions/get` is not asked: it
+    /// would return the part already loaded as if it were the whole range.
+    /// An unknown status does not hold the read back.
+    #[tokio::test]
+    async fn test_load_raw_waits_for_the_historical_pull() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for (status, served) in [
+            ("NOT_READY", false),
+            ("INITIAL_UPDATE_COMPLETE", false),
+            ("HISTORICAL_UPDATE_COMPLETE", true),
+            ("TRANSACTIONS_UPDATE_STATUS_UNKNOWN", true),
+        ] {
+            let server = MockServer::start().await;
+            mount_update_status(&server, status, 1).await;
+            Mock::given(method("POST"))
+                .and(path("/transactions/get"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    transactions_get_response_body(vec![("out", "acct-1", 12.34)], 1),
+                ))
+                .expect(u64::from(served))
+                .mount(&server)
+                .await;
+            let integration = make_integration(&server.uri(), "US");
+
+            let result = integration
+                .load_raw("consent-1", "acct-1", "access-token", raw_options(None))
+                .await;
+
+            if served {
+                assert_eq!(result.expect(status).records.len(), 1, "{status}");
+            } else {
+                assert!(
+                    matches!(result, Err(DomainError::TemporarilyUnavailable { .. })),
+                    "{status}: {result:?}"
+                );
+            }
+        }
     }
 
     /// Default `LoadingOptions` for an initial sync (no cursor, no scope).

@@ -28,7 +28,7 @@ graph TD
 |---|------------------------------------------------------------------------------|
 | `consent_service` | `ConsentServiceGrpcApi<CS>` — consent lifecycle (init, get, revoke, recover) |
 | `account_service` | `AccountServiceGrpcApi<S>` — account listing                                 |
-| `transaction_service` | `TransactionGrpcApi<C, B>` — server-side streaming transaction loading       |
+| `transaction_service` | `TransactionGrpcApi<C, B, …, R>` — server-side streaming transaction loading: the sync (`ListTransactions`) and the raw date-range read (`ListRawTransactions`, RFC-0021) |
 | `error` | `DomainError` → `volo_grpc::Status` mapping with typed proto error details   |
 | `config` | `GrpcServerConfig` — serde-driven HTTP/2 server tuning                       |
 

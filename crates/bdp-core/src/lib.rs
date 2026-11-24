@@ -6,6 +6,8 @@
 //!
 //! - [`ConsentService`](consent::ConsentServiceOrchestrator) — consent lifecycle orchestration
 //! - [`AccountService`](account::AccountServiceOrchestrator) — account listing orchestration
+//! - [`RawTransactionOrchestrator`](raw_transaction::RawTransactionOrchestrator) — the
+//!   date-range read beside the sync (RFC-0021)
 
 #![cfg_attr(test, allow(clippy::unimplemented))]
 
@@ -13,11 +15,13 @@
 
 pub mod account;
 pub mod consent;
+pub mod raw_transaction;
 pub mod transaction;
 
 // Re-export account and consent at crate root (services + types).
 pub use account::*;
 pub use consent::*;
+pub use raw_transaction::*;
 pub use transaction::*;
 
 pub use bdp_integration::{self as integration};

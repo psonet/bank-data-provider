@@ -340,6 +340,58 @@ impl MockBankDataStore {
         Ok(rows.into_iter().map(Self::row_to_transaction).collect())
     }
 
+    /// Load one page of a raw read (RFC-0021): every transaction of the
+    /// account whose settlement date, or initiation date when it has not
+    /// settled, lies in `[start, end)`. Unlike
+    /// [`Self::load_transactions_page`] nothing is left out: cancelled
+    /// records are returned, and a pending one is not carried from before
+    /// the range. Ordered by id, so offset paging is stable while the
+    /// generator adds rows (ids are UUID v7, and new rows sort last).
+    pub async fn load_raw_transactions_page(
+        &self,
+        consent_id: Uuid,
+        account_id: Uuid,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        offset: i64,
+        limit: i64,
+    ) -> anyhow::Result<Vec<SerializableTransaction>> {
+        let rows: Vec<(
+            Uuid,   // id
+            String, // bic
+            String, // currency
+            i64,    // amount_base
+            i64,    // amount_atto
+            Option<DateTime<Utc>>,
+            Option<DateTime<Utc>>,
+            String, // name
+            bool,
+            bool,
+            bool,
+        )> = sqlx::query_as(
+            "SELECT id, bic, currency, amount_base, amount_atto,
+                    initiation_date, settlement_date, name,
+                    is_pending, is_cancelled, is_spending
+             FROM mock_transactions
+             WHERE consent_id = $1
+               AND account_id = $2
+               AND COALESCE(settlement_date, initiation_date) >= $3
+               AND COALESCE(settlement_date, initiation_date) < $4
+             ORDER BY id ASC
+             LIMIT $5 OFFSET $6",
+        )
+        .bind(consent_id)
+        .bind(account_id)
+        .bind(start)
+        .bind(end)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(self.pool.as_ref())
+        .await?;
+
+        Ok(rows.into_iter().map(Self::row_to_transaction).collect())
+    }
+
     /// Count transactions in the window (same window as
     /// [`Self::load_transactions_page`]).
     pub async fn count_transactions(

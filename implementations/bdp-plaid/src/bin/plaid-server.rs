@@ -201,6 +201,13 @@ async fn run_server<S>(
     let orchestrator = Arc::new(bdp_core::TransactionSyncOrchestrator::new(
         Arc::clone(&consent_service),
         prover,
+        Arc::clone(&metrics),
+    ));
+    // RFC-0021: the date-range read beside the sync, straight off the
+    // integration; it shares the consent service and nothing else.
+    let raw_orchestrator = Arc::new(bdp_core::RawTransactionOrchestrator::new(
+        Arc::clone(&consent_service),
+        Arc::clone(&integration),
         metrics,
     ));
 
@@ -210,7 +217,7 @@ async fn run_server<S>(
     ));
 
     // gRPC API
-    let transaction_grpc = TransactionGrpcApi::new(orchestrator)
+    let transaction_grpc = TransactionGrpcApi::new(orchestrator, raw_orchestrator)
         .with_quarantine(quarantine.clone())
         .with_end_timestamp_tolerance_secs(config.tee.sync_day.end_timestamp_tolerance_secs);
     let account_grpc = AccountServiceGrpcApi::new(account_service);

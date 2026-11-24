@@ -19,6 +19,10 @@ integrity guarantees.
   change includes pre/post-mutation proofs, and each sync session ends
   with a `SyncCommitment` containing the tree root, enabling third-party
   verification (RFC-0003)
+- **Raw transaction read** -- a date-range read of one account beside the
+  sync: every transaction of the range with its direction, unfiltered and
+  unconverted. It has no side effects and nothing in it is signed, so it
+  is for display only (RFC-0021)
 - **Trusted execution** -- TEE attestation via RA-TLS proves code
   integrity and data provenance, closing the trust chain from bank API
   to verifier (RFC-0004)
@@ -42,6 +46,7 @@ graph TD
         CONSENT_ORCH["ConsentServiceOrchestrator"]
         ACCOUNT_ORCH["AccountServiceOrchestrator"]
         TX_ORCH["TransactionSyncOrchestrator"]
+        RAW_ORCH["RawTransactionOrchestrator"]
     end
 
     subgraph SYNC_PIPELINE["Sync Pipeline"]
@@ -58,6 +63,7 @@ graph TD
 
     TX_INT["TransactionIntegration"]
     TX_SYNC_INT["TransactionSyncIntegration"]
+    RAW_INT["RawTransactionIntegration"]
     PROVIDER["Provider Integration"]
     BANK["Bank Aggregator API"]
 
@@ -75,7 +81,8 @@ graph TD
 
     CONSENT_SVC --> CONSENT_ORCH
     ACCOUNT_SVC --> ACCOUNT_ORCH
-    TX_SVC --> TX_ORCH
+    TX_SVC -->|"ListTransactions"| TX_ORCH
+    TX_SVC -->|"ListRawTransactions"| RAW_ORCH
 
     CONSENT_ORCH --> CONSENT_KV
     CONSENT_ORCH -->|"ConsentIntegration"| PROVIDER
@@ -98,8 +105,11 @@ graph TD
     ADAPTER --> SNAPSHOT_KV
     ADAPTER --> TX_INT
 
+    RAW_ORCH -->|"beside the sync pipeline, no stored state"| RAW_INT
+
     TX_INT --> PROVIDER
     TX_SYNC_INT --> PROVIDER
+    RAW_INT --> PROVIDER
 
     PROVIDER --> BANK
 
@@ -173,6 +183,11 @@ Each provider crate implements the integration traits from
 Both strategies converge at the same `TransactionSyncIntegration` trait
 boundary and feed through the same commitment and orchestration layers.
 
+Beside either strategy, every provider implements
+`RawTransactionIntegration`: a date-range read with the direction of each
+transaction, served by `ListRawTransactions` (RFC-0021). It is not a stage
+of the sync pipeline and shares no state with it.
+
 ### Persistence
 
 Each domain store is a separate generic adapter over the `KvStore`
@@ -202,7 +217,9 @@ retention janitor deletes consents that can no longer produce data
 ## Client Integration
 
 The service exposes three gRPC services. A client interacts with them
-in a sequential lifecycle: consent → accounts → transaction sync.
+in a sequential lifecycle: consent → accounts → transaction sync. The raw
+transaction read (section 4) is an optional call beside the sync: it needs
+an active consent and an account, and can run at any time.
 
 ### 1. Consent Lifecycle
 
@@ -293,7 +310,45 @@ ListTransactions(consent_id, account_id, cursor: "abc123", end_timestamp, worldw
                         attestation, enclave_public_key, sync_timestamp, ... }
 ```
 
+### 4. Raw Transaction Read (RFC-0021)
+
+```protobuf
+service TransactionService {
+  rpc ListRawTransactions(ListRawTransactionsRequest)
+      returns (stream RawTransaction);
+}
+```
+
+A date-range read beside the sync, for a consumer that shows a user their
+account history. It returns every transaction of the range as the provider
+reports it now, with the direction of each:
+
+```
+ListRawTransactions(consent_id, account_id, start_timestamp, end_timestamp)
+  → stream:
+      RawTransaction { transaction: {...}, direction: OUTFLOW }
+      RawTransaction { transaction: {...}, direction: INFLOW }
+      ...
+```
+
+- The range is `[start_timestamp, end_timestamp)` on a transaction's
+  settlement time, or on its initialization time when it has not settled.
+  Its length is not limited; a provider returns the history it holds.
+- Nothing is filtered: pending, posted and cancelled transactions are
+  returned, consumption or not.
+- The read has no side effects. It issues no cursor, reads and writes no
+  sync state, converts no amount and claims no record, so it can run at any
+  time without disturbing `ListTransactions`.
+- **Nothing in the response is signed**, proved or attested. Raw records are
+  for display; anything that settles must come from `ListTransactions`.
+- A stream that ends without an error is complete. One that ends with an
+  error is void: discard what arrived and call again.
+
 ### Client Verification
+
+Verification applies to `ListTransactions` only. A `RawTransaction` from
+`ListRawTransactions` carries no signature, proof or attestation, and no
+`SyncCommitment` ends its stream, so there is nothing to verify on it.
 
 Each `TransactionChange` is independently verifiable. The client can:
 
@@ -553,6 +608,9 @@ transaction data. Transaction content is processed in-flight during
 streaming and never written to disk. Even the snapshot store (`SnapshotStoreKv`)
 contains only `transaction_id → content_hash` maps.
 
+A raw transaction read (RFC-0021) persists nothing at all, not even
+hashes: it reads no snapshot, tree state or sync head and writes none.
+
 ## Workspace Crates
 
 ### Core Crates
@@ -598,7 +656,8 @@ contains only `transaction_id → content_hash` maps.
 | Crate | Description |
 |-------|-------------|
 | [`bdp-yapily`](implementations/bdp-yapily/) | Yapily bank aggregator integration (Path A — date-range, snapshot diff) |
-| [`bdp-plaid`](implementations/bdp-plaid/) | Plaid bank aggregator integration (Path B — native sync via `/transactions/sync`) |
+| [`bdp-plaid`](implementations/bdp-plaid/) | Plaid bank aggregator integration (Path B — native sync via `/transactions/sync`; the raw read goes through `/transactions/get`) |
+| [`bdp-teller`](implementations/bdp-teller/) | Teller bank aggregator integration (Path A — date-range, snapshot diff) |
 | [`bdp-mock`](implementations/bdp-mock/) | Demo provider for development and testing |
 
 ### Tools
@@ -732,6 +791,7 @@ Design documents for the protocol and trust model:
 | [RFC-0016: Verifier Trust Conditions](docs/rfc/0016-verifier-trust-conditions.md) | Implemented | The conditions under which a verifier trusts an enclave signature: the deployment's jurisdiction and exclusively-trusted upstream CA disclosed in the manifest and checked by the production policy; release-signed release measurements; the AMD CRL verified and consulted, chip ids revocable by the verifier, and pinned local-profile signing keys. Three stacked stages. |
 | [RFC-0015: The Batch Seal](docs/rfc/0015-batch-seal.md) | Implemented (BDP side) | One enclave signature per sync, over the totals of a seal per claim pool: the `BatchSeal` aligned with the commitment (no duplicate identity, no private key on the wire), the committee's handle verified in the enclave under the key and hash-to-curve tag the fingerprint service delivers with each seal — nothing about the committee is configured — with that key disclosed on the wire, the pool epoch's directory entry carried beside it so L2 can check the key against its own epoch chain (the pool epoch since RFC-0019), and the batch's contents (`count`, `f_fold`) certified by the committee and disclosed with the seal; the attester key as the organisation's credential. |
 | [RFC-0019: Settlement Day](docs/rfc/0019-settlement-day.md) | Accepted, in progress (BDP side implemented) | The submitter names the day a sync settles under and the enclave signs it, checking the window against it and requiring days to move forward along a cursor chain under an enclave-held cursor MAC; nothing settled after the window is claimed, and how old a record may be is the fingerprint service's per-record refusal. The committee certifies each claim pool under its own epoch's key and states no day (handle v4). Revises RFC-0015's day, handle and signing epoch. |
+| [RFC-0021: Raw Transactions](docs/rfc/0021-raw-transactions.md) | Implemented | `ListRawTransactions`: a date-range read of one account beside the sync, with every transaction of the range and its direction (inflow or outflow). No side effects: no cursor, no sync state, no conversion, no claim. Nothing in the response is signed, so raw records are for display only. Plaid is read through `/transactions/get`, apart from the stored `/transactions/sync` stream. |
 | [RFC-0005: Orderable Cursor](docs/rfc/0005-orderable-cursor.md) | Draft (Partially Implemented) | Replaces opaque `type Cursor = String` with a structured cursor whose serialized form is lexicographically ordered by sync time (big-endian timestamp + sequence). Enables range-scanned GC for snapshot and commitment stores, `load_latest` for tree state, and domain-level HMAC integrity. Already implemented: cursor-keyed storage in `SyncCommitmentStore` and `SnapshotStore`, `NO_CURSOR` sentinel, TTL-based retention. Pending: structured `Cursor` type with big-endian encoding, `load_latest` / `gc` store methods, domain-level HMAC. |
 
 ### Consent Extension

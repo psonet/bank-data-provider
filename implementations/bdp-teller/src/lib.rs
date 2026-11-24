@@ -20,7 +20,7 @@ use bdp_sync_adapter::cursor::TellerCursor as CursorState;
 
 pub use client::TellerClient;
 pub use consent_callback_handler::{connect_router, TellerConnectHandler};
-pub use integration::{TellerIntegration, TellerProviderData};
+pub use integration::{TellerIntegration, TellerProviderData, TellerRawPage};
 pub use webhook::{webhook_router, TellerWebhookHandler};
 
 use bdp_core::integration::{
@@ -28,7 +28,7 @@ use bdp_core::integration::{
     error::DomainError,
     transaction::{After, Transaction, TransactionStatus},
     types::Money,
-    BatchInfo,
+    BatchInfo, Direction, RawRecord,
 };
 use chrono::{DateTime, NaiveDate, Utc};
 
@@ -109,6 +109,18 @@ pub(crate) fn map_transaction(
     currency: &str,
     bank_identifier: &str,
 ) -> anyhow::Result<Transaction> {
+    map_raw_transaction(tx, currency, bank_identifier).map(|record| record.transaction)
+}
+
+/// Map a Teller transaction to a raw record (RFC-0021): the domain
+/// [`Transaction`] and the direction the sign of the reported amount gave,
+/// before the amount lost it. Negative is an outflow, as `is_spending` reads
+/// it; a zero amount has no direction.
+pub(crate) fn map_raw_transaction(
+    tx: &client::TellerTransaction,
+    currency: &str,
+    bank_identifier: &str,
+) -> anyhow::Result<RawRecord> {
     let amount: f64 = tx
         .amount
         .parse()
@@ -133,17 +145,28 @@ pub(crate) fn map_transaction(
     let date = parse_teller_date(&tx.date)?;
     let is_mutable = matches!(status, TransactionStatus::TransactionStatusPending);
 
-    Ok(Transaction::new(
-        tx.id.clone(),
-        bank_identifier.to_string(),
-        money,
-        Some(date),
-        Some(date),
-        tx.description.clone(),
-        status,
-        is_spending,
-        is_mutable,
-    ))
+    let direction = if money.base == 0 && money.atto == 0 {
+        Direction::Unspecified
+    } else if amount < 0.0 {
+        Direction::Outflow
+    } else {
+        Direction::Inflow
+    };
+
+    Ok(RawRecord {
+        transaction: Transaction::new(
+            tx.id.clone(),
+            bank_identifier.to_string(),
+            money,
+            Some(date),
+            Some(date),
+            tx.description.clone(),
+            status,
+            is_spending,
+            is_mutable,
+        ),
+        direction,
+    })
 }
 
 /// Parse a Teller `YYYY-MM-DD` date as midnight UTC.
@@ -216,6 +239,33 @@ mod tests {
         let mapped = map_transaction(&tx, "USD", "aba:021000021").unwrap();
         assert!(!mapped.is_spending);
         assert_eq!(mapped.amount.base, 250);
+    }
+
+    /// RFC-0021: the direction is the sign the amount lost, and a zero
+    /// amount has none.
+    #[test]
+    fn raw_direction_is_the_sign_of_the_reported_amount() {
+        for (amount, direction) in [
+            ("-12.34", Direction::Outflow),
+            ("250.00", Direction::Inflow),
+            ("0.00", Direction::Unspecified),
+            ("-0.00", Direction::Unspecified),
+        ] {
+            let record =
+                map_raw_transaction(&sample_tx(amount, "posted"), "USD", "aba:021000021").unwrap();
+            assert_eq!(record.direction, direction, "{amount}");
+        }
+    }
+
+    /// The sync's mapper is the raw one without the direction: the same
+    /// transaction, so the same content hash.
+    #[test]
+    fn raw_mapping_keeps_the_sync_transaction() {
+        let tx = sample_tx("-12.34", "posted");
+        let synced = map_transaction(&tx, "USD", "aba:021000021").unwrap();
+        let raw = map_raw_transaction(&tx, "USD", "aba:021000021").unwrap();
+        assert_eq!(raw.transaction.content_hash, synced.content_hash);
+        assert_eq!(raw.transaction.id_hash, synced.id_hash);
     }
 
     #[test]
