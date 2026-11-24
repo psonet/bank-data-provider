@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v8.1.0 - 2026-11-24
+#### Features
+- (**grpc**) ListRawTransactions, a date-range read beside the sync - (ac12ed0) - Qooqoot
+#### Bug Fixes
+- (**plaid**) hold a raw read until the historical pull is complete - (23ff4c3) - Qooqoot
+
+- - -
+
 ## v8.0.0 - 2026-11-24
 #### Features
 - <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**plaid**) drain a per-account stream and hold changes in plaid_sync - (dbd97c2) - Eduard Ruzsa
