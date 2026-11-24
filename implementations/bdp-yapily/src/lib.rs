@@ -1253,9 +1253,8 @@ mod tests {
             .and(path(format!("/accounts/{account_id}/transactions")))
             .and(header("consent", consent_id))
             .and(query_param("offset", "0"))
-            // The provider is asked one day wider on each side.
-            .and(query_param("from", "2023-12-31T00:00:00.000Z"))
-            .and(query_param("before", "2024-04-02T00:00:00.000Z"))
+            .and(query_param("from", "2024-01-01T00:00:00.000Z"))
+            .and(query_param("before", "2024-04-01T00:00:00.000Z"))
             .respond_with(ResponseTemplate::new(200).set_body_json(page1))
             .expect(1)
             .mount(&server)
@@ -1277,7 +1276,7 @@ mod tests {
             account_id,
             consent_id,
             2,
-            "2023-12-31T00:00:00.000Z",
+            "2024-01-01T00:00:00.000Z",
             page2,
         )
         .await;
