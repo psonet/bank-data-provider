@@ -2,6 +2,19 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v8.0.0 - 2026-11-24
+#### Features
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**plaid**) drain a per-account stream and hold changes in plaid_sync - (dbd97c2) - Eduard Ruzsa
+- (**plaid**) per-account sync state with apply, reduce and its sealed store - (9e5b97f) - Eduard Ruzsa
+- (**store**) erase provider-owned namespaces with the consent - (00a8fe1) - Eduard Ruzsa
+#### Bug Fixes
+- (**commitment**) treat a re-delivered Added for a held key as Modified - (d629922) - Eduard Ruzsa
+- (**plaid**) report an empty Plaid sync cursor as UNAVAILABLE - (b2ce549) - Eduard Ruzsa
+#### Documentation
+- (**rfc**) stored per-account Plaid sync (RFC-0020) - (3d56c2d) - Eduard Ruzsa
+
+- - -
+
 ## v7.0.0 - 2026-11-07
 
 - - -
