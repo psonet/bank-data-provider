@@ -447,7 +447,7 @@ version: v2
 modules:
   - path: proto
 deps:
-  - buf.build/psonet/pso-bank-data-provider:v8.1.1
+  - buf.build/psonet/pso-bank-data-provider:v8.1.2
 ```
 
 **Java and Kotlin.** The BSR serves Maven artifacts from
@@ -512,7 +512,7 @@ plugins:
 **Rust.** No registry of generated crates exists for the volo stack this
 repository uses, so a Rust consumer does what this repository does: export
 the module with its imports and generate locally (`buf export
-buf.build/psonet/pso-bank-data-provider:v8.1.1 -o proto`, then volo-build;
+buf.build/psonet/pso-bank-data-provider:v8.1.2 -o proto`, then volo-build;
 see `crates/bdp-idl-build`). A prost/tonic consumer generates with the
 community `neoeinstein-prost` and `neoeinstein-tonic` plugins and
 `include_imports: true`, since prost has no shared-SDK story.

@@ -2,6 +2,50 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v8.1.2 - 2026-11-26
+#### Bug Fixes
+- (**commitment**) refuse a tree state write from a sync that lost its lease - (592fd85) - Eduard Ruzsa
+- (**commitment**) keep a key added again after a removal in one sync - (1e8d72c) - Eduard Ruzsa
+- (**commitment**) check every SRS power and harden batch proving - (af5bac9) - Eduard Ruzsa
+- (**commitment**) refuse a cursor that no tree state backs - (576898f) - Eduard Ruzsa
+- (**consent**) log a provider reference that cannot be dropped on expiry - (7eefd53) - Eduard Ruzsa
+- (**consent**) revoke an authorization nothing holds after a lost settle write - (1e0b502) - Eduard Ruzsa
+- (**consent**) expire a stale pending consent conditionally - (181004c) - Eduard Ruzsa
+- (**consent**) write force-refresh, recover and extend conditionally - (0d7350c) - Eduard Ruzsa
+- (**consent**) refuse script redirect schemes and lock down the connect page - (a1b16a6) - Eduard Ruzsa
+- (**consent**) write consents conditionally around provider calls - (a96ffa6) - Eduard Ruzsa
+- (**exchange-rate**) retry rate-service faults instead of settling nothing - (d306abb) - Eduard Ruzsa
+- (**fingerprint**) retry an answer missing a result or a fingerprint - (5f6cbb7) - Eduard Ruzsa
+- (**grpc**) return fixed messages for internal and provider failures - (9de394f) - Eduard Ruzsa
+- (**grpc**) validate consent and account ids before they reach the store - (9c343dd) - Eduard Ruzsa
+- (**http**) cap request bodies, time out requests and bound gRPC streams - (99e68a1) - Eduard Ruzsa
+- (**http**) bound upstream client time and stop following redirects - (f534fec) - Eduard Ruzsa
+- (**logging**) keep bank codes, tokens and caller input out of log lines - (22f76ed) - Eduard Ruzsa
+- (**mock**) write consent page transitions conditionally - (cccea9f) - Eduard Ruzsa
+- (**mock**) sign consent URLs with a derived key and an expiry - (fc54049) - Eduard Ruzsa
+- (**plaid**) keep consents authorized on pending expiration, drop replays - (6f3747d) - Eduard Ruzsa
+- (**plaid**) bound webhook verification key fetches - (da79775) - Eduard Ruzsa
+- (**ra-tls**) bound join handshakes per source and in time - (08a05ce) - Eduard Ruzsa
+- (**rates**) tighten fingerprint, rate and reference client inputs - (15f1065) - Eduard Ruzsa
+- (**tee**) refuse non-VMPL0 reports and unverifiable commitments - (b00e61f) - Eduard Ruzsa
+- (**tee-snp**) require peer TCB floors and a CRL for key distribution - (2c847ef) - Eduard Ruzsa
+- (**teller**) keep the enrollment when a lost write cannot be re-read - (0e08d0f) - Eduard Ruzsa
+- (**teller**) require token signing key and escape account ids - (94ff01c) - Eduard Ruzsa
+- (**teller**) keep pending consents pending on unverified callbacks - (df2f3f8) - Eduard Ruzsa
+- (**yapily**) remove an authorized consent nothing holds after a lost write - (f721c93) - Eduard Ruzsa
+- (**yapily**) settle a pending first authorization on force refresh - (680c5df) - Eduard Ruzsa
+- (**yapily**) settle callbacks from Yapily's hosted consent request - (b1bfd73) - Eduard Ruzsa
+- (**yapily**) keep response bodies out of client error messages - (d153bc1) - Eduard Ruzsa
+#### Documentation
+- state that consent retention is off by default - (b735a0b) - Eduard Ruzsa
+#### Build system
+- pin base images by digest and build release binaries locked - (f84021c) - Eduard Ruzsa
+#### Continuous Integration
+- keep checkout credentials in the jobs that push the API module - (bebdabe) - Eduard Ruzsa
+- scope token permissions per job and pin actions by commit - (659b4d7) - Eduard Ruzsa
+
+- - -
+
 ## v8.1.1 - 2026-11-24
 #### Bug Fixes
 - (**plaid**) ask the raw read for the dates of the request's range - (eadfa04) - Qooqoot
