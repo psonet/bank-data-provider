@@ -113,7 +113,9 @@ Notes:
   and never from `Error`, which skips the provider call to avoid clobbering
   local intent (`consent.rs:715-719`). An `AwaitingAuthorization` consent is
   settled only by a provider that can tell a pending authorization from an
-  earlier grant (Yapily, first authorizations only — `consent.rs:327-380`).
+  earlier grant (Yapily, first authorizations only — `consent.rs:328-393`). A
+  settlement that loses its write revokes that authorization at the provider,
+  unless the consent as stored holds it.
 - `recover_consent` is valid from `Expired`, `ReauthorizationRequired`,
   `Error`, or `Authorized`, and requires an existing access token
   (`consent.rs:513-540`).

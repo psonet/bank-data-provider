@@ -325,8 +325,8 @@ where
     P::ProviderData: Debug,
     S: ConsentStore<P::ProviderData>,
 {
-    /// The pending `record` as the provider settles it, else as stored now:
-    /// a lookup that fails or loses to another writer changes nothing.
+    /// The pending `record` as the provider settles it, else as stored now. An
+    /// authorization that loses its write and that no consent holds is revoked.
     async fn settle_pending(
         &self,
         consent_id: &str,
@@ -374,12 +374,22 @@ where
             consent_id,
             "Pending consent changed while it was being settled"
         );
-        self.store
-            .get_by_id(consent_id)
-            .await?
-            .ok_or_else(|| DomainError::ConsentNotFound {
-                consent_id: consent_id.to_string(),
-            })
+        let current = self.store.get_by_id(consent_id).await?;
+        // Only a first authorization is settled here, so a consent stored with
+        // a token took the grant itself; otherwise nothing holds it.
+        let held = current.as_ref().is_some_and(|stored| {
+            self.provider
+                .consent_access_token(&stored.provider_data)
+                .is_some()
+        });
+        if !held {
+            if let Err(err) = self.provider.revoke(&record.provider_data).await {
+                warn!(consent_id, error = %err, "Could not revoke the authorization of a consent that changed");
+            }
+        }
+        current.ok_or_else(|| DomainError::ConsentNotFound {
+            consent_id: consent_id.to_string(),
+        })
     }
 
     /// Write a refreshed `record`, or return the stored one when the consent
@@ -2763,23 +2773,52 @@ mod tests {
         assert_eq!(format!("{stored:?}"), format!("{before:?}"));
     }
 
+    /// A provider reporting the pending consent authorized while another
+    /// request leaves `stored` in the store.
+    fn mock_provider_settling_while(
+        store: &Arc<MockStore>,
+        stored: Option<ConsentRecord<TestProviderData>>,
+    ) -> MockProvider {
+        let mut provider = MockProvider::new();
+        let concurrent = Arc::clone(store);
+        provider
+            .expect_refresh_pending_authorization()
+            .times(1)
+            .returning(move |_| {
+                *concurrent.record.lock().expect("lock poisoned") = stored.clone();
+                Box::pin(async { Ok(Some(pending_authorized())) })
+            });
+        provider
+            .expect_consent_access_token()
+            .returning(|data| data.token.clone());
+        provider
+    }
+
+    /// Expects one revocation of the authorization `pending_authorized` reports.
+    fn expect_settled_authorization_revoked(
+        provider: &mut MockProvider,
+        answer: Result<(), DomainError>,
+    ) {
+        provider
+            .expect_revoke()
+            .withf(|data| data.token.as_deref() == Some("granted-token"))
+            .times(1)
+            .returning(move |_| {
+                let answer = answer.clone();
+                Box::pin(async move { answer })
+            });
+    }
+
     /// The consent is revoked while the provider is asked: the settlement
-    /// loses and the revocation stands.
+    /// loses, the revocation stands and the authorization nothing holds is revoked.
     #[tokio::test]
     async fn test_get_consent_force_refresh_settlement_never_overwrites_a_concurrent_change() {
         let record = make_record(ConsentRecordStatus::AwaitingAuthorization);
         let mut revoked = record.clone();
         revoked.set_revoked(record.updated_at + Duration::seconds(1));
         let store = Arc::new(MockStore::with_record(record));
-        let mut provider = MockProvider::new();
-        let concurrent = Arc::clone(&store);
-        provider
-            .expect_refresh_pending_authorization()
-            .times(1)
-            .returning(move |_| {
-                *concurrent.record.lock().expect("lock poisoned") = Some(revoked.clone());
-                Box::pin(async { Ok(Some(pending_authorized())) })
-            });
+        let mut provider = mock_provider_settling_while(&store, Some(revoked));
+        expect_settled_authorization_revoked(&mut provider, Ok(()));
         let service = ConsentServiceOrchestrator::new(
             Arc::new(provider),
             Arc::clone(&store),
@@ -2807,15 +2846,8 @@ mod tests {
         let store = Arc::new(MockStore::with_record(make_record(
             ConsentRecordStatus::AwaitingAuthorization,
         )));
-        let mut provider = MockProvider::new();
-        let concurrent = Arc::clone(&store);
-        provider
-            .expect_refresh_pending_authorization()
-            .times(1)
-            .returning(move |_| {
-                *concurrent.record.lock().expect("lock poisoned") = None;
-                Box::pin(async { Ok(Some(pending_authorized())) })
-            });
+        let mut provider = mock_provider_settling_while(&store, None);
+        expect_settled_authorization_revoked(&mut provider, Ok(()));
         let service = ConsentServiceOrchestrator::new(
             Arc::new(provider),
             Arc::clone(&store),
@@ -2830,6 +2862,59 @@ mod tests {
             "{result:?}"
         );
         assert!(store.record.lock().expect("lock poisoned").is_none());
+    }
+
+    /// A callback authorizes the consent while the provider is asked: the
+    /// consent as stored holds the authorization, so it is not revoked.
+    #[tokio::test]
+    async fn test_get_consent_force_refresh_settlement_keeps_an_authorization_the_consent_holds() {
+        let record = make_record(ConsentRecordStatus::AwaitingAuthorization);
+        let mut authorized = record.clone();
+        authorized.provider_data.token = Some("callback-token".to_string());
+        authorized.set_authorized(record.updated_at + Duration::seconds(1), pending_expiry());
+        let store = Arc::new(MockStore::with_record(record));
+        let mut provider = mock_provider_settling_while(&store, Some(authorized));
+        provider.expect_revoke().never();
+        let service = service_over(provider, &store);
+
+        let info = service
+            .get_consent("c-1", true)
+            .await
+            .expect("get_consent succeeds");
+
+        assert_eq!(info.status, ConsentStatus::Active);
+        let stored = store
+            .get_by_id("c-1")
+            .await
+            .expect("store read")
+            .expect("consent exists");
+        assert_eq!(
+            stored.provider_data.token.as_deref(),
+            Some("callback-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_consent_force_refresh_settlement_answers_when_the_revocation_fails() {
+        let record = make_record(ConsentRecordStatus::AwaitingAuthorization);
+        let mut revoked = record.clone();
+        revoked.set_revoked(record.updated_at + Duration::seconds(1));
+        let store = Arc::new(MockStore::with_record(record));
+        let mut provider = mock_provider_settling_while(&store, Some(revoked));
+        expect_settled_authorization_revoked(
+            &mut provider,
+            Err(DomainError::ProviderError {
+                message: "revoke failed".to_string(),
+            }),
+        );
+        let service = service_over(provider, &store);
+
+        let info = service
+            .get_consent("c-1", true)
+            .await
+            .expect("get_consent succeeds");
+
+        assert_eq!(info.status, ConsentStatus::Revoked);
     }
 
     /// A store holding an authorized consent, and its revocation by another
