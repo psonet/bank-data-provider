@@ -4,7 +4,9 @@
 //! methods so all HTTP/2 tuning knobs can be set from a config file (HOCON,
 //! YAML, JSON, etc.) via serde.
 //!
-//! Fields that are `None` are left at volo-grpc defaults.
+//! Fields that are `None` are left at volo-grpc defaults. The stream cap and
+//! keepalive default to bounded values instead of volo-grpc's unlimited and
+//! disabled.
 //!
 //! # Usage
 //!
@@ -24,8 +26,9 @@ use volo_grpc::server::Server;
 
 /// Configuration for a `volo_grpc::server::Server`.
 ///
-/// All HTTP/2 fields default to `None`, meaning volo-grpc's built-in defaults
-/// are used. Only explicitly set fields are applied to the server builder.
+/// HTTP/2 fields other than the stream cap and keepalive default to `None`,
+/// meaning volo-grpc's built-in defaults are used. Only fields that are set
+/// are applied to the server builder.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct GrpcServerConfig {
@@ -49,15 +52,16 @@ pub struct GrpcServerConfig {
     pub http2_adaptive_window: Option<bool>,
 
     /// Maximum concurrent HTTP/2 streams per connection.
-    /// Volo default: unlimited.
+    /// Default: [`DEFAULT_MAX_CONCURRENT_STREAMS`] (volo: unlimited).
     pub http2_max_concurrent_streams: Option<u32>,
 
-    /// HTTP/2 keepalive ping interval in seconds. `None` = disabled.
-    /// Volo default: disabled.
+    /// HTTP/2 keepalive ping interval in seconds; omitted means
+    /// [`DEFAULT_KEEPALIVE_INTERVAL_SECS`], an explicit `null` disables keepalive.
     pub http2_keepalive_interval_secs: Option<u64>,
 
-    /// Timeout for keepalive ping acknowledgement in seconds.
-    /// Volo default: 20 seconds.
+    /// Timeout for keepalive ping acknowledgement in seconds; a connection
+    /// whose ping goes unanswered this long is closed.
+    /// Default: [`DEFAULT_KEEPALIVE_TIMEOUT_SECS`].
     pub http2_keepalive_timeout_secs: Option<u64>,
 
     /// Maximum HTTP/2 frame size in bytes.
@@ -78,6 +82,15 @@ pub struct GrpcServerConfig {
     pub accept_http1: Option<bool>,
 }
 
+/// Default cap on concurrent HTTP/2 streams per connection.
+pub const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 200;
+
+/// Default HTTP/2 keepalive ping interval, in seconds.
+pub const DEFAULT_KEEPALIVE_INTERVAL_SECS: u64 = 60;
+
+/// Default keepalive ping acknowledgement timeout, in seconds.
+pub const DEFAULT_KEEPALIVE_TIMEOUT_SECS: u64 = 20;
+
 impl Default for GrpcServerConfig {
     fn default() -> Self {
         Self {
@@ -86,9 +99,9 @@ impl Default for GrpcServerConfig {
             http2_init_stream_window_size: None,
             http2_init_connection_window_size: None,
             http2_adaptive_window: None,
-            http2_max_concurrent_streams: None,
-            http2_keepalive_interval_secs: None,
-            http2_keepalive_timeout_secs: None,
+            http2_max_concurrent_streams: Some(DEFAULT_MAX_CONCURRENT_STREAMS),
+            http2_keepalive_interval_secs: Some(DEFAULT_KEEPALIVE_INTERVAL_SECS),
+            http2_keepalive_timeout_secs: Some(DEFAULT_KEEPALIVE_TIMEOUT_SECS),
             http2_max_frame_size: None,
             http2_max_send_buf_size: None,
             http2_max_header_list_size: None,
@@ -144,5 +157,19 @@ impl GrpcServerConfig {
             server = server.accept_http1(v);
         }
         server
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streams_and_keepalive_are_bounded_by_default() {
+        let config = GrpcServerConfig::default();
+        assert_eq!(config.http2_max_concurrent_streams, Some(200));
+        assert_eq!(config.http2_keepalive_interval_secs, Some(60));
+        assert_eq!(config.http2_keepalive_timeout_secs, Some(20));
+        assert_eq!(config.http2_max_frame_size, None);
     }
 }

@@ -43,12 +43,18 @@ pub struct ClusterConfig {
     pub listen_address: Option<String>,
     /// Per-peer timeout for the join exchange.
     pub join_timeout: Duration,
+    /// How long a joiner has to finish the TLS handshake with the listener.
+    pub join_handshake_timeout: Duration,
+    /// Concurrent connections the listener accepts from one source address.
+    pub max_joins_per_source: usize,
     /// Rounds over the peer list before giving up.
     pub join_rounds: u32,
     /// Start a new identity when peers are configured but none answered.
     pub allow_genesis: bool,
-    /// TCB floors applied to peers (empty: none).
+    /// TCB floors applied to peers; a policy with none admits no peer.
     pub peer_tcb_floors: std::collections::BTreeMap<String, u32>,
+    /// Chip ids no peer may run on.
+    pub peer_revoked_chip_ids: Vec<Vec<u8>>,
     /// AMD CRLs (DER) consulted for peers' chains (empty: not checked).
     pub crls: Vec<Vec<u8>>,
 }
@@ -207,7 +213,8 @@ where
         (Some(addr), Some(identity), Some(policy)) => {
             let server = KeyDistributionServer::bind(addr, identity, policy.clone(), seed)
                 .await
-                .map_err(|e| SnpError::Peer(e.to_string()))?;
+                .map_err(|e| SnpError::Peer(e.to_string()))?
+                .with_join_limits(cluster.max_joins_per_source, cluster.join_handshake_timeout);
             info!(addr = ?server.local_addr(), "key distribution listener ready");
             Some(server)
         }
@@ -241,11 +248,7 @@ fn peer_policy(
         attestation: {
             let mut policy =
                 AttestationPolicy::production(allowed, cluster.peer_tcb_floors.clone());
-            // Floors and CRLs apply to peers when the operator configured
-            // them (`peer_tcb_floors`, `amd_crl_file`); the measurement list
-            // is never empty (it holds at least our own).
-            policy.require_tcb_floors = !cluster.peer_tcb_floors.is_empty();
-            policy.require_revocation_check = !cluster.crls.is_empty();
+            policy.revoked_chip_ids = cluster.peer_revoked_chip_ids.clone();
             policy
         },
         required_rm_digest: Some(manifest.digest()),
@@ -262,7 +265,7 @@ mod tests {
     use crate::RawSnpReport;
     use bdp_sync_prover::manifest::BuildProfile;
     use bdp_sync_prover::EnclaveOperations;
-    use bdp_sync_validator::test_pki::{unsigned_report, TestPki};
+    use bdp_sync_validator::test_pki::{unsigned_report, TestPki, TEST_HW_ID};
 
     /// Reports signed by the generated PKI, for a guest with `measurement`.
     #[derive(Clone)]
@@ -312,10 +315,13 @@ mod tests {
             peer_measurements: allowed.iter().map(|m| m.to_vec()).collect(),
             listen_address: listen.then(|| "127.0.0.1:0".to_string()),
             join_timeout: Duration::from_secs(5),
+            join_handshake_timeout: bdp_ra_tls::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_joins_per_source: bdp_ra_tls::DEFAULT_MAX_JOINS_PER_SOURCE,
             join_rounds: 1,
             allow_genesis: true,
-            peer_tcb_floors: Default::default(),
-            crls: Vec::new(),
+            peer_tcb_floors: [("snp".to_string(), 21)].into(),
+            peer_revoked_chip_ids: Vec::new(),
+            crls: vec![TestPki::get().crl(&[])],
         }
     }
 
@@ -395,6 +401,91 @@ mod tests {
         .expect("boot D");
         assert_eq!(d.origin, IdentityOrigin::Generated);
         assert_ne!(d.enclave.public_key(), a.enclave.public_key());
+    }
+
+    /// The member holds every joiner to its floors and revoked chip ids: the
+    /// member's own policy names the violation, and the join fails over it.
+    #[tokio::test]
+    async fn test_a_joiner_below_the_floor_or_on_a_revoked_chip_is_refused() {
+        use bdp_sync_validator::PolicyViolation;
+
+        let roots = TestPki::get().roots();
+        let allowed = [M_A, M_B];
+        let m = manifest(allowed.iter().map(|x| x.to_vec()).collect());
+        let joiner = issue_identity(&SnpAttester::new(PkiSource { measurement: M_B }, m.clone()))
+            .expect("joiner identity");
+        let member = issue_identity(&SnpAttester::new(PkiSource { measurement: M_A }, m.clone()))
+            .expect("member identity");
+
+        // The test PKI's reports carry SNP security version 21.
+        let mut at_floor = member_config(true, &allowed, vec![]);
+        at_floor.peer_tcb_floors = [("snp".to_string(), 21)].into();
+        let mut above_joiner = member_config(true, &allowed, vec![]);
+        above_joiner.peer_tcb_floors = [("snp".to_string(), 22)].into();
+        let mut revoking = member_config(true, &allowed, vec![]);
+        revoking.peer_revoked_chip_ids = vec![TEST_HW_ID.to_vec()];
+
+        let cases = [
+            (at_floor, None),
+            (
+                above_joiner,
+                Some(PolicyViolation::TcbBelowFloor {
+                    component: "snp".into(),
+                    floor: 22,
+                    actual: 21,
+                }),
+            ),
+            (
+                revoking,
+                Some(PolicyViolation::ChipRevoked {
+                    chip_id: TEST_HW_ID.to_vec(),
+                }),
+            ),
+        ];
+        for (member_cfg, refusal) in cases {
+            let policy = peer_policy(&member, &m, &member_cfg, roots.clone()).expect("policy");
+            match (
+                bdp_ra_tls::verify_peer_certificate(&joiner.certificate, &policy),
+                &refusal,
+            ) {
+                (Ok(_), None) => {}
+                (Err(bdp_ra_tls::RaTlsError::Policy(v)), Some(expected)) => {
+                    assert_eq!(&v, &vec![expected.clone()]);
+                }
+                (other, _) => panic!("{refusal:?}: {other:?}"),
+            }
+
+            let a = boot_cluster(
+                PkiSource { measurement: M_A },
+                &FakeSealer::new(1, 1),
+                None,
+                m.clone(),
+                &member_cfg,
+                roots.clone(),
+            )
+            .await
+            .expect("boot A");
+            let server = a.key_distribution.expect("listener");
+            let addr = server.local_addr().expect("addr").to_string();
+            tokio::spawn(server.run());
+            let b = boot_cluster(
+                PkiSource { measurement: M_B },
+                &FakeSealer::new(2, 2),
+                None,
+                m.clone(),
+                &member_config(false, &allowed, vec![addr]),
+                roots.clone(),
+            )
+            .await
+            .expect("boot B");
+            if refusal.is_none() {
+                assert_eq!(b.origin, IdentityOrigin::ReceivedFromPeer);
+                assert_eq!(b.enclave.public_key(), a.enclave.public_key());
+            } else {
+                assert_eq!(b.origin, IdentityOrigin::Generated);
+                assert_ne!(b.enclave.public_key(), a.enclave.public_key());
+            }
+        }
     }
 
     /// Peers configured, none reachable: the boot refuses to mint a new

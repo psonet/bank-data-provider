@@ -1,14 +1,16 @@
 //! Loopback RA-TLS handshakes between real enclave profiles.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use bdp_ra_tls::{
-    client_config, issue_identity, peer_identity, server_config, verify_peer_certificate, Attester,
-    PeerIdentity, PeerPolicy, RaTlsError, TlsIdentity,
+    client_config, fetch_seed, issue_identity, peer_identity, server_config,
+    verify_peer_certificate, Attester, KeyDistributionServer, PeerIdentity, PeerPolicy, RaTlsError,
+    TlsIdentity,
 };
 use bdp_sync_prover::manifest::{BuildProfile, ReferenceMode, RuntimeManifest};
 use bdp_sync_prover::{EnclaveOperations, TeePlatform};
@@ -208,6 +210,7 @@ fn test_snp_peer_with_a_revoked_chain_is_rejected_by_crls() {
         PkiSource {
             measurement: [0x4D; 48],
             debug: false,
+            vmpl: 0,
         },
         manifest("production"),
     );
@@ -291,18 +294,16 @@ async fn test_handshake_fails_when_server_is_not_local_accepted() {
 struct PkiSource {
     measurement: [u8; 48],
     debug: bool,
+    vmpl: u32,
 }
 
 impl ReportSource for PkiSource {
     fn identity_report(&self, report_data: [u8; 64]) -> Result<RawSnpReport, SnpError> {
         let pki = TestPki::get();
+        let mut report = unsigned_report(report_data, self.measurement, self.debug, 21);
+        report.vmpl = self.vmpl;
         Ok(RawSnpReport {
-            report: pki.sign_report(unsigned_report(
-                report_data,
-                self.measurement,
-                self.debug,
-                21,
-            )),
+            report: pki.sign_report(report),
             cert_chain: pki.chain.clone(),
         })
     }
@@ -329,6 +330,7 @@ fn test_snp_identity_verifies_against_injected_root_and_production_policy() {
         PkiSource {
             measurement: [0x4D; 48],
             debug: false,
+            vmpl: 0,
         },
         manifest("production"),
     );
@@ -355,6 +357,7 @@ fn test_snp_identity_verifies_against_injected_root_and_production_policy() {
         PkiSource {
             measurement: [0x4D; 48],
             debug: true,
+            vmpl: 0,
         },
         manifest("production"),
     );
@@ -369,6 +372,7 @@ fn test_snp_identity_verifies_against_injected_root_and_production_policy() {
         PkiSource {
             measurement: [0x00; 48],
             debug: false,
+            vmpl: 0,
         },
         manifest("production"),
     );
@@ -387,6 +391,7 @@ fn test_snp_evidence_transplanted_to_another_certificate_fails_binding() {
         PkiSource {
             measurement: [0x4D; 48],
             debug: false,
+            vmpl: 0,
         },
         manifest("production"),
     );
@@ -414,6 +419,7 @@ async fn test_mutual_handshake_between_two_snp_enclaves() {
     let source = || PkiSource {
         measurement: [0x4D; 48],
         debug: false,
+        vmpl: 0,
     };
     let a = SnpAttester::new(source(), manifest("production"));
     let b = SnpAttester::new(source(), manifest("production"));
@@ -425,4 +431,111 @@ async fn test_mutual_handshake_between_two_snp_enclaves() {
         .expect("handshake");
     assert_eq!(server_seen.platform, TeePlatform::AmdSevSnp);
     assert_eq!(client_seen.measurement, vec![0x4D; 48]);
+}
+
+/// A member serving the seed `[7; 32]` on `addr`, allowing two connections
+/// per source and 2 s per handshake, and a joiner's identity both sides
+/// accept. `None` when `addr` cannot be bound here.
+async fn key_distribution(addr: &str) -> Option<(u16, TlsIdentity, PeerPolicy)> {
+    let mut policy = permissive();
+    policy.required_rm_digest = Some(manifest("production").digest());
+    let member = issue_identity(&local(1, "production")).expect("issue member");
+    let server = KeyDistributionServer::bind(addr, &member, policy.clone(), [7; 32])
+        .await
+        .ok()?
+        .with_join_limits(2, Duration::from_secs(2));
+    let port = server.local_addr().expect("addr").port();
+    tokio::spawn(server.run());
+    let joiner = issue_identity(&local(2, "production")).expect("issue joiner");
+    Some((port, joiner, policy))
+}
+
+/// The listener's 16 slots are not one source's to take: of 16 idle
+/// connections from 127.0.0.1 it keeps two, and a joiner from ::1 is served.
+#[tokio::test]
+#[allow(clippy::print_stderr)]
+async fn test_idle_connections_from_one_source_do_not_block_a_joiner() {
+    let Some((port, joiner, policy)) = key_distribution("[::]:0").await else {
+        eprintln!("skipped: no dual-stack listener on this host");
+        return;
+    };
+    if TcpStream::connect(("::1", port)).await.is_err() {
+        eprintln!("skipped: ::1 is not reachable on this host");
+        return;
+    }
+    let mut idle = Vec::new();
+    for _ in 0..16 {
+        idle.push(
+            TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect"),
+        );
+    }
+
+    // Started at once, well inside the 2 s the idle connections may hold.
+    let seed = fetch_seed(
+        &format!("[::1]:{port}"),
+        &joiner,
+        &policy,
+        Duration::from_secs(1),
+    )
+    .await
+    .expect("served despite the idle connections");
+    assert_eq!(seed, [7; 32]);
+
+    let mut dropped = 0;
+    for tcp in &mut idle {
+        let mut buf = [0u8; 1];
+        if matches!(
+            tokio::time::timeout(Duration::from_millis(200), tcp.read(&mut buf)).await,
+            Ok(Ok(0) | Err(_))
+        ) {
+            dropped += 1;
+        }
+    }
+    assert!(
+        dropped >= 14,
+        "{dropped} of 16 dropped; the source may hold two"
+    );
+}
+
+/// A client that never starts the handshake loses its slot after the 2 s
+/// handshake timeout, not after the 15 s exchange deadline.
+#[tokio::test]
+async fn test_an_idle_connection_is_dropped_after_the_handshake_timeout() {
+    let (port, _, _) = key_distribution("127.0.0.1:0").await.expect("bind");
+    let mut tcp = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let started = std::time::Instant::now();
+
+    let mut buf = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), tcp.read(&mut buf))
+        .await
+        .expect("closed within 5 s");
+
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    let elapsed = started.elapsed();
+    assert!(
+        (Duration::from_millis(1900)..Duration::from_secs(5)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+}
+
+/// A peer whose report was requested below VMPL 0 is refused.
+#[test]
+fn test_snp_peer_below_vmpl0_is_rejected() {
+    let source = PkiSource {
+        measurement: [0x4D; 48],
+        debug: false,
+        vmpl: 1,
+    };
+    let identity =
+        issue_identity(&SnpAttester::new(source, manifest("production"))).expect("issue");
+    match verify_peer_certificate(&identity.certificate, &snp_policy(None)) {
+        Err(RaTlsError::Policy(v)) => {
+            assert_eq!(v, vec![PolicyViolation::VmplNotZero { vmpl: 1 }]);
+        }
+        other => panic!("a report below VMPL 0 must be rejected: {other:?}"),
+    }
 }

@@ -84,7 +84,7 @@ pub struct YapilyConfig {
     ///
     /// ```hocon
     /// commitment {
-    ///     retention_days = 21
+    ///     retention_days = 60
     /// }
     /// ```
     #[serde(default)]

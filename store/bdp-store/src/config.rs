@@ -8,6 +8,8 @@
 //! Provider-specific consent keys stay in the provider's own
 //! `ConsentConfig`, which flattens [`CommonConsentConfig`] into itself.
 
+use bdp_kv_store_sql::sqlx;
+use bdp_kv_store_sql::sqlx::postgres::PgConnectOptions;
 use bdp_sync_commitment_verkle::SrsSpec;
 use serde::Deserialize;
 
@@ -27,10 +29,35 @@ pub enum StoreConfig {
     InMemory,
     #[serde(rename = "sql")]
     Sql {
-        connection_string: String,
+        connection_string: ConnectionString,
         #[serde(default)]
         sql: SqlStoreConfig,
     },
+}
+
+/// A PostgreSQL connection string. It can carry the password, so its `Debug`
+/// shows only what [`crate::redact_connection_string`] keeps.
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct ConnectionString(String);
+
+impl ConnectionString {
+    /// Parse it the way the pool would.
+    pub fn parse(&self) -> Result<PgConnectOptions, sqlx::Error> {
+        self.0.parse()
+    }
+}
+
+impl From<&str> for ConnectionString {
+    fn from(s: &str) -> Self {
+        Self(s.to_owned())
+    }
+}
+
+impl std::fmt::Debug for ConnectionString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&crate::redact_connection_string(&self.0), f)
+    }
 }
 
 /// SQL-specific configuration options.
@@ -72,7 +99,7 @@ fn default_pool_idle_timeout() -> u64 {
 ///
 /// ```hocon
 /// commitment {
-///     retention_days = 21
+///     retention_days = 60
 /// }
 /// ```
 #[derive(Debug, Clone, Deserialize)]
@@ -80,7 +107,8 @@ pub struct CommitmentConfig {
     /// Number of days to retain commitment tree states per cursor.
     ///
     /// Each sync produces a tree state keyed to its outgoing cursor.
-    /// States older than this are evicted. Defaults to 21 days.
+    /// States older than this are evicted. Defaults to 60 days, the epoch
+    /// retention (RFC-0014): a longer value would outlive the key that seals them.
     #[serde(default = "default_commitment_retention_days")]
     pub retention_days: u32,
 
@@ -108,7 +136,7 @@ impl Default for CommitmentConfig {
 }
 
 fn default_commitment_retention_days() -> u32 {
-    21
+    60
 }
 
 fn default_sync_lease_secs() -> u32 {
@@ -148,4 +176,22 @@ impl Default for CommonConsentConfig {
 
 fn default_max_confirmation_age_secs() -> u64 {
     300
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_never_shows_the_connection_string() {
+        let config = StoreConfig::Sql {
+            connection_string: "postgresql://bdp:s3cret@postgres:5432/bdp?password=s3cret".into(),
+            sql: SqlStoreConfig::default(),
+        };
+        assert_eq!(
+            format!("{config:?}"),
+            r#"Sql { connection_string: "postgres:5432/bdp", sql: SqlStoreConfig { pool_size: 16, pool_idle_timeout: 300 } }"#
+        );
+        assert_eq!(format!("{:?}", StoreConfig::InMemory), "InMemory");
+    }
 }

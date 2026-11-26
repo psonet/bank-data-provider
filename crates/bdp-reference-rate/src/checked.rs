@@ -7,7 +7,8 @@ use chrono::{DateTime, Utc};
 use tracing::debug;
 
 use bdp_exchange_rate::{
-    ExchangeRateError, ExchangeRateSource, Rate, RateQuery, RateSession, RatesResult, ReferenceMode,
+    per_query_answer, ExchangeRateError, ExchangeRateSource, Rate, RateQuery, RateSession,
+    RatesResult, ReferenceMode,
 };
 use bdp_integration::types::Currency;
 
@@ -22,10 +23,13 @@ use crate::source::{EvidencedSource, RecordedSource};
 /// per query, so the check runs whichever way a page was fetched — one
 /// batch, several chunks, or single calls. Under `refuse`, a breaching rate
 /// becomes that query's permanent
-/// [`ExchangeRateError::RateOutOfTolerance`], and a rate the check could
-/// not judge — no route, a bank not fetched, an instant outside the window,
-/// the check disabled — its permanent [`ExchangeRateError::RateUnchecked`]:
-/// `refuse` means only a checked rate within tolerance settles a record.
+/// [`ExchangeRateError::RateOutOfTolerance`], a rate the check could not
+/// judge — no route, a bank whose fetch failed, an instant outside the
+/// window, the check disabled — its permanent
+/// [`ExchangeRateError::RateUnchecked`], and a rate whose reference a bank
+/// still due its first answer could supply fails the whole call with the
+/// retryable [`ExchangeRateError::ReferenceUnavailable`]: `refuse` means
+/// only a checked rate within tolerance settles a record.
 /// Under `warn` both pass; the breach is counted and logged, the skip is
 /// counted. What the check said is recorded in the sync's
 /// [`ReferenceSession`] for the stage to put on the change and, at the end
@@ -93,13 +97,17 @@ impl<Inner, S: EvidencedSource + 'static> CheckedExchangeRateSource<Inner, S> {
             }
             // A rate already in the settlement currency is exactly one and
             // needs no reference; every other skip is a check that did not
-            // run, which `refuse` treats as not passed.
+            // run, which `refuse` treats as not passed — for now, while the
+            // bank that could judge it is still due its first answer.
             ReferenceOutcome::Skipped(reason) if reason != ReferenceSkip::SameCurrency => {
-                match self.reference.policy().mode {
-                    ReferenceMode::Refuse => Err(ExchangeRateError::RateUnchecked {
+                match (self.reference.policy().mode, reason) {
+                    (ReferenceMode::Refuse, ReferenceSkip::Pending) => {
+                        Err(ExchangeRateError::ReferenceUnavailable)
+                    }
+                    (ReferenceMode::Refuse, _) => Err(ExchangeRateError::RateUnchecked {
                         reason: reason.label(),
                     }),
-                    ReferenceMode::Warn => Ok(rate),
+                    (ReferenceMode::Warn, _) => Ok(rate),
                 }
             }
             _ => Ok(rate),
@@ -128,11 +136,11 @@ impl<Inner: ExchangeRateSource, S: EvidencedSource + 'static> ExchangeRateSource
     ) -> RatesResult {
         let results = self.inner.rates(session, quote, queries).await?;
         let reference_session = ReferenceSession::of(session);
-        Ok(queries
+        queries
             .iter()
             .zip(results)
             .map(|(query, result)| {
-                result.and_then(|rate| {
+                per_query_answer(result.and_then(|rate| {
                     self.judge(
                         query.source,
                         quote,
@@ -140,8 +148,8 @@ impl<Inner: ExchangeRateSource, S: EvidencedSource + 'static> ExchangeRateSource
                         rate,
                         Some(&reference_session),
                     )
-                })
+                }))
             })
-            .collect())
+            .collect()
     }
 }

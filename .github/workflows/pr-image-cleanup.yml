@@ -18,15 +18,17 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  packages: write
+  contents: read
 
 jobs:
   cleanup:
     name: Delete PR-tagged image versions
     runs-on: ubuntu-latest
+    permissions:
+      packages: write
     steps:
       - name: Delete versions with pr-* tags
-        uses: snok/container-retention-policy@v3.0.0
+        uses: snok/container-retention-policy@4f22ef80902ad409ed55a99dc5133cc1250a0d03 # v3.0.0
         with:
           account: psonet
           token: ${{ secrets.GITHUB_TOKEN }}

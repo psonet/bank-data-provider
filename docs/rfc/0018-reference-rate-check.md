@@ -239,7 +239,9 @@ and the settlement amount stays `amount × service rate` (RFC-0017).
    withholds the amount with `RATE_OUT_OF_TOLERANCE`, a check that could
    not run (steps 2–5 yielding no reference: `NO_ROUTE`, `UNAVAILABLE`,
    `OUTSIDE_WINDOW`) withholds it with `RATE_UNCHECKED` and the reference
-   skip reason saying why. A record without a settlement amount is not
+   skip reason saying why — except while a bank that could supply the
+   route is still due its first answer, when the request fails retryably
+   instead (on the wire the record would read `UNAVAILABLE`). A record without a settlement amount is not
    claimed into the deduplication batch (RFC-0017 "A stage in the sync
    pipeline"): the fingerprint stage runs after this one and claims settled
    records only, so under `refuse` a batch is exactly the records whose
@@ -289,7 +291,10 @@ home currency), keyed by value date, holding the rows as published.
   check, and a check that cannot run must not stop the sync — under `warn`
   the record is converted and claimed with the skip disclosed; under
   `refuse` it is delivered unconverted (`RATE_UNCHECKED`) and unclaimed,
-  which is what `refuse` means, and the cursor still advances.
+  which is what `refuse` means, and the cursor still advances. The one
+  exception is a bank still due its first answer: under `refuse` that
+  fails the request retryably, since the answer is on its way; a bank
+  whose fetch failed is absent until a refresh succeeds.
 
 ### Configuration
 

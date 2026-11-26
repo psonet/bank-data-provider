@@ -733,6 +733,9 @@ pub(crate) fn teller_to_domain(err: TellerError) -> DomainError {
         TellerError::RateLimited => DomainError::ProviderError {
             message: "Teller API rate limited".to_string(),
         },
+        TellerError::InvalidAccountId(id) => DomainError::InvalidRequest {
+            message: format!("Invalid Teller account id: {id:?}"),
+        },
     }
 }
 

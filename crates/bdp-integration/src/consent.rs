@@ -530,6 +530,17 @@ impl<D: Clone> ConsentRecord<D> {
     }
 }
 
+/// Whether `consent_id` has the shape of the ids consents are issued with: a
+/// lower-case hyphenated UUID. Store keys join it with `:` and match bytes
+/// exactly, so no other shape may reach them.
+pub fn is_well_formed_consent_id(consent_id: &str) -> bool {
+    consent_id.len() == 36
+        && consent_id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
+        })
+}
+
 // ── ConsentOperations trait ─────────────────────────────────────────────────
 
 pub trait ConsentOperations: Send + Sync {
@@ -614,6 +625,26 @@ pub trait ConsentOperations: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_hyphenated_uuid_is_a_well_formed_consent_id() {
+        assert!(is_well_formed_consent_id(
+            "0f8fad5b-d9cb-469f-a165-70867728950e"
+        ));
+        for id in [
+            "",
+            "0F8FAD5B-D9CB-469F-A165-70867728950E",
+            "c-1",
+            "0f8fad5b-d9cb-469f-a165-70867728950e:acc_1",
+            "0f8fad5bd9cb469fa16570867728950e",
+            "{0f8fad5b-d9cb-469f-a165-70867728950e}",
+            "0f8fad5b-d9cb-469f-a165-70867728950:",
+            "0f8fad5b:d9cb-469f-a165-70867728950e",
+            "0f8fad5b-d9cb-469f-a165-70867728950g",
+        ] {
+            assert!(!is_well_formed_consent_id(id), "{id:?}");
+        }
+    }
 
     #[test]
     fn consent_error_code_redirect_strings_are_stable() {

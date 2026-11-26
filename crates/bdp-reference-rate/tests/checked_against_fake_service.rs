@@ -283,3 +283,70 @@ async fn under_refuse_an_unchecked_quote_permanently_fails_its_query() {
         }
     }
 }
+
+/// Under `refuse`, a rate whose reference a bank still due its first answer
+/// could supply fails the call retryably, while a bank whose fetch failed is
+/// absent and leaves the rate permanently unchecked. Under `warn` both pass.
+#[tokio::test]
+async fn under_refuse_only_a_bank_still_due_its_answer_fails_the_call_retryably() {
+    let fake = FakeRateService::new().with_rate(EUR, USD, 1, 100_000_000_000_000_000);
+    let endpoint = fake.serve().await;
+    let mut config = ExchangeRateConfig::new(endpoint).expect("valid endpoint");
+    config.timeout_secs = std::num::NonZeroU64::new(10).expect("non-zero");
+
+    for mode in [ReferenceMode::Refuse, ReferenceMode::Warn] {
+        for failed in [false, true] {
+            let ecb = FakeBank::new(
+                "ECB",
+                pso_cbr_providers::Currency::EUR,
+                &[("EUR", "USD", "1.10")],
+            );
+            ecb.set_failing(failed);
+            let reference = ReferenceRates::builder(&ReferenceConfig {
+                mode,
+                ..ReferenceConfig::default()
+            })
+            .sources(vec![ecb])
+            .clock(SteppedClock::starting(today()).reader())
+            .build();
+            if failed {
+                reference.warm_start().await;
+            }
+            let source = CheckedExchangeRateSource::new(
+                GrpcExchangeRateSource::new(&config).expect("plaintext"),
+                reference,
+            );
+
+            let result = source
+                .rates(&RateSession::new(), Currency::UsDollar, &queries()[..1])
+                .await;
+            match (mode, failed) {
+                (ReferenceMode::Refuse, false) => {
+                    let err = result.expect_err("the call fails");
+                    assert!(
+                        matches!(err, ExchangeRateError::ReferenceUnavailable),
+                        "{err:?}"
+                    );
+                    assert!(err.is_retryable());
+                }
+                (ReferenceMode::Refuse, true) => {
+                    let results = result.expect("the call succeeds");
+                    assert!(
+                        matches!(
+                            results[0],
+                            Err(ExchangeRateError::RateUnchecked {
+                                reason: "unavailable"
+                            })
+                        ),
+                        "{:?}",
+                        results[0]
+                    );
+                }
+                (ReferenceMode::Warn, _) => {
+                    let results = result.expect("the call succeeds");
+                    assert!(results[0].is_ok(), "applied under warn: {:?}", results[0]);
+                }
+            }
+        }
+    }
+}

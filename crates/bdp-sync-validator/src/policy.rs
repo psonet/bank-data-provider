@@ -74,6 +74,9 @@ pub struct ReportFacts<'a> {
     pub platform_tcb: &'a [(String, u32)],
     /// Guest policy flags.
     pub policy_bits: PolicyBits,
+    /// The VMPL the report was requested at (SEV-SNP); `None` for a
+    /// platform without privilege levels.
+    pub vmpl: Option<u32>,
     /// The hardware's `CHIP_ID` as the *report* states it (SEV-SNP, 64
     /// bytes); `None` for a platform without one. All zero means the host
     /// set `MASK_CHIP_ID` and the firmware suppressed the real id.
@@ -106,6 +109,9 @@ pub enum PolicyViolation {
     MigrationEnabled,
     /// SMT is enabled but the policy forbids it.
     SmtEnabled,
+    /// The report was requested at a VMPL other than 0, i.e. by software
+    /// below the guest's most privileged level.
+    VmplNotZero { vmpl: u32 },
     /// A TCB component is below its floor.
     TcbBelowFloor {
         component: String,
@@ -167,6 +173,9 @@ impl fmt::Display for PolicyViolation {
             Self::DebugEnabled => f.write_str("guest policy permits debugging"),
             Self::MigrationEnabled => f.write_str("guest policy permits migration"),
             Self::SmtEnabled => f.write_str("guest policy permits SMT"),
+            Self::VmplNotZero { vmpl } => {
+                write!(f, "report was requested at VMPL {vmpl}, only VMPL 0 is accepted")
+            }
             Self::TcbBelowFloor {
                 component,
                 floor,
@@ -248,6 +257,8 @@ pub struct AttestationPolicy {
     pub require_migration_disabled: bool,
     /// Reject reports whose guest policy permits SMT.
     pub require_smt_disabled: bool,
+    /// Reject SEV-SNP reports requested at a VMPL other than 0.
+    pub require_vmpl0: bool,
     /// Chip ids this verifier no longer trusts (RFC-0016).
     pub revoked_chip_ids: Vec<Vec<u8>>,
     /// Reject a report whose chip is not identified: `CHIP_ID` masked to
@@ -292,6 +303,7 @@ impl AttestationPolicy {
             require_debug_disabled: false,
             require_migration_disabled: false,
             require_smt_disabled: false,
+            require_vmpl0: false,
             revoked_chip_ids: Vec::new(),
             require_identified_chip: false,
             require_vcek_signed: false,
@@ -315,6 +327,7 @@ impl AttestationPolicy {
             require_debug_disabled: true,
             require_migration_disabled: true,
             require_smt_disabled: false,
+            require_vmpl0: true,
             revoked_chip_ids: Vec::new(),
             require_identified_chip: true,
             require_vcek_signed: true,
@@ -420,6 +433,9 @@ impl AttestationPolicy {
         if self.require_smt_disabled && facts.policy_bits.smt_enabled {
             violations.push(PolicyViolation::SmtEnabled);
         }
+        if let Some(vmpl) = facts.vmpl.filter(|v| self.require_vmpl0 && *v != 0) {
+            violations.push(PolicyViolation::VmplNotZero { vmpl });
+        }
 
         self.evaluate_chip_identity(facts, &mut violations);
 
@@ -498,6 +514,7 @@ mod tests {
                 migration_enabled: false,
                 smt_enabled: true,
             },
+            vmpl: Some(0),
             chip_id: Some(&[0xC1; 64]),
             cert_chip_id: Some(&[0xC1; 64]),
             signing_key: Some(ReportSigningKey::Vcek),
@@ -600,6 +617,26 @@ mod tests {
     fn test_production_accepts_conforming_report() {
         let tcb = tcb();
         assert_eq!(production().evaluate(&facts(&tcb, &[0x4D; 48])), Ok(()));
+    }
+
+    #[test]
+    fn test_production_accepts_only_vmpl0_reports() {
+        let tcb = tcb();
+        let mut below = facts(&tcb, &[0x4D; 48]);
+        below.vmpl = Some(1);
+        assert_eq!(
+            production().evaluate(&below),
+            Err(vec![PolicyViolation::VmplNotZero { vmpl: 1 }])
+        );
+        assert_eq!(
+            PolicyViolation::VmplNotZero { vmpl: 1 }.to_string(),
+            "report was requested at VMPL 1, only VMPL 0 is accepted"
+        );
+
+        let mut no_levels = facts(&tcb, &[0x4D; 48]);
+        no_levels.vmpl = None;
+        assert_eq!(production().evaluate(&no_levels), Ok(()));
+        assert_eq!(AttestationPolicy::permissive().evaluate(&below), Ok(()));
     }
 
     #[test]

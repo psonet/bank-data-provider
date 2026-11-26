@@ -11,6 +11,7 @@
 //! namespace names are fixed here, so the binaries and [`SealedStores`]
 //! cannot drift.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +20,7 @@ use bdp_core::consent::ConsentStateEraser;
 use bdp_core::integration::instance::Quarantine;
 use bdp_kv_store::{KvError, KvStore, NamespaceConfig};
 use bdp_kv_store_inmemory::InMemoryBackend;
-use bdp_kv_store_sql::sqlx::postgres::PgPoolOptions;
+use bdp_kv_store_sql::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use bdp_kv_store_sql::SqlKvStore;
 use tracing::info;
 
@@ -261,15 +262,20 @@ pub async fn open_stores_and_run<R: RunWithStores>(
             connection_string,
             sql,
         } => {
+            let options = connection_string
+                .parse()
+                .expect("store.connection_string is not a PostgreSQL connection string");
             info!(
-                connection_string = %redact_connection_string(&connection_string),
+                host = %pg_host(&options),
+                port = options.get_port(),
+                database = options.get_database().unwrap_or_default(),
                 pool_size = sql.pool_size,
                 "Using PostgreSQL stores"
             );
             let pool = PgPoolOptions::new()
                 .max_connections(sql.pool_size)
                 .idle_timeout(Duration::from_secs(sql.pool_idle_timeout))
-                .connect(&connection_string)
+                .connect_with(options)
                 .await
                 .expect("failed to connect to PostgreSQL");
             let backend = SqlKvStore::open(Arc::new(pool), &namespaces)
@@ -427,15 +433,31 @@ mod tests {
     }
 }
 
-/// A database connection string with the credentials between `://` and `@`
-/// replaced, for logging.
+/// The `host:port/database` a connection string names, for logging.
+///
+/// Parsed the way the pool parses it, so credentials in the user info or the
+/// query (`?password=`) never reach the log; a string it cannot parse is not
+/// shown at all.
 pub fn redact_connection_string(s: &str) -> String {
-    match (s.find("://"), s.rfind('@')) {
-        (Some(scheme), Some(at)) if scheme + 3 < at => {
-            format!("{}[REDACTED]@{}", &s[..scheme + 3], &s[at + 1..])
-        }
-        _ => s.to_string(),
+    match s.parse::<PgConnectOptions>() {
+        Ok(options) => format!(
+            "{}:{}/{}",
+            pg_host(&options),
+            options.get_port(),
+            options.get_database().unwrap_or_default()
+        ),
+        Err(_) => "[unparseable]".to_string(),
     }
+}
+
+/// The host `options` connects to: its Unix socket directory when it names
+/// one, which the pool then uses instead of the host.
+pub fn pg_host(options: &PgConnectOptions) -> Cow<'_, str> {
+    options
+        .get_socket()
+        .map_or(Cow::Borrowed(options.get_host()), |socket| {
+            socket.to_string_lossy()
+        })
 }
 
 #[cfg(test)]
@@ -443,14 +465,30 @@ mod redact_tests {
     use super::redact_connection_string;
 
     #[test]
-    fn credentials_are_redacted_and_the_rest_kept() {
+    fn only_host_port_and_database_are_kept() {
         assert_eq!(
             redact_connection_string("postgresql://bdp:s3cret@postgres:5432/bdp"),
-            "postgresql://[REDACTED]@postgres:5432/bdp"
+            "postgres:5432/bdp"
         );
         assert_eq!(
             redact_connection_string("postgresql://postgres:5432/bdp"),
-            "postgresql://postgres:5432/bdp"
+            "postgres:5432/bdp"
+        );
+        assert_eq!(
+            redact_connection_string(
+                "postgres://bdp@db.internal:6432/consents?sslmode=require&password=s3cret"
+            ),
+            "db.internal:6432/consents"
+        );
+        assert_eq!(
+            redact_connection_string(
+                "postgresql:///bdp?host=/run/postgresql&port=5433&password=s3cret"
+            ),
+            "/run/postgresql:5433/bdp"
+        );
+        assert_eq!(
+            redact_connection_string("host=postgres user=bdp password=s3cret"),
+            "[unparseable]"
         );
     }
 }

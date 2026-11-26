@@ -18,7 +18,9 @@ use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 use volo_grpc::{Request, Response, Status};
 
-use crate::error::{domain_error_to_status, domain_status_to_proto, invalid_request};
+use crate::error::{
+    domain_error_to_status, domain_status_to_proto, invalid_request, require_consent_id,
+};
 use crate::net::pso::sra::provider::consent::v1::{
     Consent, ConsentErrorCode, ConsentFeature as ProtoConsentFeature, ConsentIntegrationDetails,
     DeleteConsentRequest, DeleteConsentResponse, ExtendConsentRequest, ExtendConsentResponse,
@@ -123,11 +125,7 @@ where
             "gRPC GetConsent",
         );
 
-        if req.consent_id.is_empty() {
-            return Err(domain_error_to_status(DomainError::InvalidRequest {
-                message: "consent_id is required".into(),
-            }));
-        }
+        require_consent_id(&req.consent_id)?;
 
         let info = self
             .consent_service
@@ -151,11 +149,7 @@ where
         let consent_id = req.into_inner().consent_id;
         info!(consent_id = %consent_id, "gRPC RevokeConsent");
 
-        if consent_id.is_empty() {
-            return Err(domain_error_to_status(DomainError::InvalidRequest {
-                message: "consent_id is required".into(),
-            }));
-        }
+        require_consent_id(&consent_id)?;
 
         let result_id = self
             .consent_service
@@ -179,11 +173,7 @@ where
         let req = req.into_inner();
         info!(consent_id = %req.consent_id, "gRPC RecoverConsent");
 
-        if req.consent_id.is_empty() {
-            return Err(domain_error_to_status(DomainError::InvalidRequest {
-                message: "consent_id is required".into(),
-            }));
-        }
+        require_consent_id(&req.consent_id)?;
 
         let locale = proto_locale_to_str(req.locale);
 
@@ -213,9 +203,7 @@ where
         let req = req.into_inner();
         info!(consent_id = %req.consent_id, "gRPC ExtendConsent");
 
-        if req.consent_id.is_empty() {
-            return Err(invalid_request("consent_id is required"));
-        }
+        require_consent_id(&req.consent_id)?;
 
         // `Status` is a large error type and this closure returns it twice; the
         // lint is about moving it around by value, which is what the `?` below
@@ -267,11 +255,7 @@ where
         let consent_id = req.into_inner().consent_id;
         info!(consent_id = %consent_id, "gRPC DeleteConsent");
 
-        if consent_id.is_empty() {
-            return Err(domain_error_to_status(DomainError::InvalidRequest {
-                message: "consent_id is required".into(),
-            }));
-        }
+        require_consent_id(&consent_id)?;
 
         let result_id = self
             .consent_service
@@ -462,6 +446,25 @@ mod tests {
         }
     }
 
+    const CONSENT_ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+    /// `{consent}:{account}` is a prefix of the consent's sync-state keys.
+    #[tokio::test]
+    async fn test_delete_consent_rejects_a_consent_id_that_is_not_a_uuid() {
+        // No expectations: any call into the consent service fails the test.
+        let api = ConsentServiceGrpcApi::new(Arc::new(MockConsentOps::new()));
+        for consent_id in [format!("{CONSENT_ID}:acc_1"), "c-1".to_string()] {
+            let req = DeleteConsentRequest {
+                consent_id: consent_id.into(),
+                ..Default::default()
+            };
+
+            let status = api.delete_consent(Request::new(req)).await.unwrap_err();
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(status.message(), "consent_id is not a valid UUID");
+        }
+    }
+
     #[tokio::test]
     async fn test_initialize_consent_rejects_empty_institution_id() {
         let api = ConsentServiceGrpcApi::new(Arc::new(MockConsentOps::new()));
@@ -531,7 +534,7 @@ mod tests {
 
         let api = ConsentServiceGrpcApi::new(Arc::new(ops));
         let req = GetConsentRequest {
-            consent_id: "c-1".into(),
+            consent_id: CONSENT_ID.into(),
             force_refresh: false,
             ..Default::default()
         };

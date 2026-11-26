@@ -100,14 +100,23 @@ pub enum ExchangeRateError {
         message: String,
     },
 
-    /// A successful reply that does not describe a usable rate: no rate, a
-    /// rate in a currency other than the one asked for, a zero rate, or an
-    /// `atto` outside its range — or a batch answer whose `ref`s do not match
-    /// the queries asked, so the client cannot tell which queries it covers.
-    /// A bug on one side or the other.
+    /// A rate that is not usable for its query: in a currency other than
+    /// the settlement currency asked for, zero, or with an `atto` outside its
+    /// range. Permanent for the query: a historical instant answers the
+    /// same on every call, so asking again gets the same rate.
     #[error("exchange-rate service answer is malformed: {what}")]
     MalformedResponse {
         /// What was wrong with it.
+        what: String,
+    },
+
+    /// An answer that cannot be read as the answer to what was asked: a
+    /// batch whose `ref`s do not match the queries, or an OK answer with no
+    /// rate in it. Retryable: the mark of a service mid-deploy or broken,
+    /// not of the query.
+    #[error("exchange-rate service answer is incomplete: {what}")]
+    IncompleteResponse {
+        /// What was missing or did not match.
         what: String,
     },
 
@@ -139,8 +148,9 @@ pub enum ExchangeRateError {
     },
 
     /// The rate could not be checked against a central-bank reference —
-    /// no route, a bank not fetched, an instant outside the window, the
-    /// check disabled — and the deployment runs
+    /// no route, a bank whose fetch failed, an instant outside the window,
+    /// the check disabled — and
+    /// the deployment runs
     /// `exchange_rate.reference.mode = "refuse"`, which settles only
     /// checked rates (RFC-0018). Permanent for this query: the reference
     /// is a function of the rows the deployment holds for the quote day,
@@ -153,9 +163,20 @@ pub enum ExchangeRateError {
     )]
     RateUnchecked {
         /// The reference skip reason's label (`no_route`, `unavailable`,
-        /// `outside_window`, `disabled`).
+        /// `inconsistent`, `outside_window`, `disabled`).
         reason: &'static str,
     },
+
+    /// The rate could not be checked yet: a bank that could supply its
+    /// reference has not finished its first fetch, and the deployment runs
+    /// `exchange_rate.reference.mode = "refuse"` (RFC-0018). Retryable,
+    /// unlike [`RateUnchecked`](Self::RateUnchecked): the next refresh can
+    /// bring the rows, while an unchecked delivery leaves the record
+    /// unclaimed for good.
+    #[error(
+        "the central-bank reference for the rate is not available yet; the deployment settles checked rates only"
+    )]
+    ReferenceUnavailable,
 
     /// A batch item came back with an `ItemStatus` this client does not know
     /// (or `UNSPECIFIED`, which a conforming service never sends). The
@@ -182,9 +203,11 @@ impl ExchangeRateError {
             Self::Refused { .. } => "refused",
             Self::Status { code, .. } => status_label(*code),
             Self::MalformedResponse { .. } => "malformed_response",
+            Self::IncompleteResponse { .. } => "incomplete_response",
             Self::BatchTooLarge => "batch_too_large",
             Self::RateOutOfTolerance { .. } => "rate_out_of_tolerance",
             Self::RateUnchecked { .. } => "rate_unchecked",
+            Self::ReferenceUnavailable => "reference_unavailable",
             Self::UnknownItemStatus { .. } => "unknown_item_status",
         }
     }
@@ -197,12 +220,23 @@ impl ExchangeRateError {
     /// records carry no settlement amount for good. Only failures retrying
     /// demonstrably cannot fix are excluded — the service's considered
     /// refusals (a typed detail, or a status code that means "your request"
-    /// rather than "my condition"), a malformed answer, a record whose
-    /// currency cannot be put on the wire, and a TLS configuration the
-    /// deployment got wrong.
+    /// rather than "my condition"), a record whose currency cannot be put on
+    /// the wire, a reference check that ran and said no, and a TLS
+    /// configuration the deployment got wrong — and every per-query answer
+    /// that is a function of the query (an unusable rate, an unknown item
+    /// status), since retrying those would stall the account for good.
+    ///
+    /// `INTERNAL`, `UNKNOWN` and an incomplete answer are retried although
+    /// they may be bugs: the transport folds a refused connection into
+    /// `UNKNOWN`, a service that broke mid-deploy answers `INTERNAL` or
+    /// garbage, and a bug costs a bounded number of retries before it
+    /// surfaces, where a permanent verdict leaves the page's records
+    /// unsettled and unclaimed for good.
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Timeout { .. } => true,
+            Self::Timeout { .. } | Self::IncompleteResponse { .. } | Self::ReferenceUnavailable => {
+                true
+            }
             Self::Status { code, .. } => !matches!(
                 code,
                 Code::InvalidArgument
@@ -213,7 +247,6 @@ impl ExchangeRateError {
                     | Code::OutOfRange
                     | Code::Unimplemented
                     | Code::Unauthenticated
-                    | Code::Internal
             ),
             Self::TlsSettingsWithoutTls
             | Self::Tls { .. }
@@ -267,6 +300,7 @@ mod tests {
             Code::ResourceExhausted,
             Code::DeadlineExceeded,
             Code::Unknown,
+            Code::Internal,
         ] {
             assert!(
                 ExchangeRateError::Status {
@@ -277,7 +311,7 @@ mod tests {
                 "{code:?} should be retried"
             );
         }
-        for code in [Code::InvalidArgument, Code::NotFound, Code::Internal] {
+        for code in [Code::InvalidArgument, Code::NotFound] {
             assert!(
                 !ExchangeRateError::Status {
                     code,
@@ -289,11 +323,16 @@ mod tests {
         }
         assert!(!ExchangeRateError::RateNotFound { from: 978, to: 840 }.is_retryable());
         assert!(!ExchangeRateError::MalformedResponse {
-            what: "no rate".into()
+            what: "zero rate".into()
+        }
+        .is_retryable());
+        assert!(ExchangeRateError::IncompleteResponse {
+            what: "batch answered ref 1 twice".into()
         }
         .is_retryable());
         assert!(!ExchangeRateError::BatchTooLarge.is_retryable());
         assert!(!ExchangeRateError::UnknownItemStatus { status: 9 }.is_retryable());
+        assert!(ExchangeRateError::ReferenceUnavailable.is_retryable());
         assert!(!ExchangeRateError::RateOutOfTolerance {
             deviation_bps: 800,
             max_bps: 500

@@ -14,12 +14,20 @@
 
 use std::time::Duration;
 
-use bdp_sync_adapter::http::{pin_upstream, with_retry, Attempt, RetryPolicy};
+use bdp_sync_adapter::http::{
+    pin_upstream, upstream_client_builder, with_retry, Attempt, RetryPolicy,
+};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use reqwest::StatusCode;
 use serde::Deserialize;
 
 /// Production base URL. Overridable only under the `devmode` feature / tests.
 pub const DEFAULT_BASE_URL: &str = "https://api.teller.io";
+
+/// Escaped in an account id path segment: everything but `-`, `_` and `~`.
+const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'~');
+/// Request timeout for Teller calls, which wait on the bank for transaction pages.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Exponential backoff for HTTP 429 responses.
 const RETRY_POLICY: RetryPolicy = RetryPolicy {
@@ -147,6 +155,10 @@ pub enum TellerError {
     /// Rate limited by Teller (HTTP 429) after exhausting retries.
     #[error("Rate limited by Teller API")]
     RateLimited,
+
+    /// An account id that cannot name a single path segment.
+    #[error("Invalid Teller account id: {0:?}")]
+    InvalidAccountId(String),
 }
 
 impl TellerError {
@@ -196,7 +208,7 @@ impl TellerClient {
         client_cert_pem: Option<&[u8]>,
         upstream_ca_pem: Option<&[u8]>,
     ) -> anyhow::Result<Self> {
-        let mut builder = reqwest::Client::builder().use_rustls_tls();
+        let mut builder = upstream_client_builder(REQUEST_TIMEOUT).use_rustls_tls();
         if let Some(pem) = upstream_ca_pem {
             builder = pin_upstream(builder, pem)
                 .map_err(|e| anyhow::anyhow!("invalid Teller upstream CA bundle: {e}"))?;
@@ -219,9 +231,25 @@ impl TellerClient {
     /// Test/sandbox constructor without a client certificate.
     pub fn new_without_cert(base_url: &str) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: upstream_client_builder(REQUEST_TIMEOUT)
+                .build()
+                .expect("failed to build HTTP client"),
             base_url: base_url.trim_end_matches('/').to_string(),
         }
+    }
+
+    /// `{base_url}/accounts/{account_id}/{resource}`, with `account_id` escaped
+    /// so it stays a single path segment.
+    fn account_url(&self, account_id: &str, resource: &str) -> Result<String, TellerError> {
+        // URL parsing resolves dot segments, escaped or not.
+        if matches!(account_id, "" | "." | "..") {
+            return Err(TellerError::InvalidAccountId(account_id.to_string()));
+        }
+        Ok(format!(
+            "{}/accounts/{}/{resource}",
+            self.base_url,
+            utf8_percent_encode(account_id, PATH_SEGMENT)
+        ))
     }
 
     /// `GET /accounts` — all accounts under the enrollment access token.
@@ -244,7 +272,7 @@ impl TellerClient {
         access_token: &str,
         account_id: &str,
     ) -> Result<TellerAccountDetails, TellerError> {
-        let url = format!("{}/accounts/{}/details", self.base_url, account_id);
+        let url = self.account_url(account_id, "details")?;
         let resp = self
             .send_with_retry("get_account_details", || {
                 self.http.get(&url).basic_auth(access_token, Some(""))
@@ -260,7 +288,7 @@ impl TellerClient {
         account_id: &str,
         query: &TransactionQuery,
     ) -> Result<Vec<TellerTransaction>, TellerError> {
-        let url = format!("{}/accounts/{}/transactions", self.base_url, account_id);
+        let url = self.account_url(account_id, "transactions")?;
 
         // Collect query params once; reused on each retry attempt.
         let mut params: Vec<(&str, String)> = Vec::new();
@@ -377,6 +405,85 @@ mod tests {
     use super::*;
     use wiremock::matchers::{basic_auth, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn account_id_is_sent_as_a_single_path_segment() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts/%2E%2E%2Fidentity%23/details"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "account_id": "../identity#",
+                "routing_numbers": { "ach": "021000021", "wire": null }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = TellerClient::new_without_cert(&server.uri());
+        let details = client
+            .get_account_details("test-token", "../identity#")
+            .await
+            .unwrap();
+
+        assert_eq!(details.routing_numbers.ach.as_deref(), Some("021000021"));
+    }
+
+    /// A dot segment would be resolved away by URL parsing, so such an id is
+    /// refused before any request is made.
+    #[tokio::test]
+    async fn dot_segment_account_ids_are_refused_without_a_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = TellerClient::new_without_cert(&server.uri());
+
+        for account_id in ["", ".", ".."] {
+            let err = client
+                .get_account_details("test-token", account_id)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, TellerError::InvalidAccountId(id) if id == account_id),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed_with_the_access_token() {
+        let server = MockServer::start().await;
+        let elsewhere = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/accounts", elsewhere.uri())),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(0)
+            .mount(&elsewhere)
+            .await;
+
+        let client = TellerClient::new(&server.uri(), None).expect("client");
+        let err = client.list_accounts("test-token").await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TellerError::Api {
+                    http_status: 302,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+    }
 
     #[tokio::test]
     async fn list_transactions_sends_basic_auth_and_query_and_parses() {

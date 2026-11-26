@@ -162,6 +162,7 @@ impl SnpReportSummary {
             measurement: &self.measurement,
             platform_tcb: &self.platform_tcb,
             policy_bits: self.policy_bits,
+            vmpl: Some(self.vmpl),
             chip_id: Some(&self.chip_id),
             cert_chip_id: self.cert_chip_id.as_ref().map(|id| &id[..]),
             signing_key: Some(self.signing_key),

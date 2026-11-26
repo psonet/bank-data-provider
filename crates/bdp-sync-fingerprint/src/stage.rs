@@ -1,5 +1,6 @@
 //! The fingerprinting decorator and the types it threads through the pipeline.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -8,7 +9,8 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use bdp_fingerprint::{
-    FingerprintClient, FingerprintRequestItem, RecordFingerprint, UnsignedClaimPage,
+    ClaimPage, FingerprintClient, FingerprintError, FingerprintOutcome, FingerprintRequestItem,
+    RecordFingerprint, UnsignedClaimPage,
 };
 use bdp_integration::error::DomainError;
 use bdp_integration::transaction::{After, Transaction, TransactionChange};
@@ -27,6 +29,11 @@ use crate::claim::{self, ClaimRequest, NotFingerprinted};
 /// same bytes can coincide with a context. Named in the deduplication network's
 /// own tag style, since the derivation is a contract shared with it.
 const CTX_DOMAIN: &[u8] = b"PSO-FP-v1-BDP-CTX";
+
+/// How many more times a page is asked for when the answer leaves a record
+/// out or cuts its fingerprint short. A re-ask under the same context
+/// re-claims idempotently.
+const INCOMPLETE_ANSWER_RETRIES: usize = 2;
 
 /// A change carrying the fingerprint of the record it concerns, or the reason
 /// it has none.
@@ -254,6 +261,19 @@ impl<B> TransactionSyncFingerprinter<B> {
             })
             .inc();
     }
+
+    /// One `compute_batch` call, timed.
+    async fn compute(
+        &self,
+        page: ClaimPage,
+    ) -> Result<HashMap<String, FingerprintOutcome>, FingerprintError> {
+        let started = Instant::now();
+        let result = self.client.compute_batch(page).await;
+        self.metrics
+            .fingerprint_call_duration_seconds
+            .observe(started.elapsed().as_secs_f64());
+        result
+    }
 }
 
 impl<B> TransactionSyncIntegration for TransactionSyncFingerprinter<B>
@@ -352,14 +372,34 @@ where
                     });
                 }
             };
-            let started = Instant::now();
-            let result = self
-                .client
-                .compute_batch(page.signed(&signature.signature))
-                .await;
-            self.metrics
-                .fingerprint_call_duration_seconds
-                .observe(started.elapsed().as_secs_f64());
+            let page = page.signed(&signature.signature);
+            let mut result = self.compute(page.clone()).await;
+            for _ in 0..INCOMPLETE_ANSWER_RETRIES {
+                let Err(e) = &result else { break };
+                if e.request_item().is_none() {
+                    break;
+                }
+                warn!(consent_id, account_id, error = %e, "fingerprint answer incomplete; asking again");
+                result = self.compute(page.clone()).await;
+            }
+            if let Some(request_item) = result
+                .as_ref()
+                .err()
+                .and_then(FingerprintError::request_item)
+            {
+                // Records filtered above are not in the request, so map back.
+                let page_position = prepared
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, prepared)| prepared.is_ok())
+                    .nth(request_item)
+                    .map(|(position, _)| position);
+                debug!(
+                    request_item,
+                    ?page_position,
+                    "fingerprint error names this record"
+                );
+            }
 
             match result {
                 Ok(outcomes) => {
@@ -438,9 +478,10 @@ where
                     });
                 }
 
-                // Not retryable: a bug on one side or the other, which retrying
-                // only repeats. The page is served, and every record on it says
-                // the fingerprint is missing because the service failed.
+                // Not retryable: the service refused the request on its merits,
+                // or this deployment's TLS setup is wrong; repeating it changes
+                // nothing. The page is served, and every record on it says the
+                // fingerprint is missing because the service failed.
                 Err(e) => {
                     warn!(
                         consent_id,

@@ -52,6 +52,16 @@ pub trait ConsentIntegration: Send + Sync {
         provider_data: &Self::ProviderData,
     ) -> impl Future<Output = Result<ConsentRefreshResult<Self::ProviderData>, DomainError>> + Send;
 
+    /// The provider's status for a consent awaiting authorization. Defaults to `Ok(None)`:
+    /// the provider cannot tell a pending authorization apart from the consent's earlier grant.
+    fn refresh_pending_authorization(
+        &self,
+        _provider_data: &Self::ProviderData,
+    ) -> impl Future<Output = Result<Option<ConsentRefreshResult<Self::ProviderData>>, DomainError>> + Send
+    {
+        std::future::ready(Ok(None))
+    }
+
     /// Revoke a consent at the bank/aggregator.
     fn revoke(
         &self,

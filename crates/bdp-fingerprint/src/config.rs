@@ -23,11 +23,13 @@
 //! }
 //! ```
 
+use std::num::NonZeroU64;
+
 use bdp_misc::endpoint::endpoint_host;
 use serde::{Deserialize, Deserializer};
 
 /// Per-call deadline in seconds when unset.
-const DEFAULT_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_TIMEOUT_SECS: NonZeroU64 = NonZeroU64::new(10).expect("non-zero");
 
 /// Seal proposals per claim pool and sync when unset.
 const DEFAULT_SEAL_ATTEMPTS: u32 = 3;
@@ -119,13 +121,14 @@ pub struct FingerprintConfig {
     #[serde(deserialize_with = "de_attester")]
     pub attester: [u8; 20],
 
-    /// Per-call deadline in seconds.
+    /// Per-call deadline in seconds. Strictly positive: a zero would time
+    /// every call out at once, so it is refused when the file is read.
     ///
     /// The compute call records each fingerprint through consensus, so it is
     /// materially slower than a local computation and this bounds its effect on
     /// sync latency. On timeout the fingerprint is omitted, never retried inline.
     #[serde(default = "default_timeout_secs")]
-    pub timeout_secs: u64,
+    pub timeout_secs: NonZeroU64,
 
     /// How many times one sync proposes a claim pool's seal before it gives
     /// up on the pool. At least 1; defaults to 3.
@@ -184,8 +187,8 @@ pub struct TlsConfig {
     /// certificate.
     ///
     /// Needed when the service uses a private CA, which is the common case for
-    /// an internal deployment. When set, the platform's root certificates are
-    /// *also* trusted — this adds an anchor rather than replacing the set.
+    /// an internal deployment. Trusted **exclusively**: when set, the
+    /// platform's root certificates are not consulted.
     pub ca_certificate: Option<String>,
 
     /// The name to verify the service's certificate against, and to send as
@@ -217,7 +220,7 @@ fn de_attester<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 20], D
     })
 }
 
-fn default_timeout_secs() -> u64 {
+fn default_timeout_secs() -> NonZeroU64 {
     DEFAULT_TIMEOUT_SECS
 }
 
@@ -335,6 +338,15 @@ mod tests {
         assert!(err.contains("not a URL"), "{err}");
         assert!(FingerprintConfig::new("fs.example").is_err());
         assert!(FingerprintConfig::new("fs.example:8443").is_ok());
+    }
+
+    #[test]
+    fn a_zero_deadline_is_refused() {
+        let err = serde_json::from_str::<FingerprintConfig>(
+            r#"{"endpoint":"fs.internal:9090","attester":"0x00112233445566778899aabbccddeeff00112233","timeout_secs":0}"#,
+        )
+        .expect_err("zero is refused");
+        assert!(err.to_string().contains("nonzero"), "{err}");
     }
 
     #[test]

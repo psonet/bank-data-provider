@@ -110,9 +110,12 @@ Reading the diagram:
 Notes:
 
 - **force-refresh** transitions only occur on `GetConsent(force_refresh=true)`
-  and only when the current status is **not** `AwaitingAuthorization` / `Error`
-  (those skip the provider call to avoid clobbering local intent —
-  `consent.rs:331-335`).
+  and never from `Error`, which skips the provider call to avoid clobbering
+  local intent (`consent.rs:715-719`). An `AwaitingAuthorization` consent is
+  settled only by a provider that can tell a pending authorization from an
+  earlier grant (Yapily, first authorizations only — `consent.rs:328-393`). A
+  settlement that loses its write revokes that authorization at the provider,
+  unless the consent as stored holds it.
 - `recover_consent` is valid from `Expired`, `ReauthorizationRequired`,
   `Error`, or `Authorized`, and requires an existing access token
   (`consent.rs:513-540`).
@@ -164,11 +167,12 @@ Legend:
 |---|---|---|---|---|---|---|
 | `initialize_consent` → **AwaitingAuthorization** | set | n/a | n/a | set | set | `consent.rs:269-298` |
 | stale-pending cleanup → **Expired** | set | n/a | n/a | — | set | `consent.rs:239-252` |
-| callback success → **Authorized** *(Yapily)* | set | n/a | **set**¹ | set¹ | set | `consent_callback_handler.rs:338-353` (yapily) |
+| callback success → **Authorized** *(Yapily)* | set | n/a | **set**¹ | set¹ | set | `consent_callback_handler.rs:461-485` (yapily) |
 | callback success → **Authorized** *(Plaid)* | set | n/a | **set**² | set³ | set | `consent_callback_handler.rs:330-357` (plaid) |
 | callback success → **Authorized** *(mock)* | set | n/a | set | set | set | `consent_page.rs:249-265` |
-| callback failure / cancel → **Error** | set | set | n/a | — | set | `consent_callback_handler.rs:287-298` (yapily) |
+| callback failure / cancel → **Error** (only once the provider confirms the failure; Teller only for a token Teller accepted) | set | set | n/a | — | set | `consent_callback_handler.rs:409-424` (yapily) |
 | force-refresh reconcile → **provider status** | set | set?⁴ | set?⁴ | set | set | `consent.rs:367-402` |
+| force-refresh of a pending consent → **Authorized** | set | n/a | **set**⁸ | set⁸ | set | `consent.rs:327-380` |
 | refresh signals reauth → **ReauthorizationRequired** | set | n/a⁵ | n/a | — | set | `consent.rs:407-416` |
 | Plaid webhook → **ReauthRequired / Expired / Revoked / Error** | set | set?⁶ | n/a | — | set | `webhook.rs:441-503` |
 | `revoke_consent` → **Revoked** | set | n/a | n/a | — | set | `consent.rs:448` |
@@ -180,9 +184,13 @@ Legend:
 **Footnotes**
 
 1. Yapily callback sets `provider_data.consent_token`,
-   `provider_data.yapily_consent_id`, and `provider_data.last_confirmed_at`. It
-   also fetches the real expiry from Yapily (`GET /consents/{id}` via
-   `fetch_consent_expiry`, `consent_callback_handler.rs:215-230`) and passes it
+   `provider_data.yapily_consent_id`, and `provider_data.last_confirmed_at`.
+   Token and consent id come from `GET /hosted/consent-requests/{id}`, which
+   must report `AUTHORIZED` for the record's installation; the query string is
+   not trusted. `REJECTED`/`FAILED` there moves the consent to Error,
+   `EXPIRED`/`AWAITING_RE_AUTHORIZATION` to Expired and `REVOKED` to Revoked;
+   any other status leaves it pending. It also fetches the real expiry from Yapily (`GET /consents/{id}` via
+   `fetch_consent_expiry`, `consent_callback_handler.rs:241-249`) and passes it
    to `set_authorized`, falling back to `now + DEFAULT_CONSENT_EXPIRATION_DAYS`
    when the lookup is unavailable. This mirrors Plaid; the force-refresh path
    reconciles the value regardless.
@@ -209,6 +217,12 @@ Legend:
    `provider_data.last_confirmed_at`; the consent stays `Authorized` and the new
    deadline is **not** propagated to the Authorized state's `expires_at` (see
    caveat 1).
+8. Only an authorization is settled, and only with a provider-reported
+   expiry; it replaces `provider_data`. Yapily answers for a consent that was
+   never authorized, when the hosted request is `AUTHORIZED` and
+   `GET /consents/{id}` can be read (`integration.rs:527-559`). Any other
+   answer, a failed lookup or a write that loses to a concurrent change
+   leaves the record as stored.
 
 ---
 
@@ -220,7 +234,7 @@ is simply absent and reported as `None` by `GetConsent`.
 
 | Status | `error_code` / `error_detail` | `expires_at` | Notes |
 |---|---|---|---|
-| `AwaitingAuthorization` | absent | absent | Owns `provider_ref` (may be empty after recover/extend-reauth) and `authorization_url_expires_at`. Transient; skipped by force-refresh. |
+| `AwaitingAuthorization` | absent | absent | Owns `provider_ref` (may be empty after recover/extend-reauth) and `authorization_url_expires_at`. Transient; force-refresh settles it only through the provider's pending lookup. |
 | `Authorized` | absent | **set** | Set at authorization by all providers (Yapily/Plaid fetch from the provider with a default fallback; mock uses configured duration). Usable for data access. |
 | `ReauthorizationRequired` | absent | absent | Owns `requested_at`, `was_active_for`. Recoverable. |
 | `Expired` | absent | absent | Owns `expired_at`, `was_active_for`. Recoverable. |

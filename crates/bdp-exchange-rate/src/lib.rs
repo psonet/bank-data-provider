@@ -79,8 +79,8 @@ mod rate;
 mod session;
 
 pub use client::{
-    ExchangeRateSource, GrpcExchangeRateSource, RateQuery, RatesResult, MAX_BATCH,
-    QUERIES_PER_DEADLINE_UNIT,
+    per_query_answer, ExchangeRateSource, GrpcExchangeRateSource, RateQuery, RatesResult,
+    MAX_BATCH, QUERIES_PER_DEADLINE_UNIT,
 };
 pub use config::{ExchangeRateConfig, ReferenceConfig, ReferenceMode, TlsConfig};
 pub use error::ExchangeRateError;

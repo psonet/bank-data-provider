@@ -6,9 +6,10 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use bdp_integration::error::DomainError;
-use bdp_kv_store::KvStore;
+use bdp_kv_store::{CasOutcome, KvStore};
 use bdp_sync_commitment::SyncCommitmentStore;
 
+use crate::account_key::account_key_part;
 use crate::{deserialize, kv_to_domain, serialize};
 
 /// [`SyncCommitmentStore`] implementation backed by a [`KvStore`] namespace.
@@ -40,7 +41,7 @@ impl<S: KvStore, State> CommitmentStoreKv<S, State> {
     }
 
     fn key(consent_id: &str, account_id: &str, cursor: &str) -> Vec<u8> {
-        format!("{}:{}:{}", consent_id, account_id, cursor).into_bytes()
+        format!("{}:{}:{}", consent_id, account_key_part(account_id), cursor).into_bytes()
     }
 }
 
@@ -76,6 +77,39 @@ where
             .put(&key, &value)
             .await
             .map_err(|e| kv_to_domain(&e))
+    }
+
+    async fn version(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+    ) -> Result<Option<u64>, DomainError> {
+        let key = Self::key(consent_id, account_id, cursor);
+        let held = self
+            .store
+            .get_versioned(&key)
+            .await
+            .map_err(|e| kv_to_domain(&e))?;
+        Ok(held.map(|held| held.version))
+    }
+
+    async fn store_if_version(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+        state: &State,
+        expected: Option<u64>,
+    ) -> Result<bool, DomainError> {
+        let key = Self::key(consent_id, account_id, cursor);
+        let value = serialize(state)?;
+        let outcome = self
+            .store
+            .put_if_version(&key, expected, &value)
+            .await
+            .map_err(|e| kv_to_domain(&e))?;
+        Ok(matches!(outcome, CasOutcome::Stored { .. }))
     }
 }
 
@@ -114,6 +148,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(loaded, Some(data));
+    }
+
+    #[tokio::test]
+    async fn test_store_if_version_refuses_a_cursor_written_since_its_version_was_read() {
+        let store = make_store();
+        let (consent, account, cursor) = ("consent-1", "account-1", "cursor-1");
+
+        let absent = store.version(consent, account, cursor).await.unwrap();
+        assert_eq!(absent, None);
+        for (data, stored) in [(vec![1u8], true), (vec![2u8], false)] {
+            let wrote = store
+                .store_if_version(consent, account, cursor, &data, absent)
+                .await
+                .unwrap();
+            assert_eq!(wrote, stored);
+        }
+
+        let held = store.version(consent, account, cursor).await.unwrap();
+        for (data, stored) in [(vec![3u8], true), (vec![4u8], false)] {
+            let wrote = store
+                .store_if_version(consent, account, cursor, &data, held)
+                .await
+                .unwrap();
+            assert_eq!(wrote, stored);
+        }
+        let loaded = SyncCommitmentStore::load(&store, consent, account, cursor)
+            .await
+            .unwrap();
+        assert_eq!(loaded, Some(vec![3u8]));
     }
 
     #[tokio::test]

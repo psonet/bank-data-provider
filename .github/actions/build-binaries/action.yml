@@ -41,14 +41,14 @@ runs:
         token: ${{ inputs.token }}
 
     - name: Install zig
-      uses: mlugg/setup-zig@v1
+      uses: mlugg/setup-zig@53fc45b17fe98b52f92ee5ea08ff48a85a3e7eb7 # v1.2.2
       with:
         version: 0.13.0
 
     # IMPORTANT: cache step must come before any `cargo` command so that the
     # caches (registry, git, target/) are restored before the build starts.
     - name: Rust cache
-      uses: Swatinem/rust-cache@v2
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         shared-key: ${{ inputs.cache-key }}
         save-if: ${{ inputs.save-cache }}
@@ -58,11 +58,11 @@ runs:
     # cross-branch hits: two PRs touching the same crate share rustc output
     # even though their target/ caches are ref-scoped.
     - name: Install sccache
-      uses: Mozilla-Actions/sccache-action@v0.0.10
+      uses: Mozilla-Actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
 
     # The Rust build generates gRPC bindings from contracts on the Buf Schema
     # Registry: build scripts run `buf export`, so buf must be on PATH.
-    - uses: bufbuild/buf-action@v1
+    - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
       with:
         setup_only: true
 
@@ -83,7 +83,7 @@ runs:
         SCCACHE_GHA_ENABLED: ${{ inputs.save-cache }}
       run: |
         set -euo pipefail
-        cargo zigbuild --release --target x86_64-unknown-linux-musl \
+        cargo zigbuild --release --locked --target x86_64-unknown-linux-musl \
           --bin plaid-server \
           --bin yapily-server \
           --bin mock-server \
@@ -103,7 +103,7 @@ runs:
         SCCACHE_GHA_ENABLED: ${{ inputs.save-cache }}
       run: |
         set -euo pipefail
-        cargo zigbuild --release --target x86_64-unknown-linux-musl \
+        cargo zigbuild --release --locked --target x86_64-unknown-linux-musl \
           -p bdp-plaid  --bin plaid-server  --features devmode \
           -p bdp-yapily --bin yapily-server \
           -p bdp-teller --bin teller-server

@@ -18,7 +18,9 @@ pub use bdp_core::consent::RetentionConfig;
 // The `store { … }` and `commitment { … }` sections are the same for every
 // provider, and are defined with the store wiring they configure. See
 // `bdp_store::config`.
-pub use bdp_store::{CommitmentConfig, CommonConsentConfig, SqlStoreConfig, StoreConfig};
+pub use bdp_store::{
+    CommitmentConfig, CommonConsentConfig, ConnectionString, SqlStoreConfig, StoreConfig,
+};
 
 /// Root configuration wrapper.
 ///
@@ -56,7 +58,7 @@ pub struct MockConfig {
     ///
     /// ```hocon
     /// commitment {
-    ///     retention_days = 21
+    ///     retention_days = 60
     /// }
     /// ```
     #[serde(default)]
@@ -105,7 +107,7 @@ pub struct MockConfig {
 
     /// PostgreSQL connection string for generated bank data storage.
     #[serde(default = "default_bank_data_connection_string")]
-    pub bank_data_connection_string: String,
+    pub bank_data_connection_string: ConnectionString,
 
     /// SQL pool configuration for bank data store.
     #[serde(default)]
@@ -336,8 +338,8 @@ fn default_consent_address() -> String {
     "[::1]:8081".to_string()
 }
 
-fn default_bank_data_connection_string() -> String {
-    "postgresql://localhost:5432/mock_bank".to_string()
+fn default_bank_data_connection_string() -> ConnectionString {
+    "postgresql://localhost:5432/mock_bank".into()
 }
 
 fn default_generation_job_interval_secs() -> u64 {

@@ -10,9 +10,11 @@ use std::fmt::Debug;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
+use chrono::{DateTime, Utc};
+
 use bdp_core::consent::{ConsentRecord, ConsentRecordStatus, ConsentStore};
 use bdp_integration::error::DomainError;
-use bdp_kv_store::KvStore;
+use bdp_kv_store::{CasOutcome, KvStore};
 
 use crate::consent_codec;
 use crate::kv_to_domain;
@@ -75,6 +77,32 @@ impl<S: KvStore> ConsentStoreKv<S> {
     fn pending_key(installation_id: &str, institution_id: &str) -> Vec<u8> {
         format!("{}:{}", installation_id, institution_id).into_bytes()
     }
+
+    /// Keep the pending index in step with a record that moved from
+    /// `old_status` to `record`'s status.
+    async fn reindex_pending<D: Clone>(
+        &self,
+        old_status: ConsentRecordStatus,
+        record: &ConsentRecord<D>,
+    ) -> Result<(), DomainError> {
+        let idx_key = Self::pending_key(&record.installation_id, &record.institution_id);
+        if old_status == ConsentRecordStatus::AwaitingAuthorization
+            && record.status() != ConsentRecordStatus::AwaitingAuthorization
+        {
+            self.pending_index
+                .delete(&idx_key)
+                .await
+                .map_err(|e| kv_to_domain(&e))?;
+        } else if old_status != ConsentRecordStatus::AwaitingAuthorization
+            && record.status() == ConsentRecordStatus::AwaitingAuthorization
+        {
+            self.pending_index
+                .put(&idx_key, record.consent_id.as_bytes())
+                .await
+                .map_err(|e| kv_to_domain(&e))?;
+        }
+        Ok(())
+    }
 }
 
 impl<S, D> ConsentStore<D> for ConsentStoreKv<S>
@@ -132,8 +160,13 @@ where
                     .await
                     .map_err(|e| kv_to_domain(&e))?
                 {
-                    let record = deserialize_consent(&bytes)?;
-                    if record.status() == ConsentRecordStatus::AwaitingAuthorization {
+                    let record: ConsentRecord<D> = deserialize_consent(&bytes)?;
+                    // The key joins two free-form ids with `:`, so another pair can share it.
+                    if record.installation_id != installation_id
+                        || record.institution_id != institution_id
+                    {
+                        Ok(None)
+                    } else if record.status() == ConsentRecordStatus::AwaitingAuthorization {
                         Ok(Some(record))
                     } else {
                         // Stale index entry — clean up.
@@ -173,24 +206,41 @@ where
             .await
             .map_err(|e| kv_to_domain(&e))?;
 
-        let idx_key = Self::pending_key(&record.installation_id, &record.institution_id);
-        if old_record.status() == ConsentRecordStatus::AwaitingAuthorization
-            && record.status() != ConsentRecordStatus::AwaitingAuthorization
-        {
-            self.pending_index
-                .delete(&idx_key)
-                .await
-                .map_err(|e| kv_to_domain(&e))?;
-        } else if old_record.status() != ConsentRecordStatus::AwaitingAuthorization
-            && record.status() == ConsentRecordStatus::AwaitingAuthorization
-        {
-            self.pending_index
-                .put(&idx_key, record.consent_id.as_bytes())
-                .await
-                .map_err(|e| kv_to_domain(&e))?;
+        self.reindex_pending(old_record.status(), &record).await
+    }
+
+    async fn update_if_unchanged(
+        &self,
+        record: ConsentRecord<D>,
+        expected_updated_at: DateTime<Utc>,
+    ) -> Result<bool, DomainError> {
+        let key = record.consent_id.as_bytes();
+        let Some(current) = self
+            .records
+            .get_versioned(key)
+            .await
+            .map_err(|e| kv_to_domain(&e))?
+        else {
+            return Ok(false);
+        };
+        let old_record = deserialize_consent::<D>(&current.value)?;
+        if old_record.updated_at != expected_updated_at {
+            return Ok(false);
         }
 
-        Ok(())
+        let value = serialize_consent(&record)?;
+        match self
+            .records
+            .put_if_version(key, Some(current.version), &value)
+            .await
+            .map_err(|e| kv_to_domain(&e))?
+        {
+            CasOutcome::Stored { .. } => {}
+            CasOutcome::Conflict { .. } => return Ok(false),
+        }
+
+        self.reindex_pending(old_record.status(), &record).await?;
+        Ok(true)
     }
 
     async fn delete(&self, consent_id: &str) -> Result<(), DomainError> {
@@ -466,6 +516,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_find_pending_does_not_return_a_record_whose_key_collides() {
+        let store = make_store();
+        store
+            .save(make_record("c-1", "app:bank", "x"))
+            .await
+            .unwrap();
+
+        let found: Option<ConsentRecord<TestProviderData>> = store
+            .find_pending_by_installation_and_institution("app", "bank:x")
+            .await
+            .unwrap();
+        assert!(found.is_none());
+
+        let own: Option<ConsentRecord<TestProviderData>> = store
+            .find_pending_by_installation_and_institution("app:bank", "x")
+            .await
+            .unwrap();
+        assert_eq!(own.map(|r| r.consent_id).as_deref(), Some("c-1"));
+    }
+
+    #[tokio::test]
     async fn test_update() {
         let store = make_store();
         let record = make_record("c-1", "installation-1", "bank-1");
@@ -489,6 +560,77 @@ mod tests {
         let record = make_record("nonexistent", "installation-1", "bank-1");
         let result: Result<(), DomainError> = store.update(record).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_update_if_unchanged_applies_when_record_is_as_read() {
+        let store = make_store();
+        store
+            .save(make_record("c-1", "installation-1", "bank-1"))
+            .await
+            .unwrap();
+
+        let mut updated: ConsentRecord<TestProviderData> =
+            store.get_by_id("c-1").await.unwrap().unwrap();
+        let read_at = updated.updated_at;
+        updated.set_authorized(Utc::now(), Utc::now() + Duration::days(90));
+        assert!(store.update_if_unchanged(updated, read_at).await.unwrap());
+
+        let retrieved: ConsentRecord<TestProviderData> =
+            store.get_by_id("c-1").await.unwrap().unwrap();
+        assert_eq!(retrieved.status(), ConsentRecordStatus::Authorized);
+        let pending: Option<ConsentRecord<TestProviderData>> = store
+            .find_pending_by_installation_and_institution("installation-1", "bank-1")
+            .await
+            .unwrap();
+        assert!(pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_update_if_unchanged_refuses_a_record_written_since_it_was_read() {
+        let store = make_store();
+        store
+            .save(make_record("c-1", "installation-1", "bank-1"))
+            .await
+            .unwrap();
+
+        let mut stale: ConsentRecord<TestProviderData> =
+            store.get_by_id("c-1").await.unwrap().unwrap();
+        let read_at = stale.updated_at;
+
+        let mut revoked: ConsentRecord<TestProviderData> =
+            store.get_by_id("c-1").await.unwrap().unwrap();
+        revoked.set_revoked(read_at + Duration::seconds(1));
+        store.update(revoked).await.unwrap();
+
+        stale.set_authorized(Utc::now(), Utc::now() + Duration::days(90));
+        assert!(!store.update_if_unchanged(stale, read_at).await.unwrap());
+
+        let retrieved: ConsentRecord<TestProviderData> =
+            store.get_by_id("c-1").await.unwrap().unwrap();
+        assert_eq!(retrieved.status(), ConsentRecordStatus::Revoked);
+    }
+
+    #[tokio::test]
+    async fn test_update_if_unchanged_refuses_a_deleted_record() {
+        let store = make_store();
+        store
+            .save(make_record("c-1", "installation-1", "bank-1"))
+            .await
+            .unwrap();
+
+        let mut stale: ConsentRecord<TestProviderData> =
+            store.get_by_id("c-1").await.unwrap().unwrap();
+        let read_at = stale.updated_at;
+        ConsentStore::<TestProviderData>::delete(&store, "c-1")
+            .await
+            .unwrap();
+
+        stale.set_authorized(Utc::now(), Utc::now() + Duration::days(90));
+        assert!(!store.update_if_unchanged(stale, read_at).await.unwrap());
+        let retrieved: Option<ConsentRecord<TestProviderData>> =
+            store.get_by_id("c-1").await.unwrap();
+        assert!(retrieved.is_none());
     }
 
     #[tokio::test]

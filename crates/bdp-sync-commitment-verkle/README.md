@@ -77,7 +77,7 @@ so each leaf node has `nnz = 1` (~112 bytes).
 | 7,300 (~20 tx/day, 1 year) | ~2 MB |
 
 State is stored per cursor with a configurable retention period.
-With 21-day retention at ~1 tx/day (year-end): **~2.3 MB per account**.
+With 60-day retention at ~1 tx/day (year-end): **~6.6 MB per account**.
 
 ## Benchmarks
 

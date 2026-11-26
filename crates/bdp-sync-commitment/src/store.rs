@@ -49,6 +49,26 @@ pub trait SyncCommitmentStore<S>: Send + Sync {
         cursor: &str,
         state: &S,
     ) -> impl Future<Output = Result<(), DomainError>> + Send;
+
+    /// The version of the state held under `cursor`, `None` when there is
+    /// none, for [`store_if_version`](Self::store_if_version).
+    fn version(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+    ) -> impl Future<Output = Result<Option<u64>, DomainError>> + Send;
+
+    /// [`store`](Self::store), but only while the cursor is still at
+    /// `expected`. Returns `false`, having written nothing, otherwise.
+    fn store_if_version(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+        state: &S,
+        expected: Option<u64>,
+    ) -> impl Future<Output = Result<bool, DomainError>> + Send;
 }
 
 // ── Sync head (RFC-0012) ─────────────────────────────────────────────────

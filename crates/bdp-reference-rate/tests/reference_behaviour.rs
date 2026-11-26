@@ -720,3 +720,66 @@ async fn boot_refuses_refuse_mode_with_the_check_disabled() {
     .await
     .is_ok());
 }
+
+#[tokio::test]
+async fn a_bank_still_due_its_first_answer_is_pending_and_one_that_failed_is_unavailable() {
+    let world = world_with(&config(ReferenceMode::Warn), ecb(), fed());
+    let usd_cad = |world: &World| {
+        world.rates.check(
+            Currency::UsDollar,
+            Currency::CanadianDollar,
+            at(today()),
+            &rate(
+                Currency::CanadianDollar,
+                1,
+                350_000_000_000_000_000,
+                at(today()),
+            ),
+        )
+    };
+    assert_eq!(
+        usd_cad(&world),
+        ReferenceOutcome::Skipped(ReferenceSkip::Pending),
+        "nothing fetched yet"
+    );
+    world.fed.set_failing(true);
+    world.rates.warm_start().await;
+    assert_eq!(
+        usd_cad(&world),
+        ReferenceOutcome::Skipped(ReferenceSkip::Unavailable),
+        "the bank that could route it failed"
+    );
+}
+
+#[tokio::test]
+async fn a_bank_that_panics_counts_as_failed_in_the_warm_start_and_a_tick() {
+    let world = world_with(&config(ReferenceMode::Warn), ecb(), fed());
+    world.fed.set_panicking(true);
+    let outcomes = world.rates.warm_start().await;
+    assert_eq!(outcomes[1], bdp_reference_rate::FetchOutcome::Error);
+    assert_eq!(world.rates.rows_held("FED"), 0);
+    assert_eq!(
+        world.rates.rows_held("ECB"),
+        40 * 4,
+        "the other bank is unaffected"
+    );
+
+    world.clock.advance(1);
+    let outcomes = world.rates.tick().await;
+    assert_eq!(outcomes[1], bdp_reference_rate::FetchOutcome::Error);
+    assert!(matches!(
+        outcomes[0],
+        bdp_reference_rate::FetchOutcome::Ok { .. }
+    ));
+    assert_eq!(
+        world
+            .metrics
+            .exchange_rate_reference_fetches_total
+            .get_or_create(&SourceOutcomeLabel {
+                source: "FED".into(),
+                outcome: "error".into(),
+            })
+            .get(),
+        2
+    );
+}

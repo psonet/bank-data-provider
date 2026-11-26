@@ -1,8 +1,10 @@
 //! Client errors.
 //!
 //! Every variant here means the same thing to the sync pipeline: this page has no
-//! fingerprints. The distinctions exist for metrics and for telling an operator
-//! whether to look at the service, the network, or this code.
+//! fingerprints. [`FingerprintError::is_retryable`] decides whether the sync
+//! fails for a retry or serves the page without them; the other distinctions
+//! exist for metrics and for telling an operator whether to look at the
+//! service, the network, or this code.
 
 use thiserror::Error;
 
@@ -42,7 +44,7 @@ pub enum FingerprintError {
     },
 
     /// The service returned a gRPC error status.
-    #[error("fingerprint service returned {code}: {message}")]
+    #[error("fingerprint service returned {code}: {}", service_text(.message))]
     Status {
         /// The gRPC status code, as a stable label.
         code: &'static str,
@@ -51,17 +53,22 @@ pub enum FingerprintError {
     },
 
     /// The response omitted a record that was requested.
-    #[error("fingerprint service response is missing item {item_id:?}")]
+    #[error("fingerprint service response is missing request item {index} of {of}")]
     MissingResult {
-        /// The record with no result.
-        item_id: String,
+        /// The record's position among the request's items; its id is the
+        /// provider's transaction id, which stays out of logs.
+        index: usize,
+        /// How many items the request carried.
+        of: usize,
     },
 
     /// A returned fingerprint was not a 32-byte field element.
-    #[error("fingerprint for item {item_id:?} is {len} bytes, expected 32")]
+    #[error("fingerprint for request item {index} of {of} is {len} bytes, expected 32")]
     MalformedFingerprint {
-        /// The record whose fingerprint was malformed.
-        item_id: String,
+        /// The record's position among the request's items.
+        index: usize,
+        /// How many items the request carried.
+        of: usize,
         /// The length actually received.
         len: usize,
     },
@@ -75,7 +82,7 @@ pub enum FingerprintError {
     /// was. It carries no request bytes — a key and an address are public and
     /// a signature travelled on the wire, but none belongs in a log line this
     /// deployment writes.
-    #[error("fingerprint service rejected the enclave: {reason}")]
+    #[error("fingerprint service rejected the enclave: {}", service_text(.reason))]
     EnclaveRejected {
         /// Why the service refused the identity, in its own terms.
         reason: String,
@@ -86,14 +93,35 @@ pub enum FingerprintError {
     /// match the claim pool the service finalized for the context, the same
     /// `seal_id` was already proposed with other contents or by another
     /// attester, or settlement has already chosen another attempt.
-    #[error("fingerprint service refused the seal: {reason}")]
+    #[error("fingerprint service refused the seal: {}", service_text(.reason))]
     SealRejected {
         /// Why the service refused the batch, in its own terms.
         reason: String,
     },
 }
 
+/// Longest service-supplied text an error repeats, in characters.
+const MAX_SERVICE_TEXT: usize = 512;
+
+/// `text` cut to [`MAX_SERVICE_TEXT`] and Debug-escaped, so what the service
+/// says can neither flood a log line nor forge one with a line break.
+fn service_text(text: &str) -> String {
+    let cut: String = text.chars().take(MAX_SERVICE_TEXT).collect();
+    format!("{cut:?}")
+}
+
 impl FingerprintError {
+    /// The position among the request's items of the record this error is
+    /// about, if it is about one.
+    pub fn request_item(&self) -> Option<usize> {
+        match self {
+            Self::MissingResult { index, .. } | Self::MalformedFingerprint { index, .. } => {
+                Some(*index)
+            }
+            _ => None,
+        }
+    }
+
     /// A short stable label, for metric dimensions.
     pub fn label(&self) -> &'static str {
         match self {
@@ -130,7 +158,11 @@ impl FingerprintError {
     /// That is the case this default exists for.
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Timeout { .. } => true,
+            // A result left out or cut short may be a service that broke
+            // mid-answer; served, the page would lose every record on it.
+            Self::Timeout { .. }
+            | Self::MissingResult { .. }
+            | Self::MalformedFingerprint { .. } => true,
             // The service considered the request and refused it on its merits.
             // An identical request gets an identical answer, so repeating it
             // only spends the caller's retry budget.
@@ -145,9 +177,8 @@ impl FingerprintError {
                     | "unimplemented"
                     | "unauthenticated"
             ),
-            // A malformed or incomplete response is a bug on one side or the
-            // other and will not fix itself. Neither does a TLS configuration
-            // the deployment got wrong.
+            // A TLS configuration the deployment got wrong will not fix
+            // itself.
             //
             // A refused seal is the service's considered answer about a batch
             // it holds and this one does not: the same proposal proposed again
@@ -155,10 +186,53 @@ impl FingerprintError {
             // the batch, not by waiting.
             Self::TlsSettingsWithoutTls
             | Self::Tls { .. }
-            | Self::MissingResult { .. }
-            | Self::MalformedFingerprint { .. }
             | Self::EnclaveRejected { .. }
             | Self::SealRejected { .. } => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_text_is_escaped_and_bounded() {
+        let forged = FingerprintError::Status {
+            code: "internal",
+            message: "boom\nWARN forged entry".into(),
+        };
+        assert_eq!(
+            forged.to_string(),
+            r#"fingerprint service returned internal: "boom\nWARN forged entry""#
+        );
+
+        let flood = FingerprintError::SealRejected {
+            reason: "x".repeat(600),
+        };
+        assert_eq!(
+            flood.to_string(),
+            format!(
+                "fingerprint service refused the seal: \"{}\"",
+                "x".repeat(512)
+            )
+        );
+    }
+
+    #[test]
+    fn a_record_is_named_by_its_place_in_the_request() {
+        assert_eq!(
+            FingerprintError::MissingResult { index: 3, of: 5 }.to_string(),
+            "fingerprint service response is missing request item 3 of 5"
+        );
+        assert_eq!(
+            FingerprintError::MalformedFingerprint {
+                index: 3,
+                of: 5,
+                len: 31
+            }
+            .to_string(),
+            "fingerprint for request item 3 of 5 is 31 bytes, expected 32"
+        );
     }
 }

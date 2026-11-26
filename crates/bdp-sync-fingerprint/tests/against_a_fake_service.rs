@@ -35,7 +35,7 @@ use bdp_fingerprint::net::pso::transaction_fingerprinting::fingerprint::v2::{
     FingerprintServiceServer, GetEpochRequest, GetEpochResponse, GetSealedBatchRequest,
     GetSealedBatchResponse, SealBatchRequest, SealBatchResponse, SealState,
 };
-use bdp_fingerprint::{FingerprintClient, FingerprintConfig, RecordFingerprint};
+use bdp_fingerprint::{FingerprintClient, FingerprintConfig, RecordFingerprint, UnsignedClaimPage};
 use bdp_integration::error::DomainError;
 use bdp_integration::transaction::{After, Transaction, TransactionChange, TransactionStatus};
 use bdp_integration::types::{Currency, Money};
@@ -46,10 +46,10 @@ use bdp_metrics::{Metrics, OutcomeLabel};
 use bdp_seal_codec::request::{ClaimPageFields, ClaimPageItem, SealRequestFields};
 use bdp_sync_commitment::{BatchCommitment, CommitmentChange, CommitmentProof};
 use bdp_sync_exchange_rate::{
-    ConvertedChange, HasRecord, NotConverted, Quoted, ReferenceSkip, Settlement,
+    ConvertedChange, HasRecord, HasSettlement, NotConverted, Quoted, ReferenceSkip, Settlement,
 };
 use bdp_sync_fingerprint::{
-    FingerprintBatchInfo, FingerprintSealer, NotFingerprinted, TransactionSyncFingerprinter,
+    claim, FingerprintBatchInfo, FingerprintSealer, NotFingerprinted, TransactionSyncFingerprinter,
 };
 use bdp_sync_prover::fold::FoldAccumulator;
 use bdp_sync_prover::request_signer::test_util::registered_signer;
@@ -157,6 +157,12 @@ struct FakeFs {
     /// Item ids whose key epoch the service refuses, and how (RFC-0019): the
     /// page's other items are claimed as usual.
     refused_items: HashMap<String, ClaimRefusal>,
+    /// Item ids the service leaves out of its answer.
+    omitted: HashSet<String>,
+    /// How many more answers leave `omitted` out; after that they are whole.
+    incomplete_answers: Arc<AtomicU32>,
+    /// Item ids the service answers with a 31-byte fingerprint.
+    truncated: HashSet<String>,
     /// A fingerprint the service records as this cursor's that the caller
     /// never saw — a divergence between the two views of the batch.
     phantom_claim: Option<[u8; 32]>,
@@ -186,6 +192,9 @@ impl Default for FakeFs {
             pool: Arc::default(),
             late_items: HashSet::new(),
             refused_items: HashMap::new(),
+            omitted: HashSet::new(),
+            incomplete_answers: Arc::new(AtomicU32::new(u32::MAX)),
+            truncated: HashSet::new(),
             phantom_claim: None,
             sealed: Arc::default(),
             proposals: Arc::default(),
@@ -229,6 +238,24 @@ impl FakeFs {
     /// Answer the next `n` proposals `UNAVAILABLE`.
     fn with_unavailable(self, n: u32) -> Self {
         self.unavailable.store(n, Ordering::SeqCst);
+        self
+    }
+
+    /// Leave `id` out of every answer.
+    fn omitting(mut self, id: &str) -> Self {
+        self.omitted.insert(id.to_string());
+        self
+    }
+
+    /// Leave `id` out of the first answer only.
+    fn omitting_once(self, id: &str) -> Self {
+        self.incomplete_answers.store(1, Ordering::SeqCst);
+        self.omitting(id)
+    }
+
+    /// Answer `id` with a fingerprint one byte short.
+    fn truncating(mut self, id: &str) -> Self {
+        self.truncated.insert(id.to_string());
         self
     }
 
@@ -447,9 +474,16 @@ impl FingerprintService for FakeFs {
         .signing_message();
         self.authenticate(&message, &attester, &req.enclave_pk, &req.page_sig)?;
 
+        // Calls arrive one at a time, so the read and the decrement need not
+        // be one atomic step.
+        let incomplete = self.incomplete_answers.load(Ordering::SeqCst) > 0;
+        if incomplete {
+            self.incomplete_answers.fetch_sub(1, Ordering::SeqCst);
+        }
         let results: Vec<ItemFingerprint> = req
             .transaction_batch
             .iter()
+            .filter(|item| !incomplete || !self.omitted.contains(item.item_id.as_str()))
             .map(|item| {
                 // A fingerprint that is distinct per item and reproducible here.
                 let mut f = [0u8; 32];
@@ -467,10 +501,15 @@ impl FingerprintService for FakeFs {
                         refusal: *refusal,
                     };
                 }
+                let len = if self.truncated.contains(item.item_id.as_str()) {
+                    31
+                } else {
+                    32
+                };
                 ItemFingerprint {
                     item_id: item.item_id.clone(),
                     fingerprint: Some(Fingerprint {
-                        fingerprint: f.to_vec().into(),
+                        fingerprint: f[..len].to_vec().into(),
                         compact_fingerprint: Default::default(),
                         _unknown_fields: Default::default(),
                     }),
@@ -719,7 +758,7 @@ async fn serve_with_timeout(fake: FakeFs, timeout_secs: u64) -> FingerprintClien
     });
 
     FingerprintClient::new(&FingerprintConfig {
-        timeout_secs,
+        timeout_secs: std::num::NonZeroU64::new(timeout_secs).expect("a non-zero deadline"),
         ..FingerprintConfig::new(format!("127.0.0.1:{port}")).expect("valid endpoint")
     })
     .expect("plaintext needs no TLS setup")
@@ -871,6 +910,122 @@ async fn run_against(
 }
 
 // ── tests ───────────────────────────────────────────────────────────────
+
+/// A record the stage filters out is not in the request, so an error names a
+/// record by its place among the request's items, not on the page.
+#[tokio::test]
+async fn a_missing_result_names_the_request_item() {
+    let income = TransactionChange::Added(Transaction::new(
+        "t2".to_string(),
+        "dbc:GB:NWBK".to_string(),
+        Money::new(Currency::Euro, 5, 0).expect("valid money"),
+        None,
+        Some(Utc::now() - Duration::days(2)),
+        "a refund".to_string(),
+        TransactionStatus::TransactionStatusPosted,
+        false,
+        false,
+    ));
+    let page: Vec<_> = vec![spending("t1"), income, spending("t3")]
+        .into_iter()
+        .map(settled_as_is)
+        .collect();
+    let now = Utc::now();
+    let items: Vec<_> = page
+        .iter()
+        .filter_map(|change| claim::request_for(change.record(), change.settlement(), now).ok())
+        .map(|request| request.item)
+        .collect();
+    assert_eq!(items.len(), 2, "the income record is filtered out");
+
+    let client = serve(FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST).omitting("t3")).await;
+    let signer = signer(&enclave());
+    let page = UnsignedClaimPage::new(&[7u8; 32], &signer.attester(), &signer.enclave_pk(), &items);
+    let signature = signer
+        .sign_claim_page(&page.signing_body())
+        .expect("a registered signer signs");
+    let err = client
+        .compute_batch(page.signed(&signature.signature))
+        .await
+        .expect_err("t3 has no result");
+
+    assert_eq!(err.request_item(), Some(1));
+    assert_eq!(
+        err.to_string(),
+        "fingerprint service response is missing request item 1 of 2"
+    );
+}
+
+/// An answer that left a record out is asked again within the request, and
+/// the page is served from the complete answer that follows.
+#[tokio::test]
+async fn an_incomplete_answer_followed_by_a_complete_one_serves_the_page() {
+    let fake = FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST).omitting_once("t2");
+    let client = Arc::new(serve(fake.clone()).await);
+    let inner = Arc::new(MockInner::with_pages(vec![vec![
+        spending("t1"),
+        spending("t2"),
+    ]]));
+    let stage = TransactionSyncFingerprinter::new(
+        inner,
+        client,
+        signer(&enclave()),
+        Arc::new(Metrics::new()),
+    );
+
+    let batch = stage
+        .load_changes("consent-1", "account-1", "token", options())
+        .await
+        .expect("served from the second answer");
+
+    assert!(batch.changes.iter().all(|c| c.claim.is_ok()));
+    assert_eq!(
+        fake.seen.lock().expect("lock poisoned").len(),
+        2,
+        "asked, then once more"
+    );
+}
+
+/// One record left out of the answer, or answered with a fingerprint of the
+/// wrong length, fails the request for a retry: served, the page would carry
+/// no fingerprint for any of its records, and none could be claimed again.
+#[tokio::test]
+async fn an_incomplete_answer_fails_the_request_rather_than_the_page() {
+    for (fake, says) in [
+        (
+            FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST).omitting("t2"),
+            "missing request item 1 of 2",
+        ),
+        (
+            FakeFs::new(DedupStatus::DEDUP_STATUS_FIRST).truncating("t2"),
+            "31 bytes, expected 32",
+        ),
+    ] {
+        let client = Arc::new(serve(fake.clone()).await);
+        let inner = Arc::new(MockInner::with_pages(vec![vec![
+            spending("t1"),
+            spending("t2"),
+        ]]));
+        let stage = TransactionSyncFingerprinter::new(
+            inner,
+            client,
+            signer(&enclave()),
+            Arc::new(Metrics::new()),
+        );
+        let result = stage
+            .load_changes("consent-1", "account-1", "token", options())
+            .await;
+        let Err(DomainError::TemporarilyUnavailable { message }) = result else {
+            panic!("expected TemporarilyUnavailable, got {:?}", result.err())
+        };
+        assert!(message.contains(says), "{message}");
+        assert_eq!(
+            fake.seen.lock().expect("lock poisoned").len(),
+            3,
+            "asked, then twice more"
+        );
+    }
+}
 
 #[tokio::test]
 async fn a_record_this_batch_won_arrives_with_its_fingerprint() {

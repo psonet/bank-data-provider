@@ -71,16 +71,24 @@ impl From<&ReferenceConfig> for Policy {
 }
 
 /// Why a record has no reference. The variants mirror the wire enum
-/// `ReferenceSkipReason`.
+/// `ReferenceSkipReason`, except [`Pending`](Self::Pending) and
+/// [`Inconsistent`](Self::Inconsistent), which travel as `UNAVAILABLE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReferenceSkip {
     /// The check is off in this deployment.
     Disabled,
     /// No route within `max_route_len` on that day.
     NoRoute,
-    /// No route on the rows held, and a source that has not answered a
-    /// fetch with its certificate yet could still supply one.
+    /// No route on the rows held, and a source whose fetch failed could
+    /// have supplied one.
     Unavailable,
+    /// No route on the rows held, and a source whose first fetch is still
+    /// due could supply one: the only skip a later attempt can turn into a
+    /// reference.
+    Pending,
+    /// The rows held contradict the route found over them (a hop through a
+    /// source not configured, or a row held without its chain): a bug.
+    Inconsistent,
     /// The record is already in the settlement currency; rate one, nothing
     /// to check.
     SameCurrency,
@@ -95,6 +103,8 @@ impl ReferenceSkip {
             Self::Disabled => "disabled",
             Self::NoRoute => "no_route",
             Self::Unavailable => "unavailable",
+            Self::Pending => "pending",
+            Self::Inconsistent => "inconsistent",
             Self::SameCurrency => "same_currency",
             Self::OutsideWindow => "outside_window",
         }
@@ -477,7 +487,8 @@ impl<S: EvidencedSource + 'static> ReferenceRates<S> {
 
     /// One fetch from source `index` over `range`, through the back-fill
     /// driver, bounded by [`FETCH_TIMEOUT`]; its rows are absorbed with the
-    /// chain they came under, and the chain is kept for retrieval.
+    /// chain they came under, and the chain is kept for retrieval. A source
+    /// that panics counts as failed, so one bank cannot take the others down.
     async fn fetch(&self, index: usize, range: DateRange, today: NaiveDate) -> FetchOutcome {
         let source = &self.sources[index];
         let key = &self.keys[index];
@@ -486,11 +497,15 @@ impl<S: EvidencedSource + 'static> ReferenceRates<S> {
             today: Some(today),
             ..BackfillOptions::default()
         };
-        let fetched = tokio::time::timeout(FETCH_TIMEOUT, source.fetch(range, options)).await;
+        let fetched = tokio::time::timeout(
+            FETCH_TIMEOUT,
+            AssertUnwindSafe(source.fetch(range, options)).catch_unwind(),
+        )
+        .await;
         let outcome = match fetched {
-            Ok(Ok(Fetched { rows, evidence })) => {
+            Ok(Ok(Ok(Fetched { rows, evidence }))) => {
                 let received = rows.len();
-                let added = self.write_state().absorb(index, rows, &evidence);
+                let added = self.write_state().absorb(index, rows, range, &evidence);
                 self.keep_chain(index, &evidence).await;
                 debug!(
                     source = %key,
@@ -503,7 +518,8 @@ impl<S: EvidencedSource + 'static> ReferenceRates<S> {
                 );
                 FetchOutcome::Ok { added }
             }
-            Ok(Err(e)) => {
+            Ok(Ok(Err(e))) => {
+                self.write_state().mark_failed(index);
                 warn!(
                     source = %key,
                     from = %range.after,
@@ -513,7 +529,18 @@ impl<S: EvidencedSource + 'static> ReferenceRates<S> {
                 );
                 FetchOutcome::Error
             }
+            Ok(Err(_panic)) => {
+                self.write_state().mark_failed(index);
+                error!(
+                    source = %key,
+                    from = %range.after,
+                    to = %range.upto,
+                    "reference source fetch panicked; it yields no reference until a refresh succeeds",
+                );
+                FetchOutcome::Error
+            }
             Err(_) => {
+                self.write_state().mark_failed(index);
                 warn!(
                     source = %key,
                     from = %range.after,
@@ -626,26 +653,34 @@ impl<S: EvidencedSource + 'static> ReferenceRates<S> {
             usize::try_from(self.policy.max_route_len).unwrap_or(usize::MAX),
         );
         let Some(route) = route else {
-            // A bank that has not answered yet can only make a route
-            // exist if one could run through it. Its rows are unknown, but
-            // every row a source publishes touches its home currency, so
-            // the most it can add is an edge from that currency to any
-            // other: if even those edges leave the pair unreachable within
-            // the bound, the bank would not have helped.
-            let pending: Vec<CbrCurrency> = self
-                .read_state()
-                .unanswered()
-                .into_iter()
-                .map(|i| self.sources[i].info().home_currency)
-                .collect();
-            let reachable = reachable_through_pending(
-                &snapshot,
-                &pending,
-                CbrCurrency::Iso(source),
-                CbrCurrency::Iso(quote),
-                usize::try_from(self.policy.max_route_len).unwrap_or(usize::MAX),
-            );
-            return self.skip(if reachable {
+            // A bank that has not answered can only make a route exist if
+            // one could run through it. Its rows are unknown, but every row a
+            // source publishes touches its home currency, so the most it can
+            // add is an edge from that currency to any other: if even those
+            // edges leave the pair unreachable within the bound, the bank
+            // would not have helped.
+            let homes = |indices: Vec<usize>| -> Vec<CbrCurrency> {
+                indices
+                    .into_iter()
+                    .map(|i| self.sources[i].info().home_currency)
+                    .collect()
+            };
+            let (pending, unanswered) = {
+                let state = self.read_state();
+                (homes(state.pending()), homes(state.unanswered()))
+            };
+            let reachable_through = |banks: &[CbrCurrency]| {
+                reachable_through_pending(
+                    &snapshot,
+                    banks,
+                    CbrCurrency::Iso(source),
+                    CbrCurrency::Iso(quote),
+                    usize::try_from(self.policy.max_route_len).unwrap_or(usize::MAX),
+                )
+            };
+            return self.skip(if reachable_through(&pending) {
+                ReferenceSkip::Pending
+            } else if reachable_through(&unanswered) {
                 ReferenceSkip::Unavailable
             } else {
                 ReferenceSkip::NoRoute
@@ -657,13 +692,13 @@ impl<S: EvidencedSource + 'static> ReferenceRates<S> {
         let mut age_days = 0u64;
         for hop in route.hops() {
             let Some(&index) = self.index.get(&hop.source) else {
-                return self.skip(ReferenceSkip::Unavailable);
+                return self.skip(ReferenceSkip::Inconsistent);
             };
             // The chain comes from the snapshot the route was found in:
             // the one the hop's row was fetched under, never a later one.
             let Some(observation) = snapshot.evidence.get(&(index, hop.rate.date)) else {
-                debug!(source = %hop.source, value_date = %hop.rate.date, "reference row held without its certificate chain; unavailable");
-                return self.skip(ReferenceSkip::Unavailable);
+                warn!(source = %hop.source, value_date = %hop.rate.date, "reference row held without its certificate chain");
+                return self.skip(ReferenceSkip::Inconsistent);
             };
             let (Some(base), Some(quote_code)) = (hop.rate.base.iso(), hop.rate.quote.iso()) else {
                 return self.skip(ReferenceSkip::NoRoute);

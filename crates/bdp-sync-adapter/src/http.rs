@@ -1,10 +1,22 @@
-//! HTTP concerns shared by the upstream provider clients: retry with
-//! exponential backoff, and upstream CA pinning (RFC-0016).
+//! HTTP concerns shared by the upstream provider clients: timeouts and
+//! redirects, retry with exponential backoff, and upstream CA pinning (RFC-0016).
 
 use std::future::Future;
 use std::time::Duration;
 
 use tracing::warn;
+
+/// Time allowed to establish a connection to an upstream.
+pub const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The builder every upstream client starts from: bounded in time, body included,
+/// and following no redirects, so credential headers never reach another host.
+pub fn upstream_client_builder(request_timeout: Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+        .timeout(request_timeout)
+        .redirect(reqwest::redirect::Policy::none())
+}
 
 /// Trust only the CA certificates in `pem` for the upstream (RFC-0016):
 /// the platform root store is not consulted. The server discloses the
@@ -89,6 +101,17 @@ mod tests {
         initial_backoff: Duration::from_millis(1),
         max_backoff: Duration::from_millis(2),
     };
+
+    #[test]
+    fn upstream_client_builder_bounds_time_and_follows_no_redirects() {
+        let builder = format!("{:?}", upstream_client_builder(Duration::from_secs(90)));
+        assert!(builder.contains("connect_timeout: 5s"), "{builder}");
+        assert!(builder.contains("timeout: 90s"), "{builder}");
+        assert!(
+            builder.contains("redirect_policy: Policy(None)"),
+            "{builder}"
+        );
+    }
 
     #[tokio::test]
     async fn retries_until_done_then_returns_the_value() {

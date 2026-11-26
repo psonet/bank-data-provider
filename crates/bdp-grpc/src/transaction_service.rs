@@ -305,7 +305,9 @@ fn reference_skip_reason_to_proto(reason: Option<ReferenceSkip>) -> ProtoReferen
         None => P::REFERENCE_SKIP_REASON_UNSPECIFIED,
         Some(ReferenceSkip::Disabled) => P::REFERENCE_SKIP_REASON_DISABLED,
         Some(ReferenceSkip::NoRoute) => P::REFERENCE_SKIP_REASON_NO_ROUTE,
-        Some(ReferenceSkip::Unavailable) => P::REFERENCE_SKIP_REASON_UNAVAILABLE,
+        Some(ReferenceSkip::Unavailable | ReferenceSkip::Pending | ReferenceSkip::Inconsistent) => {
+            P::REFERENCE_SKIP_REASON_UNAVAILABLE
+        }
         Some(ReferenceSkip::SameCurrency) => P::REFERENCE_SKIP_REASON_SAME_CURRENCY,
         Some(ReferenceSkip::OutsideWindow) => P::REFERENCE_SKIP_REASON_OUTSIDE_WINDOW,
     }
@@ -437,17 +439,13 @@ where
 
         let consent_id: &str = req.consent_id.as_ref();
         let account_id: &str = req.account_id.as_ref();
-        info!(consent_id, account_id, "gRPC ListTransactions");
-
         if self.quarantine.is_quarantined() {
             return Err(quarantined());
         }
 
-        if consent_id.is_empty() || account_id.is_empty() {
-            return Err(error::invalid_request(
-                "consent_id and account_id are required",
-            ));
-        }
+        error::require_consent_id(consent_id)?;
+        error::require_account_id(account_id)?;
+        info!(consent_id, account_id, "gRPC ListTransactions");
 
         if req.end_timestamp.is_none() {
             return Err(error::invalid_request("end_timestamp is required"));
@@ -504,6 +502,7 @@ where
 
         let mut change_rx = load.changes;
         let completion = load.completion;
+        let (consent_id, account_id) = (consent_id.to_string(), account_id.to_string());
 
         let (stream_tx, stream_rx) =
             mpsc::channel::<Result<ListTransactionsResponseItem, Status>>(16);
@@ -831,11 +830,13 @@ where
                     let _ = stream_tx.send(Ok(item)).await;
                 }
                 Ok(Err(e)) => {
+                    warn!(%consent_id, %account_id, error = %e, "ListTransactions failed mid-stream");
                     let _ = stream_tx.send(Err(error::domain_error_to_status(e))).await;
                 }
                 Err(e) => {
+                    warn!(%consent_id, %account_id, error = %e, "ListTransactions pipeline task panicked");
                     let _ = stream_tx
-                        .send(Err(error::internal_error(format!("Task panicked: {}", e))))
+                        .send(Err(error::internal_error("Internal error")))
                         .await;
                 }
             }
@@ -852,7 +853,6 @@ where
 
         let consent_id: &str = req.consent_id.as_ref();
         let account_id: &str = req.account_id.as_ref();
-        info!(consent_id, account_id, "gRPC ListRawTransactions");
 
         // The read touches no state the quarantine protects, but a
         // quarantined instance reports this service NOT_SERVING, and serving
@@ -861,11 +861,9 @@ where
             return Err(quarantined());
         }
 
-        if consent_id.is_empty() || account_id.is_empty() {
-            return Err(error::invalid_request(
-                "consent_id and account_id are required",
-            ));
-        }
+        error::require_consent_id(consent_id)?;
+        error::require_account_id(account_id)?;
+        info!(consent_id, account_id, "gRPC ListRawTransactions");
 
         let start_timestamp = required_timestamp("start_timestamp", req.start_timestamp)?;
         let end_timestamp = required_timestamp("end_timestamp", req.end_timestamp)?;
@@ -886,6 +884,7 @@ where
 
         let mut records = read.records;
         let completion = read.completion;
+        let (consent_id, account_id) = (consent_id.to_string(), account_id.to_string());
 
         let (stream_tx, stream_rx) = mpsc::channel::<Result<ProtoRawTransaction, Status>>(16);
 
@@ -906,11 +905,13 @@ where
             match completion.await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
+                    warn!(%consent_id, %account_id, error = %e, "ListRawTransactions failed mid-stream");
                     let _ = stream_tx.send(Err(error::domain_error_to_status(e))).await;
                 }
                 Err(e) => {
+                    warn!(%consent_id, %account_id, error = %e, "ListRawTransactions task panicked");
                     let _ = stream_tx
-                        .send(Err(error::internal_error(format!("Task panicked: {}", e))))
+                        .send(Err(error::internal_error("Internal error")))
                         .await;
                 }
             }

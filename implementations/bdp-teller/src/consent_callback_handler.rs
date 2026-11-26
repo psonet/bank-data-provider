@@ -25,12 +25,15 @@ use volo_http::server::route::{get, post, Router};
 use volo_http::server::IntoResponse;
 use volo_http::utils::Extension;
 
-use bdp_core::consent::{ConsentErrorCode, ConsentRecordStatus};
+use bdp_core::consent::{
+    changed_consent_error, record_status_to_domain, ConsentErrorCode, ConsentRecordStatus,
+};
 use bdp_core::integration::error::DomainError;
 use bdp_core::integration::redirect::build_client_redirect;
 use bdp_core::ConsentStore;
+use bdp_metrics::http_limits::{with_request_limits, CALLBACK_BODY_LIMIT};
 
-use crate::client::TellerClient;
+use crate::client::{TellerClient, TellerError};
 use crate::integration::{accounts_with_ach_routing, TellerProviderData};
 
 /// HTML page template embedded at compile time.
@@ -61,6 +64,8 @@ impl<S> TellerConnectHandler<S>
 where
     S: ConsentStore<TellerProviderData>,
 {
+    /// Fails outside `sandbox` without a `token_signing_key`: the callback would
+    /// then accept any working Teller token for any pending consent id.
     pub fn new(
         store: Arc<S>,
         client: Arc<TellerClient>,
@@ -69,8 +74,13 @@ where
         products: &[String],
         token_signing_key: Option<VerifyingKey>,
         consent_expiry_secs: u64,
-    ) -> Self {
-        Self {
+    ) -> anyhow::Result<Self> {
+        if token_signing_key.is_none() && environment != "sandbox" {
+            anyhow::bail!(
+                "a Teller token signing key is required when environment is '{environment}'"
+            );
+        }
+        Ok(Self {
             store,
             client,
             application_id,
@@ -78,13 +88,13 @@ where
             products_csv: products.join(","),
             token_signing_key,
             consent_expiry_secs,
-        }
+        })
     }
 
     /// Look up the consent's nonce and institution and render the Connect page
     /// for it. Serves the page with empty values if the consent is missing
     /// (the widget then shows its picker and the callback will reject it).
-    async fn connect_page(&self, consent_id: &str) -> String {
+    async fn connect_page(&self, consent_id: &str, csp_nonce: &str) -> String {
         let (nonce, institution) = match self.store.get_by_id(consent_id).await {
             Ok(Some(record)) => (
                 record.provider_data.nonce.unwrap_or_default(),
@@ -92,14 +102,21 @@ where
             ),
             _ => (String::new(), String::new()),
         };
-        self.render_page(consent_id, &nonce, &institution)
+        self.render_page(consent_id, &nonce, &institution, csp_nonce)
     }
 
     /// Render the Connect page with the widget configured for this consent.
     /// `nonce` is bound into the enrollment signature and echoed back by the
     /// page so the callback can verify it. `institution` preselects the bank
-    /// in Teller Connect, skipping its institution picker.
-    fn render_page(&self, consent_id: &str, nonce: &str, institution: &str) -> String {
+    /// in Teller Connect, skipping its institution picker. `csp_nonce` admits
+    /// the page's inline script and style under [`connect_page_csp`].
+    fn render_page(
+        &self,
+        consent_id: &str,
+        nonce: &str,
+        institution: &str,
+        csp_nonce: &str,
+    ) -> String {
         CONNECT_PAGE_TEMPLATE
             .replace("{application_id}", &html_escape(&self.application_id))
             .replace("{environment}", &html_escape(&self.environment))
@@ -107,13 +124,15 @@ where
             .replace("{consent_id}", &html_escape(consent_id))
             .replace("{nonce}", &html_escape(nonce))
             .replace("{institution}", &html_escape(institution))
+            .replace("{csp_nonce}", &html_escape(csp_nonce))
     }
 
     /// Ingest the enrollment access token and finalize the consent.
     ///
     /// Returns the URL to redirect the user's browser to (the client app's
     /// redirect with the standard `consentId`/`installationId`/`success`
-    /// params), or a [`DomainError`] when the consent cannot be resolved.
+    /// params), or a [`DomainError`] when the consent cannot be resolved or the
+    /// callback does not carry a verified, working Teller access token.
     async fn process_callback(
         &self,
         consent_id: &str,
@@ -143,9 +162,19 @@ where
         if record.status() != ConsentRecordStatus::AwaitingAuthorization {
             return Err(DomainError::InvalidConsentStatus {
                 consent_id: consent_id.to_string(),
-                status: bdp_core::consent::ConsentStatus::Pending,
+                status: record_status_to_domain(&record.status()),
             });
         }
+
+        // Built before any Teller call, so a refused stored redirect URL leaves
+        // the consent pending and no enrollment behind.
+        let success_redirect = build_client_redirect(
+            record.redirect_url.as_str(),
+            consent_id,
+            &record.installation_id,
+            true,
+            None,
+        )?;
 
         // When a Token Signing Key is configured, cryptographically verify the
         // enrollment signature before trusting the access token. This binds the
@@ -153,13 +182,8 @@ where
         // callback POSTs. Done before any API call so a forgery costs nothing.
         if let Some(ref key) = self.token_signing_key {
             let (Some(uid), Some(eid)) = (user_id.as_deref(), enrollment_id.as_deref()) else {
-                return self
-                    .mark_error(
-                        record,
-                        ConsentErrorCode::ProviderError,
-                        "missing user_id/enrollment_id for signature verification".to_string(),
-                    )
-                    .await;
+                warn!(%consent_id, "Teller callback: missing user_id/enrollment_id for signature verification");
+                return Err(callback_rejected());
             };
             let nonce = record.provider_data.nonce.clone().unwrap_or_default();
             if !verify_enrollment_signature(
@@ -172,13 +196,7 @@ where
                 &signatures,
             ) {
                 warn!(%consent_id, "Teller callback: enrollment signature verification failed");
-                return self
-                    .mark_error(
-                        record,
-                        ConsentErrorCode::ProviderError,
-                        "enrollment signature verification failed".to_string(),
-                    )
-                    .await;
+                return Err(callback_rejected());
             }
             info!(%consent_id, "Teller enrollment signature verified");
         }
@@ -187,15 +205,20 @@ where
         // the institution the user actually selected in Teller Connect.
         let accounts = match self.client.list_accounts(&access_token).await {
             Ok(accounts) => accounts,
+            Err(
+                e @ TellerError::Api {
+                    http_status: 401 | 403,
+                    ..
+                },
+            ) => {
+                warn!(%consent_id, error = %e, "Teller callback: access token refused by Teller");
+                return Err(callback_rejected());
+            }
             Err(e) => {
                 warn!(%consent_id, error = %e, "Teller callback: list_accounts failed");
-                return self
-                    .mark_error(
-                        record,
-                        ConsentErrorCode::ProviderError,
-                        format!("Teller list_accounts failed: {e}"),
-                    )
-                    .await;
+                return Err(DomainError::ProviderError {
+                    message: "Teller account lookup failed".into(),
+                });
             }
         };
 
@@ -272,7 +295,8 @@ where
         }
         let account_ids: Vec<String> = usable_accounts.iter().map(|a| a.id.clone()).collect();
 
-        record.provider_data.access_token = Some(access_token);
+        let read_at = record.updated_at;
+        record.provider_data.access_token = Some(access_token.clone());
         record.provider_data.enrollment_id = Some(enrollment_id.clone());
         record.provider_data.user_id = user_id;
         record.provider_data.institution_id = first.institution.id.clone();
@@ -284,10 +308,33 @@ where
         let expiry = i64::try_from(self.consent_expiry_secs).unwrap_or(i64::MAX);
         let expires_at = now + Duration::seconds(expiry);
         record.set_authorized(now, expires_at);
-
-        let installation_id = record.installation_id.clone();
-        let redirect_url = record.redirect_url.clone();
-        self.store.update(record).await?;
+        if !self.store.update_if_unchanged(record, read_at).await? {
+            // A duplicate submit of this enrollment may have won the write; the
+            // consent then holds this enrollment, so it must not be deleted.
+            let current = self.store.get_by_id(consent_id).await.inspect_err(|e| {
+                warn!(%consent_id, %enrollment_id, error = %e, "Teller callback: consent unreadable after a lost write, the enrollment is left in place");
+            })?;
+            if let Some(current) = current {
+                if current.status() == ConsentRecordStatus::Authorized
+                    && current.provider_data.enrollment_id.as_ref() == Some(&enrollment_id)
+                {
+                    info!(%consent_id, "Teller consent authorized by a duplicate callback — re-emitting redirect");
+                    return build_client_redirect(
+                        current.redirect_url.as_str(),
+                        consent_id,
+                        &current.installation_id,
+                        true,
+                        None,
+                    );
+                }
+            }
+            // The consent changed (revoked, deleted) while this enrollment was
+            // validated: nothing will hold it, so remove it at Teller.
+            if let Err(e) = self.client.delete_enrollment(&access_token).await {
+                warn!(%consent_id, error = %e, "Teller callback: could not delete the enrollment of a consent that changed");
+            }
+            return Err(changed_consent_error(self.store.as_ref(), consent_id).await);
+        }
 
         // Index the enrollment id so webhook events can find this consent.
         self.store
@@ -295,13 +342,7 @@ where
             .await?;
 
         info!(%consent_id, %enrollment_id, "Teller consent authorized via callback");
-        build_client_redirect(
-            redirect_url.as_str(),
-            consent_id,
-            &installation_id,
-            true,
-            None,
-        )
+        Ok(success_redirect)
     }
 
     /// Mark the consent as errored and return the failure redirect.
@@ -314,8 +355,11 @@ where
         let consent_id = record.consent_id.clone();
         let installation_id = record.installation_id.clone();
         let redirect_url = record.redirect_url.clone();
+        let read_at = record.updated_at;
         record.set_error(Utc::now(), code, detail);
-        self.store.update(record).await?;
+        if !self.store.update_if_unchanged(record, read_at).await? {
+            return Err(changed_consent_error(self.store.as_ref(), &consent_id).await);
+        }
         build_client_redirect(
             redirect_url.as_str(),
             &consent_id,
@@ -323,6 +367,14 @@ where
             false,
             Some(code.as_redirect_str()),
         )
+    }
+}
+
+/// The one answer to a callback without a verified, accepted Teller token;
+/// the reason is logged, not returned.
+fn callback_rejected() -> DomainError {
+    DomainError::InvalidRequest {
+        message: "Teller callback rejected".into(),
     }
 }
 
@@ -369,10 +421,11 @@ where
     S: ConsentStore<TellerProviderData> + 'static,
 {
     let state = Arc::new(ConnectState { handler });
-    Router::new()
+    let router = Router::new()
         .route("/connect", get(handle_connect_page::<S>))
         .route("/callback", post(handle_callback::<S>))
-        .layer(Extension(state))
+        .layer(Extension(state));
+    with_request_limits(router, CALLBACK_BODY_LIMIT)
 }
 
 /// `GET /connect?consent_id=...` — serve the Teller Connect page.
@@ -383,17 +436,36 @@ async fn handle_connect_page<S>(
 where
     S: ConsentStore<TellerProviderData> + 'static,
 {
-    let html = state.handler.connect_page(&query.consent_id).await;
+    let csp_nonce = uuid::Uuid::new_v4().simple().to_string();
+    let html = state
+        .handler
+        .connect_page(&query.consent_id, &csp_nonce)
+        .await;
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/html; charset=utf-8")
+        .header("content-security-policy", connect_page_csp(&csp_nonce))
+        .header("x-frame-options", "DENY")
         .body(html)
         .unwrap_or_else(|_| {
             Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header("content-type", "text/plain; charset=utf-8")
+                .header("x-content-type-options", "nosniff")
                 .body("Internal error".to_string())
                 .expect("static error response is valid")
         })
+}
+
+/// The Connect page's policy: Teller's loader from its CDN and the page's own
+/// nonced inline script and style, Teller's widget frame, the callback POST.
+fn connect_page_csp(nonce: &str) -> String {
+    format!(
+        "default-src 'none'; script-src https://cdn.teller.io 'nonce-{nonce}'; \
+         style-src 'nonce-{nonce}'; connect-src 'self'; \
+         frame-src https://teller.io https://*.teller.io; \
+         base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    )
 }
 
 /// `POST /callback?consent_id=...` — ingest the enrollment access token.
@@ -408,14 +480,15 @@ where
     let parsed: CallbackBody = match serde_json::from_str(&body) {
         Ok(b) => b,
         Err(e) => {
+            warn!(consent_id = ?query.consent_id, error = ?e.to_string(), "Teller callback body is invalid");
             return json_response(
                 StatusCode::BAD_REQUEST,
                 &CallbackResponse {
                     success: false,
                     redirect: None,
-                    error: Some(format!("invalid callback body: {e}")),
+                    error: Some("invalid callback body".to_string()),
                 },
-            )
+            );
         }
     };
 
@@ -439,18 +512,26 @@ where
             },
         ),
         Err(e) => {
-            warn!(consent_id = %query.consent_id, error = %e, "Teller callback failed");
+            // Debug-escaped: both can carry the caller's query value.
+            warn!(consent_id = ?query.consent_id, error = ?e.to_string(), "Teller callback failed");
+            let status = match e {
+                DomainError::ProviderError { .. } => StatusCode::BAD_GATEWAY,
+                _ => StatusCode::BAD_REQUEST,
+            };
             json_response(
-                StatusCode::BAD_REQUEST,
+                status,
                 &CallbackResponse {
                     success: false,
                     redirect: None,
-                    error: Some(e.to_string()),
+                    error: Some(CALLBACK_FAILED.to_string()),
                 },
             )
         }
     }
 }
+
+/// Shown to the browser for every failed callback; the cause goes to the log.
+const CALLBACK_FAILED: &str = "The bank connection could not be completed.";
 
 /// Serialize a [`CallbackResponse`] into an HTTP JSON response.
 fn json_response(status: StatusCode, body: &CallbackResponse) -> Response<String> {
@@ -459,11 +540,14 @@ fn json_response(status: StatusCode, body: &CallbackResponse) -> Response<String
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
+        .header("x-content-type-options", "nosniff")
         .body(json)
         .unwrap_or_else(|_| {
             Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(String::new())
+                .header("content-type", "application/json")
+                .header("x-content-type-options", "nosniff")
+                .body(r#"{"success":false}"#.to_string())
                 .expect("static error response is valid")
         })
 }
@@ -513,6 +597,8 @@ fn html_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use bdp_core::consent::{
         AwaitingAuthorizationConsentState, ConsentRecord, ConsentRecordState, ConsentStore,
@@ -588,6 +674,24 @@ mod tests {
             token_signing_key,
             7_776_000,
         )
+        .unwrap()
+    }
+
+    #[test]
+    fn handler_requires_a_signing_key_outside_sandbox() {
+        let result = TellerConnectHandler::new(
+            make_store(),
+            Arc::new(TellerClient::new_without_cert("http://127.0.0.1:1")),
+            "app_test".to_string(),
+            "production".to_string(),
+            &["transactions".to_string(), "verify".to_string()],
+            None,
+            7_776_000,
+        );
+        assert_eq!(
+            result.err().map(|e| e.to_string()).as_deref(),
+            Some("a Teller token signing key is required when environment is 'production'")
+        );
     }
 
     fn pending_record(consent_id: &str) -> ConsentRecord<TellerProviderData> {
@@ -621,7 +725,7 @@ mod tests {
     fn render_page_injects_config_and_consent_id() {
         let store = make_store();
         let handler = make_handler(store, "https://api.example.com");
-        let html = handler.render_page("consent-123", "nonce-xyz", "chase");
+        let html = handler.render_page("consent-123", "nonce-xyz", "chase", "csp-nonce");
         assert!(html.contains("app_test"));
         assert!(html.contains("sandbox"));
         assert!(html.contains(r#"products: "transactions,verify".split(",")"#));
@@ -639,7 +743,7 @@ mod tests {
     fn render_page_with_institution_preselects_bank() {
         let store = make_store();
         let handler = make_handler(store, "https://api.example.com");
-        let html = handler.render_page("consent-123", "nonce-xyz", "chase");
+        let html = handler.render_page("consent-123", "nonce-xyz", "chase", "csp-nonce");
         assert!(html.contains(r#"var institution = "chase";"#));
         assert!(!html.contains("{institution}"));
     }
@@ -650,9 +754,127 @@ mod tests {
     fn render_page_with_empty_institution_keeps_picker() {
         let store = make_store();
         let handler = make_handler(store, "https://api.example.com");
-        let html = handler.render_page("consent-123", "nonce-xyz", "");
+        let html = handler.render_page("consent-123", "nonce-xyz", "", "csp-nonce");
         assert!(html.contains(r#"var institution = "";"#));
         assert!(!html.contains("{institution}"));
+    }
+
+    async fn json_400(response: Response) -> String {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        volo_http::body::BodyConversion::into_string(response.into_body())
+            .await
+            .expect("utf-8")
+    }
+
+    /// Neither the parser's nor the domain's wording reaches the browser.
+    #[tokio::test]
+    async fn failed_callbacks_answer_fixed_json_errors() {
+        let handler = Arc::new(make_handler(make_store(), "https://api.example.com"));
+        let state = Arc::new(ConnectState { handler });
+        let query = || {
+            Query(ConsentQuery {
+                consent_id: "<script>alert(1)</script>".to_string(),
+            })
+        };
+
+        let malformed = handle_callback(Extension(Arc::clone(&state)), query(), "{".to_string())
+            .await
+            .into_response();
+        assert_eq!(
+            json_400(malformed).await,
+            r#"{"success":false,"error":"invalid callback body"}"#
+        );
+
+        let unknown = handle_callback(
+            Extension(state),
+            query(),
+            r#"{"access_token":"tok"}"#.to_string(),
+        )
+        .await
+        .into_response();
+        assert_eq!(
+            json_400(unknown).await,
+            r#"{"success":false,"error":"The bank connection could not be completed."}"#
+        );
+    }
+
+    /// The page's inline script runs only under the nonce its policy names.
+    #[tokio::test]
+    async fn connect_page_is_served_under_a_nonced_csp_and_never_framed() {
+        let handler = Arc::new(make_handler(make_store(), "https://api.example.com"));
+        let response = handle_connect_page(
+            Extension(Arc::new(ConnectState { handler })),
+            Query(ConsentQuery {
+                consent_id: "consent-123".to_string(),
+            }),
+        )
+        .await
+        .into_response();
+
+        let headers = response.headers();
+        assert_eq!(headers["x-frame-options"], "DENY");
+        let csp = headers["content-security-policy"]
+            .to_str()
+            .expect("ascii")
+            .to_string();
+        let nonce = csp
+            .split("'nonce-")
+            .nth(1)
+            .and_then(|rest| rest.split('\'').next())
+            .expect("a nonce")
+            .to_string();
+        assert_eq!(nonce.len(), 32);
+        assert_eq!(
+            csp,
+            format!(
+                "default-src 'none'; script-src https://cdn.teller.io 'nonce-{nonce}'; \
+                 style-src 'nonce-{nonce}'; connect-src 'self'; \
+         frame-src https://teller.io https://*.teller.io; \
+                 base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            )
+        );
+        let html = volo_http::body::BodyConversion::into_string(response.into_body())
+            .await
+            .expect("utf-8");
+        assert_eq!(html.matches(&format!(r#"nonce="{nonce}""#)).count(), 2);
+        assert!(!html.contains("{csp_nonce}"));
+    }
+
+    /// A record stored with a script redirect URL (before that was refused at
+    /// creation) gets no redirect back and stays pending, with no Teller call.
+    #[tokio::test]
+    async fn callback_for_a_stored_script_redirect_returns_no_redirect() {
+        let store = make_store();
+        let mut record = pending_record("c-js");
+        record.redirect_url = "javascript:alert(document.domain)".parse().unwrap();
+        ConsentStore::<TellerProviderData>::save(&*store, record)
+            .await
+            .unwrap();
+        let handler = Arc::new(make_handler(store.clone(), "http://127.0.0.1:1"));
+
+        let response = handle_callback(
+            Extension(Arc::new(ConnectState { handler })),
+            Query(ConsentQuery {
+                consent_id: "c-js".to_string(),
+            }),
+            r#"{"access_token": "test-token"}"#.to_string(),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = volo_http::body::BodyConversion::into_string(response.into_body())
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["success"], false);
+        assert!(body.get("redirect").is_none(), "{body}");
+        let stored: ConsentRecord<TellerProviderData> =
+            store.get_by_id("c-js").await.unwrap().unwrap();
+        assert_eq!(stored.status(), ConsentRecordStatus::AwaitingAuthorization);
+        assert_eq!(stored.provider_data.access_token, None);
     }
 
     #[tokio::test]
@@ -663,6 +885,274 @@ mod tests {
             .process_callback("nope", "tok".to_string(), None, None, vec![])
             .await;
         assert!(matches!(result, Err(DomainError::ConsentNotFound { .. })));
+    }
+
+    #[tokio::test]
+    async fn callback_for_a_failed_consent_reports_its_status() {
+        let store = make_store();
+        let mut record = pending_record("c-err");
+        record.set_error(
+            Utc::now(),
+            ConsentErrorCode::ProviderError,
+            "boom".to_string(),
+        );
+        ConsentStore::<TellerProviderData>::save(&*store, record)
+            .await
+            .unwrap();
+        let handler = make_handler(store, "http://127.0.0.1:1");
+
+        let result = handler
+            .process_callback("c-err", "tok".to_string(), None, None, vec![])
+            .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(DomainError::InvalidConsentStatus {
+                    status: bdp_core::consent::ConsentStatus::Error,
+                    ..
+                })
+            ),
+            "got: {result:?}"
+        );
+    }
+
+    /// A store whose conditional writes always lose, as when the consent is
+    /// revoked while the callback runs. The record it holds, if any, is
+    /// stored first, as by the concurrent request that won.
+    struct LosingStore(
+        Arc<TestStore>,
+        Option<ConsentRecord<TellerProviderData>>,
+        /// Set by the lost write: reads fail from then on.
+        Option<AtomicBool>,
+    );
+
+    impl ConsentStore<TellerProviderData> for LosingStore {
+        async fn save(&self, record: ConsentRecord<TellerProviderData>) -> Result<(), DomainError> {
+            self.0.save(record).await
+        }
+        async fn get_by_id(
+            &self,
+            consent_id: &str,
+        ) -> Result<Option<ConsentRecord<TellerProviderData>>, DomainError> {
+            if self
+                .2
+                .as_ref()
+                .is_some_and(|lost| lost.load(Ordering::SeqCst))
+            {
+                return Err(DomainError::Internal {
+                    message: "store unavailable".into(),
+                });
+            }
+            self.0.get_by_id(consent_id).await
+        }
+        async fn find_pending_by_installation_and_institution(
+            &self,
+            installation_id: &str,
+            institution_id: &str,
+        ) -> Result<Option<ConsentRecord<TellerProviderData>>, DomainError> {
+            self.0
+                .find_pending_by_installation_and_institution(installation_id, institution_id)
+                .await
+        }
+        async fn update(
+            &self,
+            record: ConsentRecord<TellerProviderData>,
+        ) -> Result<(), DomainError> {
+            self.0.update(record).await
+        }
+        async fn update_if_unchanged(
+            &self,
+            _record: ConsentRecord<TellerProviderData>,
+            _expected_updated_at: chrono::DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            if let Some(winner) = &self.1 {
+                self.0.update(winner.clone()).await?;
+            }
+            if let Some(lost) = &self.2 {
+                lost.store(true, Ordering::SeqCst);
+            }
+            Ok(false)
+        }
+        async fn delete(&self, consent_id: &str) -> Result<(), DomainError> {
+            ConsentStore::<TellerProviderData>::delete(&*self.0, consent_id).await
+        }
+        async fn list_all(&self) -> Result<Vec<ConsentRecord<TellerProviderData>>, DomainError> {
+            self.0.list_all().await
+        }
+        async fn find_by<F>(
+            &self,
+            predicate: F,
+        ) -> Result<Option<ConsentRecord<TellerProviderData>>, DomainError>
+        where
+            F: Fn(&ConsentRecord<TellerProviderData>) -> bool + Send + Sync,
+        {
+            self.0.find_by(predicate).await
+        }
+        async fn set_provider_ref(
+            &self,
+            provider_ref: &str,
+            consent_id: &str,
+        ) -> Result<(), DomainError> {
+            ConsentStore::<TellerProviderData>::set_provider_ref(&*self.0, provider_ref, consent_id)
+                .await
+        }
+        async fn get_by_provider_ref(
+            &self,
+            provider_ref: &str,
+        ) -> Result<Option<ConsentRecord<TellerProviderData>>, DomainError> {
+            self.0.get_by_provider_ref(provider_ref).await
+        }
+        async fn delete_provider_ref(&self, provider_ref: &str) -> Result<(), DomainError> {
+            ConsentStore::<TellerProviderData>::delete_provider_ref(&*self.0, provider_ref).await
+        }
+    }
+
+    /// Run the callback of `test-token` (enrollment `enr_1`) for the pending
+    /// `consent_id`, losing its write to `winner` if given, against a Teller
+    /// that expects `deletes` enrollment deletions.
+    async fn callback_losing_the_write(
+        consent_id: &str,
+        winner: Option<ConsentRecord<TellerProviderData>>,
+        unreadable: bool,
+        deletes: u64,
+    ) -> (Arc<TestStore>, Result<String, DomainError>) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": "acc_1",
+                    "enrollment_id": "enr_1",
+                    "name": "Checking",
+                    "type": "depository",
+                    "currency": "USD",
+                    "last_four": "1234",
+                    "institution": { "id": "chase", "name": "Chase" }
+                }
+            ])))
+            .mount(&server)
+            .await;
+        mock_details(&server, "acc_1", Some("021000021")).await;
+        Mock::given(method("DELETE"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(deletes)
+            .mount(&server)
+            .await;
+
+        let inner = make_store();
+        ConsentStore::<TellerProviderData>::save(&*inner, pending_record(consent_id))
+            .await
+            .expect("seed the pending consent");
+        let handler = TellerConnectHandler::new(
+            Arc::new(LosingStore(
+                Arc::clone(&inner),
+                winner,
+                unreadable.then(AtomicBool::default),
+            )),
+            Arc::new(TellerClient::new_without_cert(&server.uri())),
+            "app_test".to_string(),
+            "sandbox".to_string(),
+            &["transactions".to_string(), "verify".to_string()],
+            None,
+            7_776_000,
+        )
+        .expect("sandbox handler");
+
+        let result = handler
+            .process_callback(consent_id, "test-token".to_string(), None, None, vec![])
+            .await;
+        (inner, result)
+    }
+
+    fn authorized_record(
+        consent_id: &str,
+        access_token: &str,
+        enrollment_id: &str,
+    ) -> ConsentRecord<TellerProviderData> {
+        let mut record = pending_record(consent_id);
+        record.provider_data.access_token = Some(access_token.to_string());
+        record.provider_data.enrollment_id = Some(enrollment_id.to_string());
+        record.set_authorized(Utc::now(), Utc::now() + Duration::days(90));
+        record
+    }
+
+    /// An authorize write that loses to a concurrent change removes the
+    /// enrollment it validated, so no live Teller access is left behind.
+    #[tokio::test]
+    async fn callback_that_loses_the_write_deletes_the_enrollment() {
+        let (inner, result) = callback_losing_the_write("c-lost", None, false, 1).await;
+
+        assert!(result.is_err(), "{result:?}");
+        let stored: ConsentRecord<TellerProviderData> =
+            inner.get_by_id("c-lost").await.unwrap().unwrap();
+        assert_eq!(stored.status(), ConsentRecordStatus::AwaitingAuthorization);
+    }
+
+    /// A double submit whose second request loses the write to the first
+    /// answers as for an authorized consent and keeps the enrollment.
+    #[tokio::test]
+    async fn duplicate_callback_that_loses_the_write_keeps_the_enrollment() {
+        let winner = authorized_record("c-dup", "test-token", "enr_1");
+        let (store, result) = callback_losing_the_write("c-dup", Some(winner), false, 0).await;
+
+        assert_eq!(
+            result.expect("the success redirect"),
+            "https://app.example.com/done?consentId=c-dup&installationId=inst-1&success=true"
+        );
+        let stored: ConsentRecord<TellerProviderData> = store
+            .get_by_id("c-dup")
+            .await
+            .expect("store read")
+            .expect("consent kept");
+        assert_eq!(stored.status(), ConsentRecordStatus::Authorized);
+        assert_eq!(
+            stored.provider_data.access_token.as_deref(),
+            Some("test-token")
+        );
+        assert_eq!(stored.provider_data.enrollment_id.as_deref(), Some("enr_1"));
+    }
+
+    /// A write lost to a consent authorized with another enrollment leaves
+    /// this one held by nothing, so it is removed.
+    #[tokio::test]
+    async fn callback_that_loses_the_write_to_another_enrollment_deletes_its_own() {
+        let winner = authorized_record("c-other", "other-token", "enr_2");
+        let (store, result) = callback_losing_the_write("c-other", Some(winner), false, 1).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(DomainError::InvalidConsentStatus {
+                    status: bdp_core::consent::ConsentStatus::Active,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        let stored: ConsentRecord<TellerProviderData> = store
+            .get_by_id("c-other")
+            .await
+            .expect("store read")
+            .expect("consent kept");
+        assert_eq!(stored.provider_data.enrollment_id.as_deref(), Some("enr_2"));
+    }
+
+    /// A store that cannot be read after the lost write cannot rule out a
+    /// duplicate submit holding the enrollment, so the enrollment is kept.
+    #[tokio::test]
+    async fn callback_that_loses_the_write_and_cannot_read_keeps_the_enrollment() {
+        let winner = authorized_record("c-unread", "test-token", "enr_1");
+        let (_, result) = callback_losing_the_write("c-unread", Some(winner), true, 0).await;
+
+        assert!(
+            matches!(result, Err(DomainError::Internal { .. })),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
@@ -975,7 +1465,7 @@ mod tests {
             "enr_1",
             "sandbox",
         );
-        let redirect = handler
+        let result = handler
             .process_callback(
                 "c-bad",
                 "test-token".to_string(),
@@ -983,12 +1473,159 @@ mod tests {
                 Some("enr_1".to_string()),
                 vec![sig],
             )
+            .await;
+
+        assert_rejected_and_pending(&store, "c-bad", result).await;
+    }
+
+    #[tokio::test]
+    async fn callback_without_enrollment_ids_is_rejected_when_signing_key_set() {
+        let store = make_store();
+        ConsentStore::<TellerProviderData>::save(&*store, pending_record("c-ids"))
             .await
             .unwrap();
-        assert!(redirect.contains("success=false"));
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let handler = make_handler_with_key(
+            store.clone(),
+            "http://127.0.0.1:1",
+            Some(signing_key.verifying_key()),
+        );
 
-        let updated: ConsentRecord<TellerProviderData> =
-            store.get_by_id("c-bad").await.unwrap().unwrap();
-        assert_eq!(updated.status(), ConsentRecordStatus::Error);
+        let result = handler
+            .process_callback("c-ids", "test-token".to_string(), None, None, vec![])
+            .await;
+
+        assert_rejected_and_pending(&store, "c-ids", result).await;
+    }
+
+    #[tokio::test]
+    async fn callback_with_unusable_token_is_rejected() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let store = make_store();
+        ConsentStore::<TellerProviderData>::save(&*store, pending_record("c-tok"))
+            .await
+            .unwrap();
+        let handler = make_handler(store.clone(), &server.uri());
+
+        let result = handler
+            .process_callback("c-tok", "forged-token".to_string(), None, None, vec![])
+            .await;
+
+        assert_rejected_and_pending(&store, "c-tok", result).await;
+    }
+
+    async fn assert_rejected_and_pending(
+        store: &TestStore,
+        consent_id: &str,
+        result: Result<String, DomainError>,
+    ) {
+        match result {
+            Err(DomainError::InvalidRequest { message }) => {
+                assert_eq!(message, "Teller callback rejected");
+            }
+            other => panic!("expected InvalidRequest, got: {other:?}"),
+        }
+        assert_pending(store, consent_id).await;
+    }
+
+    async fn assert_pending(store: &TestStore, consent_id: &str) {
+        let record: ConsentRecord<TellerProviderData> =
+            store.get_by_id(consent_id).await.unwrap().unwrap();
+        assert_eq!(record.status(), ConsentRecordStatus::AwaitingAuthorization);
+        assert_eq!(record.provider_data.access_token, None);
+    }
+
+    /// POST the callback for `consent_id` through the HTTP handler and return
+    /// its status and JSON body.
+    async fn post_callback(
+        handler: TellerConnectHandler<TestStore>,
+        consent_id: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = handle_callback(
+            Extension(Arc::new(ConnectState {
+                handler: Arc::new(handler),
+            })),
+            Query(ConsentQuery {
+                consent_id: consent_id.to_string(),
+            }),
+            r#"{"access_token": "some-token"}"#.to_string(),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let body = volo_http::body::BodyConversion::into_string(response.into_body())
+            .await
+            .unwrap();
+        (status, serde_json::from_str(&body).unwrap())
+    }
+
+    async fn pending_handler(
+        consent_id: &str,
+        base_url: &str,
+    ) -> (Arc<TestStore>, TellerConnectHandler<TestStore>) {
+        let store = make_store();
+        ConsentStore::<TellerProviderData>::save(&*store, pending_record(consent_id))
+            .await
+            .unwrap();
+        let handler = make_handler(store.clone(), base_url);
+        (store, handler)
+    }
+
+    #[tokio::test]
+    async fn callback_with_refused_token_returns_400_with_the_opaque_message() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let (store, handler) = pending_handler("c-401", &server.uri()).await;
+
+        let (status, body) = post_callback(handler, "c-401").await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], CALLBACK_FAILED);
+        assert_pending(&store, "c-401").await;
+    }
+
+    #[tokio::test]
+    async fn callback_with_teller_5xx_returns_502_and_stays_pending() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let (store, handler) = pending_handler("c-500", &server.uri()).await;
+
+        let (status, _) = post_callback(handler, "c-500").await;
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_pending(&store, "c-500").await;
+    }
+
+    #[tokio::test]
+    async fn callback_with_teller_unreachable_returns_502_and_stays_pending() {
+        let (store, handler) = pending_handler("c-down", "http://127.0.0.1:1").await;
+
+        let (status, _) = post_callback(handler, "c-down").await;
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_pending(&store, "c-down").await;
     }
 }

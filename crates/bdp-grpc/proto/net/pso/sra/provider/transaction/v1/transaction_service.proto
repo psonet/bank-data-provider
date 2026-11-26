@@ -33,6 +33,9 @@ service TransactionService {
   // fingerprint service refuses as settled in a key epoch it does not serve
   // yet fails the request with UNAVAILABLE: retrying from the same cursor
   // claims it once the service has caught up.
+  //
+  // A cursor with no sync state behind it (expired, or never issued) is
+  // INVALID_ARGUMENT (CursorStateNotHeldError): start from a `start_timestamp`.
   rpc ListTransactions(ListTransactionsRequest) returns (stream ListTransactionsResponseItem) {
     option (net.pso.common.v1.method_errors) = {
       errors: [
@@ -59,6 +62,10 @@ service TransactionService {
         {
           grpc_code: GRPC_STATUS_CODE_INVALID_ARGUMENT
           error_type: "net.pso.sra.provider.common.v1.WorldwideDayNotAfterCursorError"
+        },
+        {
+          grpc_code: GRPC_STATUS_CODE_INVALID_ARGUMENT
+          error_type: "net.pso.sra.provider.common.v1.CursorStateNotHeldError"
         },
         {
           grpc_code: GRPC_STATUS_CODE_UNAUTHENTICATED

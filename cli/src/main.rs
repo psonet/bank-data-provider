@@ -962,7 +962,9 @@ fn parse_after_or_exit(after: Option<String>) -> Option<(u64, [u8; 48])> {
 /// last `SyncCommitment`, or `None` when the stream ended without one, in
 /// which case there is nothing a consumer can check continuity or policy
 /// against: under `--after` (the caller expects a successor) or
-/// `--require-production` that is a refusal, not a pass. `after` is what
+/// `--require-production` that is a refusal; with neither it passes, with
+/// nothing verified. A commitment that arrives without a usable enclave key
+/// or commitment signature fails the run whatever the flags. `after` is what
 /// `--after` last accepted; the next commitment must be its successor.
 fn continuity_verdict(
     after: Option<&(u64, [u8; 48])>,
@@ -1519,12 +1521,13 @@ fn verify_identity_request(
                 }));
             }
             // The signer asks "is this a genuine report of this key and
-            // manifest on a non-debug guest"; which measurements and floors
-            // verifiers accept is their policy, applied by them against what
-            // is signed here.
+            // manifest on a non-debug guest at VMPL 0"; which measurements
+            // and floors verifiers accept is their policy, applied by them
+            // against what is signed here.
             let mut policy = AttestationPolicy::permissive();
             policy.require_debug_disabled = true;
             policy.require_migration_disabled = true;
+            policy.require_vmpl0 = true;
             policy.require_revocation_check = !crls.is_empty();
             let roots = SnpRoots::amd().expect("AMD root certificates ship with the CLI");
             let summary = verify_snp_attestation_with_crls(
@@ -1542,7 +1545,7 @@ fn verify_identity_request(
             });
             eprintln!(
                 "SEV-SNP report verified: chain to AMD's roots, identity binding, debug and \
-                 migration off{}",
+                 migration off, VMPL 0{}",
                 if crls.is_empty() {
                     " (no CRL passed: revocation not checked)"
                 } else {
@@ -3331,17 +3334,17 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
 
     // RFC-0012: continuity against what the caller last accepted, decided
     // once for both shapes of the stream (with and without a commitment).
+    let commitment_received = !commitment_root.is_empty();
     let continuity = continuity_verdict(
         after_head.as_ref(),
-        (!commitment_root.is_empty())
-            .then_some((commitment_sequence, prev_commitment_root.as_slice())),
+        commitment_received.then_some((commitment_sequence, prev_commitment_root.as_slice())),
         require_production,
     );
     if continuity.is_err() {
         source_policy_failed = true;
     }
 
-    if !commitment_root.is_empty() {
+    if commitment_received {
         eprintln!();
         eprintln!("--- Sync Commitment (RFC-0003 / RFC-0010) ---");
         eprintln!("  Root:           {}", hex::encode(&commitment_root));
@@ -3585,10 +3588,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 }
             }
         } else {
-            eprintln!("  Manifest:       not disclosed");
-            if require_production {
-                source_policy_failed = true;
-            }
+            eprintln!("  Manifest:       not disclosed \u{2717}");
+            source_policy_failed = true;
             None
         };
 
@@ -3616,9 +3617,25 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 }
             }
         } else {
-            eprintln!("  Commitment sig: not available");
-            if require_production {
-                source_policy_failed = true;
+            source_policy_failed = true;
+            if commitment_signature.is_none() {
+                eprintln!("  Commitment sig: not disclosed \u{2717}");
+            }
+            if sync_timestamp_secs.is_none() {
+                eprintln!("  Sync time:      not disclosed \u{2717}");
+            }
+            if commitment_signature.is_some() {
+                let missing: Vec<&str> = [
+                    (rm_digest.is_none(), "manifest"),
+                    (sync_timestamp_secs.is_none(), "sync time"),
+                ]
+                .into_iter()
+                .filter_map(|(missing, input)| missing.then_some(input))
+                .collect();
+                eprintln!(
+                    "  Commitment sig: not checked (no {})",
+                    missing.join(", no ")
+                );
             }
         }
 
@@ -3809,6 +3826,7 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                                 migration_enabled: true,
                                 smt_enabled: true,
                             },
+                            vmpl: None,
                             chip_id: None,
                             cert_chip_id: None,
                             signing_key: None,
@@ -4089,11 +4107,11 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
 
         // Enclave public key display.
         eprintln!("  Enclave key:    {}", hex::encode(pk));
-    } else {
+    } else if commitment_received {
         eprintln!("  Enclave key:    not disclosed (unattested stream) \u{2717}");
-        if require_production {
-            source_policy_failed = true;
-        }
+        source_policy_failed = true;
+    } else {
+        eprintln!("  Enclave key:    none (no SyncCommitment, nothing verified)");
     }
     let attestation_elapsed = attestation_start.elapsed();
     let total_elapsed = rpc_start.elapsed();
@@ -4664,7 +4682,7 @@ mod continuity_tests {
 
     #[test]
     fn test_a_stream_without_a_commitment_passes_when_nothing_was_asked() {
-        assert!(continuity_verdict(None, None, false).is_ok());
+        assert_eq!(continuity_verdict(None, None, false), Ok(()));
     }
 
     #[test]

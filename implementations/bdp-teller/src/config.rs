@@ -93,8 +93,8 @@ pub struct TellerConfig {
     ///
     /// When set, the Connect callback cryptographically verifies the enrollment
     /// signature (binding the access token to our per-consent nonce) before
-    /// trusting it. Leave empty to skip signature verification (sandbox / when
-    /// the nonce feature is not used).
+    /// trusting it. Required outside `sandbox`; leave empty in sandbox to skip
+    /// signature verification.
     #[serde(default)]
     pub token_signing_key: String,
 
@@ -200,6 +200,14 @@ impl TellerConfig {
         if !is_sandbox && self.webhook_signing_secret.is_empty() {
             anyhow::bail!(
                 "teller.webhook_signing_secret must be set when environment is '{}'",
+                self.environment
+            );
+        }
+        // Without the key the callback accepts any working Teller token for any
+        // pending consent id.
+        if self.parse_token_signing_key()?.is_none() && !is_sandbox {
+            anyhow::bail!(
+                "teller.token_signing_key must be set when environment is '{}'",
                 self.environment
             );
         }
@@ -427,9 +435,33 @@ mod tests {
         assert_eq!(c.application_id, "app_test");
         assert_eq!(c.environment, "sandbox");
         assert!(matches!(c.store, StoreConfig::InMemory));
-        assert_eq!(c.commitment.retention_days, 21);
+        assert_eq!(c.commitment.retention_days, 60);
         assert_eq!(c.bank_identifier_scheme, BankIdentifierScheme::Aba);
         assert_eq!(c.authorization_url_ttl_secs, 1800);
+    }
+
+    /// A `grpc` section that sets only some HTTP/2 keys keeps the bounded
+    /// defaults for the rest.
+    #[test]
+    fn grpc_section_keeps_bounded_stream_and_keepalive_defaults() {
+        let hocon = base_hocon().replace(
+            "environment = \"sandbox\"",
+            "environment = \"sandbox\"\n grpc { port = 9000, http2_keepalive_interval_secs = 15 }",
+        );
+        let c = resolve(&hocon);
+        assert_eq!(c.grpc.port, 9000);
+        assert_eq!(c.grpc.http2_keepalive_interval_secs, Some(15));
+        assert_eq!(c.grpc.http2_max_concurrent_streams, Some(200));
+        assert_eq!(c.grpc.http2_keepalive_timeout_secs, Some(20));
+    }
+
+    #[test]
+    fn grpc_keepalive_set_to_null_is_disabled() {
+        let hocon = base_hocon().replace(
+            "environment = \"sandbox\"",
+            "environment = \"sandbox\"\n grpc {\n http2_keepalive_interval_secs = null\n }",
+        );
+        assert_eq!(resolve(&hocon).grpc.http2_keepalive_interval_secs, None);
     }
 
     /// The `consent.retention` section is the shared `bdp_core` one: every
@@ -533,6 +565,7 @@ mod tests {
                 cert_pem_path = "/etc/teller/cert.pem"
                 key_pem_path = "/etc/teller/key.pem"
                 webhook_signing_secret = "{webhook_secret}"
+                token_signing_key = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
                 connect_base_url = "{connect_base_url}"
                 fingerprint {{ endpoint = "127.0.0.1:9090", attester = "0x0000000000000000000000000000000000000000" }}
                 exchange_rate {{ endpoint = "127.0.0.1:9091" }}
@@ -560,6 +593,26 @@ mod tests {
     fn non_sandbox_requires_webhook_secret() {
         let cfg = resolve(&production_hocon("https://x.example", ""));
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn non_sandbox_requires_token_signing_key() {
+        let mut cfg = resolve(&production_hocon("https://x.example", "whsec"));
+        cfg.token_signing_key.clear();
+        assert_eq!(
+            cfg.validate().unwrap_err().to_string(),
+            "teller.token_signing_key must be set when environment is 'production'"
+        );
+    }
+
+    #[test]
+    fn malformed_token_signing_key_fails_validation() {
+        let mut cfg = resolve(&production_hocon("https://x.example", "whsec"));
+        cfg.token_signing_key = "AAAA".to_string();
+        assert_eq!(
+            cfg.validate().unwrap_err().to_string(),
+            "teller.token_signing_key must decode to 32 bytes (got 3)"
+        );
     }
 
     #[test]

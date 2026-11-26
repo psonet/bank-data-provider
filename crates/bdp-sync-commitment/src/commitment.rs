@@ -35,7 +35,7 @@ use bdp_core::integration::transaction::{After, Cursor, TransactionChange, NO_CU
 use bdp_core::integration::{
     BatchInfo, BatchLoadingState, ChangeBatch, LoadingOptions, TransactionSyncIntegration,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -187,6 +187,10 @@ impl<B, SS, T: SyncCommitment + SyncCommitmentState, HS> TransactionSyncCommitme
     pub fn inner_ref(&self) -> &B {
         &self.inner
     }
+
+    fn lease_secs(&self) -> i64 {
+        i64::try_from(self.lease.as_secs()).unwrap_or(i64::MAX)
+    }
 }
 
 fn unix_now() -> i64 {
@@ -212,10 +216,15 @@ where
     ) -> Result<HeadHandle, DomainError> {
         let mut holder = [0u8; 16];
         OsRng.fill_bytes(&mut holder);
-        let lease_secs = i64::try_from(self.lease.as_secs()).unwrap_or(i64::MAX);
         let handle = self
             .head_store
-            .acquire(consent_id, account_id, holder, unix_now(), lease_secs)
+            .acquire(
+                consent_id,
+                account_id,
+                holder,
+                unix_now(),
+                self.lease_secs(),
+            )
             .await?;
 
         let key = (consent_id.to_string(), account_id.to_string());
@@ -261,18 +270,18 @@ where
 /// that key. Proving both would give the first change a `content_hash` its
 /// `curr_proof` cannot open (the proof is taken after the last write). So:
 /// keep the last change per key; an `Added` followed by a `Modified` stays
-/// an `Added` carrying the later record (`prove_batch` has already turned
-/// an `Added` for a key the committed tree holds into a `Modified`, so the
-/// tree lacks the key); an `Added` followed by a `Removed` cancels out; a
-/// `Removed` or `Modified` followed by an `Added` becomes a `Modified` (the
-/// key *is* in the committed tree, and an `Added` would take a membership
-/// `prev_proof` that the validator checks as an absence proof).
+/// an `Added` carrying the later record (the committed tree still lacks
+/// the key); an `Added` followed by a `Removed` stays a `Removed` (the
+/// `Added` may re-report a committed key, and `prove_batch` drops the
+/// removal of a key the tree lacks); an `Added` after a `Removed` or a
+/// `Modified` stays an `Added`, which `prove_batch` proves as a `Modified`
+/// when the committed tree holds the key.
 ///
-/// The adapter cannot produce those last two sequences today — `diff_page`
+/// The adapter cannot produce that last sequence today — `diff_page`
 /// reports `Added` only for keys absent from the previous snapshot, and
-/// `Removed` changes are appended after every page — so the mapping is
-/// defensive: it keeps the table total over what the enum allows rather
-/// than over what one producer emits.
+/// `Removed` changes are appended after every page — so the table is kept
+/// total over what the enum allows rather than over what one producer
+/// emits.
 pub fn coalesce_changes<F: PrimeField>(changes: Vec<TransactionChange>) -> Vec<TransactionChange>
 where
     TransactionChange: CommitmentSupport<F>,
@@ -294,11 +303,6 @@ where
                     (Some(TransactionChange::Added(_)), TransactionChange::Modified(tx)) => {
                         Some(TransactionChange::Added(tx))
                     }
-                    (Some(TransactionChange::Added(_)), TransactionChange::Removed { .. }) => None,
-                    (
-                        Some(TransactionChange::Removed { .. } | TransactionChange::Modified(_)),
-                        TransactionChange::Added(tx),
-                    ) => Some(TransactionChange::Modified(tx)),
                     (_, later) => Some(later),
                 };
             }
@@ -315,13 +319,13 @@ where
 
 /// Prove a whole sync's changes against the tree before and after them.
 ///
-/// Pass 1 turns an `Added` for a key the committed tree holds into a
-/// `Modified` (a provider re-delivering a change an earlier sync committed)
-/// before the batch is coalesced, drops `Modified` / `Removed` changes for
-/// keys the tree does not hold (the guard), and takes each remaining key's
-/// pre-mutation proof against the previous root (membership, or absence for
-/// `Added`); pass 2 applies every mutation; pass 3 takes each key's
-/// post-mutation proof against the final root.
+/// Pass 1 drops `Modified` / `Removed` changes for keys the committed tree
+/// does not hold (the guard), turns an `Added` for a key it holds into a
+/// `Modified` (or drops it when the value is unchanged), and takes each
+/// remaining key's pre-mutation
+/// proof against the previous root (membership, or absence for `Added`);
+/// pass 2 applies every mutation; pass 3 takes each key's post-mutation
+/// proof against the final root.
 fn prove_batch<T>(
     tree: &mut T,
     changes: Vec<TransactionChange>,
@@ -330,36 +334,35 @@ where
     T: SyncCommitment,
     TransactionChange: CommitmentSupport<T::F>,
 {
-    let changes: Vec<TransactionChange> = changes
-        .into_iter()
-        .map(|change| {
-            let key = change.key();
-            match change {
-                TransactionChange::Added(tx) if tree.get(&key).is_some() => {
-                    debug!(
-                        key = %hex::encode(key),
-                        "Added change for committed transaction, proving it as Modified",
-                    );
-                    TransactionChange::Modified(tx)
-                }
-                change => change,
-            }
-        })
+    // Each change with the value the tree holds for its key before the
+    // batch: a Modified / Removed change for a key the tree does not hold
+    // is dropped (the guard); for the rest that value is what the
+    // previous proof opens to, and it goes on the wire as `prev_value`.
+    let added_in_sync: HashSet<[u8; 32]> = changes
+        .iter()
+        .filter(|change| matches!(change, TransactionChange::Added(_)))
+        .map(CommitmentSupport::<T::F>::key)
         .collect();
-
-    // Each change with its key's value before the batch, which the previous
-    // proof opens to and which goes on the wire as `prev_value`.
     let changes: Vec<(TransactionChange, Option<T::F>)> = coalesce_changes::<T::F>(changes)
         .into_iter()
         .filter_map(|change| {
-            let key = change.key();
-            let previous = tree.get(&key);
-            match change {
-                TransactionChange::Modified(_) | TransactionChange::Removed { .. }
-                    if previous.is_none() =>
+            let previous = tree.get(&change.key());
+            match (change, previous) {
+                (change @ TransactionChange::Removed { .. }, None)
+                    if added_in_sync.contains(&change.key()) =>
                 {
                     debug!(
-                        key = %hex::encode(key),
+                        key = %hex::encode(change.key()),
+                        "Transaction created and removed within one sync, nothing to prove",
+                    );
+                    None
+                }
+                (
+                    change @ (TransactionChange::Modified(_) | TransactionChange::Removed { .. }),
+                    None,
+                ) => {
+                    debug!(
+                        key = %hex::encode(change.key()),
                         change_type = match change {
                             TransactionChange::Modified(_) => "Modified",
                             TransactionChange::Removed { .. } => "Removed",
@@ -369,7 +372,24 @@ where
                     );
                     None
                 }
-                change => Some((change, previous)),
+                // An Added would take a membership `prev_proof` that every
+                // verifier checks as an absence proof.
+                (TransactionChange::Added(tx), Some(held)) => {
+                    let change = TransactionChange::Modified(tx);
+                    if change.value() == held {
+                        debug!(
+                            key = %hex::encode(change.key()),
+                            "Added change for a transaction committed unchanged, skipping",
+                        );
+                        return None;
+                    }
+                    debug!(
+                        key = %hex::encode(change.key()),
+                        "Added change for a committed transaction, proving it as Modified",
+                    );
+                    Some((change, Some(held)))
+                }
+                (change, previous) => Some((change, previous)),
             }
         })
         .collect();
@@ -469,6 +489,51 @@ where
     T: SyncCommitment + SyncCommitmentState + 'static,
     TransactionChange: CommitmentSupport<T::F>,
 {
+    /// Store `state` under `cursor` as the lease holder: a write from a sync
+    /// that lost the lease is refused, or written over if it landed first.
+    async fn store_state_as_holder(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+        state: &T::State,
+        handle: &mut HeadHandle,
+    ) -> Result<(), DomainError> {
+        const ATTEMPTS: u8 = 3;
+        for _ in 0..ATTEMPTS {
+            // Read before the lease re-check: a write that lands after a
+            // takeover then finds the cursor at another version.
+            let held = self
+                .sync_state_store
+                .version(consent_id, account_id, cursor)
+                .await?;
+            // Re-check the lease right before the write: state stored under
+            // a cursor is what the next sync from it extends.
+            self.head_store
+                .renew(
+                    consent_id,
+                    account_id,
+                    handle,
+                    unix_now(),
+                    self.lease_secs(),
+                )
+                .await?;
+            if self
+                .sync_state_store
+                .store_if_version(consent_id, account_id, cursor, state, held)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(DomainError::TemporarilyUnavailable {
+            message: format!(
+                "the state of this cursor of consent {consent_id} account {account_id} kept \
+                 changing; retry"
+            ),
+        })
+    }
+
     async fn load_changes_leased(
         &self,
         consent_id: &str,
@@ -493,27 +558,73 @@ where
 
         // Lazy-initialise tree on first call, loading from cursor-keyed store.
         if commitment_info.tree.is_none() {
+            let incoming_cursor = commitment_info.incoming_cursor.as_str();
+            let head = &commitment_info
+                .head
+                .as_ref()
+                .expect("lease taken on the first page")
+                .head;
             let prev_state = self
                 .sync_state_store
-                .load(consent_id, account_id, &commitment_info.incoming_cursor)
+                .load(consent_id, account_id, incoming_cursor)
                 .await?;
 
-            let tree: T = if let Some(state) = prev_state {
-                info!(
-                    consent_id,
-                    account_id,
-                    cursor = %commitment_info.incoming_cursor,
-                    "Loaded previous commitment state",
-                );
-                T::from_state(state).map_err(|e| DomainError::Internal {
-                    message: e.to_string(),
-                })?
-            } else {
-                info!(
-                    consent_id,
-                    account_id, "No previous commitment state — starting fresh",
-                );
-                T::new()
+            // A cursor without state is refused rather than restarted from an
+            // empty tree; only a start date may begin from one.
+            let tree: T = match prev_state {
+                Some(state) => {
+                    info!(
+                        consent_id,
+                        account_id,
+                        cursor = %incoming_cursor,
+                        "Loaded previous commitment state",
+                    );
+                    let tree = T::from_state(state).map_err(|e| DomainError::Internal {
+                        message: e.to_string(),
+                    })?;
+                    if head.sequence > 0
+                        && incoming_cursor == head.cursor
+                        && tree.root().as_ref() != head.commitment_root.as_slice()
+                    {
+                        warn!(
+                            consent_id,
+                            account_id,
+                            sequence = head.sequence,
+                            "tree state of the head's cursor does not open to the head's root: refusing to extend it",
+                        );
+                        return Err(DomainError::InvalidCursor {
+                            message: format!(
+                                "the tree state stored for commitment {} of consent {consent_id} \
+                                 account {account_id} does not match its root; continue from an \
+                                 earlier cursor or a start date",
+                                head.sequence
+                            ),
+                        });
+                    }
+                    tree
+                }
+                None if incoming_cursor != NO_CURSOR => {
+                    return Err(DomainError::CursorStateNotHeld {
+                        consent_id: consent_id.to_string(),
+                        account_id: account_id.to_string(),
+                    });
+                }
+                None => {
+                    if head.sequence > 0 {
+                        warn!(
+                            consent_id,
+                            account_id,
+                            sequence = head.sequence,
+                            "start date on an account with commitments: starting a fork from the empty tree",
+                        );
+                    } else {
+                        info!(
+                            consent_id,
+                            account_id, "No previous commitment state — starting fresh",
+                        );
+                    }
+                    T::new()
+                }
             };
 
             commitment_info.prev_commitment_root = Some(tree.root());
@@ -537,6 +648,22 @@ where
                 },
             )
             .await?;
+
+        // RFC-0012: keep the lease alive for the next page, or for proving the
+        // whole sync on the last one. A sync longer than the lease must not
+        // become eligible for takeover while it is still streaming; and if it
+        // already was taken over, stop here rather than after the last page.
+        if let Some(handle) = commitment_info.head.as_mut() {
+            self.head_store
+                .renew(
+                    consent_id,
+                    account_id,
+                    handle,
+                    unix_now(),
+                    self.lease_secs(),
+                )
+                .await?;
+        }
 
         let tree = commitment_info
             .tree
@@ -576,16 +703,6 @@ where
 
         match inner_batch.state {
             BatchLoadingState::HasMore(next_inner_bi) => {
-                // RFC-0012: keep the lease alive for the next page. A sync
-                // longer than the lease must not become eligible for
-                // takeover while it is still streaming; and if it already
-                // was taken over, stop here rather than after the last page.
-                if let Some(handle) = commitment_info.head.as_mut() {
-                    let lease_secs = i64::try_from(self.lease.as_secs()).unwrap_or(i64::MAX);
-                    self.head_store
-                        .renew(consent_id, account_id, handle, unix_now(), lease_secs)
-                        .await?;
-                }
                 // Update tree size gauge
                 #[allow(clippy::cast_possible_wrap)]
                 self.metrics.commitment_tree_size.set(tree.len() as i64);
@@ -615,18 +732,16 @@ where
                     .expect("prev_commitment_root must exist after lazy init");
                 let transaction_count = tree.len() as u64;
 
-                // Persist state keyed to the outgoing cursor.
-                self.sync_state_store
-                    .store(consent_id, account_id, &cursor, &state)
+                let mut handle = commitment_info
+                    .head
+                    .take()
+                    .expect("lease taken on the first page");
+                self.store_state_as_holder(consent_id, account_id, &cursor, &state, &mut handle)
                     .await?;
 
                 // RFC-0012: advance the account's head under our lease. A
                 // conflict means the lease expired and was taken over, so
                 // this commitment must not be emitted.
-                let handle = commitment_info
-                    .head
-                    .take()
-                    .expect("lease taken on the first page");
                 let sequence = handle.head.sequence + 1;
                 self.head_store
                     .advance(
@@ -749,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn coalesce_added_then_modified_stays_added_and_added_then_removed_cancels() {
+    fn coalesce_added_then_modified_stays_added_and_added_then_removed_is_removed() {
         let out = coalesce_changes::<Fr>(vec![
             TransactionChange::Added(tx("a", 1)),
             TransactionChange::Modified(tx("a", 2)),
@@ -758,30 +873,32 @@ mod tests {
             TransactionChange::Modified(tx("c", 1)),
             removed("c"),
         ]);
-        assert_eq!(out.len(), 2);
+        assert_eq!(out.len(), 3);
         assert!(matches!(&out[0], TransactionChange::Added(t) if t.content_hash == [2; 32]));
-        assert!(matches!(&out[1], TransactionChange::Removed { id, .. } if id == "c"));
+        assert!(matches!(&out[1], TransactionChange::Removed { id, .. } if id == "b"));
+        assert!(matches!(&out[2], TransactionChange::Removed { id, .. } if id == "c"));
     }
 
-    /// A re-creation within one sync must not claim the key was absent from
-    /// the committed tree: the validator would check the membership
-    /// `prev_proof` of an `Added` as an absence proof and reject it. The
-    /// adapter cannot emit these sequences today (see `coalesce_changes`).
+    /// A re-creation within one sync stays an `Added`: only `prove_batch`
+    /// knows whether the committed tree holds the key.
     #[test]
-    fn coalesce_removed_or_modified_then_added_becomes_modified() {
+    fn coalesce_removed_or_modified_then_added_stays_added() {
         let out = coalesce_changes::<Fr>(vec![
             removed("a"),
             TransactionChange::Added(tx("a", 2)),
             TransactionChange::Modified(tx("b", 1)),
             TransactionChange::Added(tx("b", 2)),
+            TransactionChange::Added(tx("c", 1)),
+            removed("c"),
+            TransactionChange::Added(tx("c", 2)),
         ]);
-        assert_eq!(out.len(), 2);
-        assert!(
-            matches!(&out[0], TransactionChange::Modified(t) if t.id == "a" && t.content_hash == [2; 32])
-        );
-        assert!(
-            matches!(&out[1], TransactionChange::Modified(t) if t.id == "b" && t.content_hash == [2; 32])
-        );
+        assert_eq!(out.len(), 3);
+        for (change, id) in out.iter().zip(["a", "b", "c"]) {
+            assert!(
+                matches!(change, TransactionChange::Added(t) if t.id == id && t.content_hash == [2; 32]),
+                "{id}"
+            );
+        }
     }
 
     #[test]

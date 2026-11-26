@@ -7,8 +7,8 @@ the value is produced where the record data already is.
 The pipeline stage that uses it is
 [`bdp-sync-fingerprint`](../bdp-sync-fingerprint/). This crate classifies
 failures — `FingerprintError::is_retryable` separates a service that is down
-from a response that is malformed — and the stage decides what to do with the
-distinction.
+or answered incompletely from one that refused the request — and the stage
+decides what to do with the distinction.
 
 ## Architecture
 
@@ -150,7 +150,7 @@ The optional `tls` section exists only for what the flag cannot say:
 
 ```hocon
 tls {
-    ca_certificate = "/etc/ssl/fingerprint-ca.pem"  # a private CA, added to the platform roots
+    ca_certificate = "/etc/ssl/fingerprint-ca.pem"  # a private CA, trusted exclusively
     server_name = "fingerprint.internal"            # when the certificate names something else
 }
 ```

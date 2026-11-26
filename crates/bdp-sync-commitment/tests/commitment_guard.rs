@@ -31,8 +31,8 @@ use bdp_metrics::Metrics;
 use bdp_store::{CommitmentStoreKv, SyncHeadStoreKv};
 use bdp_sync_commitment::commitment::{CommitmentBatchInfo, TransactionSyncCommitment};
 use bdp_sync_commitment::{
-    CommitmentChange, CommitmentProof, CommitmentSupport, SyncCommitment, SyncCommitmentState,
-    SyncCommitmentStore,
+    CommitmentChange, CommitmentProof, CommitmentSupport, HeadHandle, SyncCommitment,
+    SyncCommitmentState, SyncCommitmentStore, SyncHead, SyncHeadStore,
 };
 use bdp_sync_commitment_verkle::{VerkleSyncCommitment, VerkleTreeState};
 use chrono::Utc;
@@ -810,8 +810,14 @@ impl TransactionSyncIntegration for ParkedIntegration {
 }
 
 fn options() -> LoadingOptions<CommitmentBatchInfo<MockBatchInfo, VerkleSyncCommitment>> {
+    options_after(After::StartDate(Utc::now()))
+}
+
+fn options_after(
+    after: After,
+) -> LoadingOptions<CommitmentBatchInfo<MockBatchInfo, VerkleSyncCommitment>> {
     LoadingOptions {
-        batch_info: CommitmentBatchInfo::try_from_after(After::StartDate(Utc::now())).unwrap(),
+        batch_info: CommitmentBatchInfo::try_from_after(after).unwrap(),
         end_timestamp: Utc::now(),
         worldwide_day: bdp_core::integration::worldwide_day::utc_day_ending_at(Utc::now()),
         settlement_currency: bdp_core::integration::types::Currency::UsDollar,
@@ -828,6 +834,18 @@ fn parked_stage(
     Arc<TestStage<ParkedIntegration>>,
     tokio::sync::oneshot::Sender<()>,
 ) {
+    parked_stage_on(make_store(), heads, lease, fail)
+}
+
+fn parked_stage_on(
+    store: Arc<TestStore>,
+    heads: Arc<TestHeads>,
+    lease: std::time::Duration,
+    fail: bool,
+) -> (
+    Arc<TestStage<ParkedIntegration>>,
+    tokio::sync::oneshot::Sender<()>,
+) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let inner = Arc::new(ParkedIntegration {
         gate: std::sync::Mutex::new(Some(rx)),
@@ -837,7 +855,7 @@ fn parked_stage(
     let stage = Arc::new(
         TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
             inner,
-            make_store(),
+            store,
             heads,
             lease,
             Arc::new(Metrics::new()),
@@ -851,7 +869,9 @@ fn parked_stage(
 #[tokio::test]
 async fn test_concurrent_sync_of_one_account_is_refused() {
     let heads = make_heads();
-    let (stage_a, release_a) = parked_stage(Arc::clone(&heads), LEASE, false);
+    let store = make_store();
+    let (stage_a, release_a) =
+        parked_stage_on(Arc::clone(&store), Arc::clone(&heads), LEASE, false);
     let a = {
         let stage = Arc::clone(&stage_a);
         tokio::spawn(async move { stage.load_changes("c", "a", "t", options()).await })
@@ -887,10 +907,19 @@ async fn test_concurrent_sync_of_one_account_is_refused() {
     assert_eq!(summary.sequence, 1);
 
     // After A advanced the head, B's account is free again and follows A.
-    let (stage_b2, release_b2) = parked_stage(Arc::clone(&heads), LEASE, false);
+    let (stage_b2, release_b2) = parked_stage_on(store, Arc::clone(&heads), LEASE, false);
     let b2 = tokio::spawn({
         let stage = Arc::clone(&stage_b2);
-        async move { stage.load_changes("c", "a", "t", options()).await }
+        async move {
+            stage
+                .load_changes(
+                    "c",
+                    "a",
+                    "t",
+                    options_after(After::Cursor("parked-cursor".into())),
+                )
+                .await
+        }
     });
     entered(&stage_b2).await;
     release_b2.send(()).unwrap();
@@ -1199,4 +1228,637 @@ async fn test_a_key_reported_on_two_pages_is_proved_once_with_the_last_content()
             "curr_proof must open commitment_root"
         );
     }
+}
+
+// ── Missing or mismatched tree state ──────────────────────────────────────
+
+/// The head as the next sync would find it; taking the lease also shows the
+/// failed sync gave it back.
+async fn head_sequence(heads: &TestHeads) -> u64 {
+    heads
+        .acquire("c", "a", [0xee; 16], Utc::now().timestamp(), 1)
+        .await
+        .expect("the lease was released")
+        .head
+        .sequence
+}
+
+/// A cursor nothing was stored for (expired, or never issued) is refused
+/// before the provider is asked, instead of restarting from an empty tree.
+#[tokio::test]
+async fn test_a_cursor_without_tree_state_is_refused() {
+    let heads = make_heads();
+    let (stage, release) = parked_stage(Arc::clone(&heads), LEASE, false);
+    release.send(()).unwrap();
+    let err = stage
+        .load_changes(
+            "c",
+            "a",
+            "t",
+            options_after(After::Cursor("never-issued".into())),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DomainError::CursorStateNotHeld { .. }),
+        "{err:?}"
+    );
+    assert!(
+        stage.inner_ref().gate.lock().unwrap().is_some(),
+        "the provider must not be asked"
+    );
+    assert_eq!(head_sequence(&heads).await, 0);
+}
+
+/// One sync of `changes` from `after`, ending at `cursor`, over shared stores.
+async fn sync_from(
+    store: &Arc<TestStore>,
+    heads: &Arc<TestHeads>,
+    after: After,
+    changes: Vec<TransactionChange>,
+    cursor: &str,
+) -> bdp_sync_commitment::BatchCommitment<<VerkleSyncCommitment as SyncCommitment>::Commitment> {
+    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
+        Arc::new(MockIntegration::with_cursor(changes, cursor)),
+        Arc::clone(store),
+        Arc::clone(heads),
+        LEASE,
+        Arc::new(Metrics::new()),
+    );
+    let out = stage
+        .load_changes("c", "a", "t", options_after(after))
+        .await
+        .unwrap();
+    let BatchLoadingState::Finished(summary) = out.state else {
+        panic!("finished")
+    };
+    summary
+}
+
+fn added(id: &str) -> Vec<TransactionChange> {
+    vec![TransactionChange::Added(make_tx(id))]
+}
+
+/// A client that lost the last response continues from the cursor before
+/// it: the commitment takes the next sequence and names the root it forked
+/// from.
+#[tokio::test]
+async fn test_continuing_from_an_older_cursor_is_accepted() {
+    let (store, heads) = (make_store(), make_heads());
+    let first = After::StartDate(Utc::now());
+    let s1 = sync_from(&store, &heads, first, added("one"), "cursor-1").await;
+    let after_1 = || After::Cursor("cursor-1".into());
+    let s2 = sync_from(&store, &heads, after_1(), added("two"), "cursor-2").await;
+    assert_eq!((s1.sequence, s2.sequence), (1, 2));
+
+    let s3 = sync_from(&store, &heads, after_1(), added("three"), "cursor-3").await;
+    assert_eq!(s3.sequence, 3);
+    assert_eq!(
+        s3.prev_commitment_root.as_ref(),
+        s1.commitment_root.as_ref()
+    );
+}
+
+/// A retried day on a time-windowed provider ends on the cursor the head
+/// already names; data that changed in between gives it another root.
+#[tokio::test]
+async fn test_a_retry_ending_on_the_head_cursor_under_another_root_is_accepted() {
+    let (store, heads) = (make_store(), make_heads());
+    let first = After::StartDate(Utc::now());
+    let s1 = sync_from(&store, &heads, first, added("one"), "cursor-1").await;
+    let after_1 = || After::Cursor("cursor-1".into());
+    let s2 = sync_from(&store, &heads, after_1(), added("two"), "cursor-2").await;
+
+    let retry = sync_from(&store, &heads, after_1(), added("late"), "cursor-2").await;
+    assert_eq!(retry.sequence, 3);
+    assert_eq!(
+        retry.prev_commitment_root.as_ref(),
+        s1.commitment_root.as_ref()
+    );
+    assert_ne!(retry.commitment_root.as_ref(), s2.commitment_root.as_ref());
+
+    let after_2 = After::Cursor("cursor-2".into());
+    let next = sync_from(&store, &heads, after_2, added("three"), "cursor-3").await;
+    assert_eq!(next.sequence, 4);
+    assert_eq!(
+        next.prev_commitment_root.as_ref(),
+        retry.commitment_root.as_ref()
+    );
+}
+
+/// A client that lost the response to its first sync has no cursor; its
+/// start date is accepted on an account with history and begins from the
+/// empty root under the next sequence.
+#[tokio::test]
+async fn test_a_start_date_on_an_account_with_commitments_is_accepted() {
+    let (store, heads) = (make_store(), make_heads());
+    let start = || After::StartDate(Utc::now());
+    let s1 = sync_from(&store, &heads, start(), added("one"), "cursor-1").await;
+    assert_eq!(s1.sequence, 1);
+
+    let s2 = sync_from(&store, &heads, start(), added("one"), "cursor-2").await;
+    assert_eq!(s2.sequence, 2);
+    assert_eq!(
+        s2.prev_commitment_root.as_ref(),
+        VerkleSyncCommitment::new().root().as_ref()
+    );
+}
+
+/// A store whose writes fail.
+struct FailingWrites(Arc<TestStore>);
+
+impl SyncCommitmentStore<VerkleTreeState> for FailingWrites {
+    async fn load(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+    ) -> Result<Option<VerkleTreeState>, DomainError> {
+        self.0.load(consent_id, account_id, cursor).await
+    }
+
+    async fn store(
+        &self,
+        _consent_id: &str,
+        _account_id: &str,
+        _cursor: &str,
+        _state: &VerkleTreeState,
+    ) -> Result<(), DomainError> {
+        Err(DomainError::Internal {
+            message: "the write failed".into(),
+        })
+    }
+
+    async fn version(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+    ) -> Result<Option<u64>, DomainError> {
+        self.0.version(consent_id, account_id, cursor).await
+    }
+
+    async fn store_if_version(
+        &self,
+        _consent_id: &str,
+        _account_id: &str,
+        _cursor: &str,
+        _state: &VerkleTreeState,
+        _expected: Option<u64>,
+    ) -> Result<bool, DomainError> {
+        Err(DomainError::Internal {
+            message: "the write failed".into(),
+        })
+    }
+}
+
+/// A store where a stale write lands right after the cursor's version is
+/// first read, as from a sync that lost the lease with its write in flight.
+struct StaleWriteLands(Arc<TestStore>, std::sync::Mutex<Option<VerkleTreeState>>);
+
+impl SyncCommitmentStore<VerkleTreeState> for StaleWriteLands {
+    async fn load(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+    ) -> Result<Option<VerkleTreeState>, DomainError> {
+        self.0.load(consent_id, account_id, cursor).await
+    }
+
+    async fn store(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+        state: &VerkleTreeState,
+    ) -> Result<(), DomainError> {
+        self.0.store(consent_id, account_id, cursor, state).await
+    }
+
+    async fn version(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+    ) -> Result<Option<u64>, DomainError> {
+        let version = self.0.version(consent_id, account_id, cursor).await?;
+        let stale = self.1.lock().unwrap().take();
+        if let Some(stale) = stale {
+            self.0.store(consent_id, account_id, cursor, &stale).await?;
+        }
+        Ok(version)
+    }
+
+    async fn store_if_version(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+        state: &VerkleTreeState,
+        expected: Option<u64>,
+    ) -> Result<bool, DomainError> {
+        self.0
+            .store_if_version(consent_id, account_id, cursor, state, expected)
+            .await
+    }
+}
+
+/// The lease holder writes over a stale state write that landed first, so
+/// the cursor holds the state its head names.
+#[tokio::test]
+async fn test_the_lease_holder_writes_over_a_stale_state_write() {
+    let (store, heads) = (make_store(), make_heads());
+    let mut stale = VerkleSyncCommitment::new();
+    stale.insert_element(&TransactionChange::Added(make_tx("stale")));
+    let holder = TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
+        Arc::new(MockIntegration::with_cursor(added("held"), "cursor-1")),
+        Arc::new(StaleWriteLands(
+            Arc::clone(&store),
+            std::sync::Mutex::new(Some(stale.to_state())),
+        )),
+        Arc::clone(&heads),
+        LEASE,
+        Arc::new(Metrics::new()),
+    );
+
+    let out = holder.load_changes("c", "a", "t", options()).await.unwrap();
+
+    let BatchLoadingState::Finished(summary) = out.state else {
+        panic!("finished")
+    };
+    assert_eq!(summary.sequence, 1);
+    assert_eq!(
+        stored_root(&store, "cursor-1").await,
+        summary.commitment_root.as_ref()
+    );
+}
+
+/// The root of the tree state stored under `cursor`.
+async fn stored_root(store: &TestStore, cursor: &str) -> Vec<u8> {
+    let state = store
+        .load("c", "a", cursor)
+        .await
+        .unwrap()
+        .expect("state under the cursor");
+    VerkleSyncCommitment::from_state(state)
+        .unwrap()
+        .root()
+        .as_ref()
+        .to_vec()
+}
+
+/// A store that parks a conditional state write until released, after its
+/// version read and lease re-check.
+struct ParkedWrite {
+    inner: Arc<TestStore>,
+    gate: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    entered: tokio::sync::Notify,
+}
+
+impl SyncCommitmentStore<VerkleTreeState> for ParkedWrite {
+    async fn load(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+    ) -> Result<Option<VerkleTreeState>, DomainError> {
+        self.inner.load(consent_id, account_id, cursor).await
+    }
+
+    async fn store(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+        state: &VerkleTreeState,
+    ) -> Result<(), DomainError> {
+        self.inner
+            .store(consent_id, account_id, cursor, state)
+            .await
+    }
+
+    async fn version(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+    ) -> Result<Option<u64>, DomainError> {
+        self.inner.version(consent_id, account_id, cursor).await
+    }
+
+    async fn store_if_version(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        cursor: &str,
+        state: &VerkleTreeState,
+        expected: Option<u64>,
+    ) -> Result<bool, DomainError> {
+        self.entered.notify_one();
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(released) = gate {
+            let _ = released.await;
+        }
+        self.inner
+            .store_if_version(consent_id, account_id, cursor, state, expected)
+            .await
+    }
+}
+
+/// A sync whose lease is taken over between its lease re-check and its state
+/// write is refused the write: the state of the sync that took over stays.
+#[tokio::test]
+async fn test_a_state_write_landing_after_a_takeover_is_refused() {
+    let (store, heads) = (make_store(), make_heads());
+    let (release_stale, gate) = tokio::sync::oneshot::channel();
+    let parked = Arc::new(ParkedWrite {
+        inner: Arc::clone(&store),
+        gate: std::sync::Mutex::new(Some(gate)),
+        entered: tokio::sync::Notify::new(),
+    });
+    let stale = TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
+        Arc::new(MockIntegration::with_cursor(added("stale"), "cursor-1")),
+        Arc::clone(&parked),
+        Arc::clone(&heads),
+        std::time::Duration::from_secs(0),
+        Arc::new(Metrics::new()),
+    );
+    let stale_task =
+        tokio::spawn(async move { stale.load_changes("c", "a", "t", options()).await });
+    parked.entered.notified().await;
+
+    let start = After::StartDate(Utc::now());
+    let fresh = sync_from(&store, &heads, start, added("fresh"), "cursor-1").await;
+    assert_eq!(fresh.sequence, 1);
+
+    release_stale.send(()).unwrap();
+    let err = stale_task.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, DomainError::TemporarilyUnavailable { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        stored_root(&store, "cursor-1").await,
+        fresh.commitment_root.as_ref()
+    );
+    assert_eq!(head_sequence(&heads).await, 1);
+}
+
+/// A failed state write leaves the head where it was, so the cursor the head
+/// names keeps its state and the next sync continues from it.
+#[tokio::test]
+async fn test_a_failed_state_write_does_not_advance_the_head() {
+    let (store, heads) = (make_store(), make_heads());
+    let start = After::StartDate(Utc::now());
+    let s1 = sync_from(&store, &heads, start, added("one"), "cursor-1").await;
+    assert_eq!(s1.sequence, 1);
+
+    let failing = TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
+        Arc::new(MockIntegration::with_cursor(added("two"), "cursor-2")),
+        Arc::new(FailingWrites(Arc::clone(&store))),
+        Arc::clone(&heads),
+        LEASE,
+        Arc::new(Metrics::new()),
+    );
+    let err = failing
+        .load_changes(
+            "c",
+            "a",
+            "t",
+            options_after(After::Cursor("cursor-1".into())),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
+
+    let after_1 = After::Cursor("cursor-1".into());
+    let s2 = sync_from(&store, &heads, after_1, added("two"), "cursor-2").await;
+    assert_eq!(s2.sequence, 2);
+}
+
+/// Tree state under the head's own cursor that does not open to the head's
+/// root is refused rather than extended.
+#[tokio::test]
+async fn test_tree_state_not_matching_the_head_root_is_refused() {
+    let heads = make_heads();
+    let store = make_store();
+    let (first, release) = parked_stage_on(Arc::clone(&store), Arc::clone(&heads), LEASE, false);
+    release.send(()).unwrap();
+    first.load_changes("c", "a", "t", options()).await.unwrap();
+
+    let mut other = VerkleSyncCommitment::new();
+    other.insert_element(&TransactionChange::Added(make_tx("not-committed")));
+    store
+        .store("c", "a", "parked-cursor", &other.to_state())
+        .await
+        .unwrap();
+
+    let (next, release) = parked_stage_on(store, Arc::clone(&heads), LEASE, false);
+    release.send(()).unwrap();
+    let err = next
+        .load_changes(
+            "c",
+            "a",
+            "t",
+            options_after(After::Cursor("parked-cursor".into())),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DomainError::InvalidCursor { .. }), "{err:?}");
+    assert_eq!(head_sequence(&heads).await, 1);
+}
+
+/// An `Added` for a key the committed tree already holds is proved as a
+/// `Modified` against the held value, or dropped when the value is the
+/// same: an `Added` would carry a membership proof where verifiers expect
+/// an absence proof.
+#[tokio::test]
+async fn test_an_added_for_a_committed_key_becomes_modified_or_is_dropped() {
+    let store = make_store();
+    seed_store(Arc::clone(&store), "seeded").await;
+
+    let unchanged = run_from_seed(
+        Arc::clone(&store),
+        vec![TransactionChange::Added(make_tx("seeded"))],
+    )
+    .await;
+    assert!(unchanged.is_empty(), "{} change(s)", unchanged.len());
+
+    let mut edited = make_tx("seeded");
+    edited.content_hash = [0x77; 32];
+    let output = run_from_seed(store, vec![TransactionChange::Added(edited)]).await;
+    assert_eq!(output.len(), 1);
+    assert!(
+        matches!(&output[0].change, TransactionChange::Modified(t) if t.content_hash == [0x77; 32])
+    );
+    let held: ark_bls12_381::Fr =
+        CommitmentSupport::value(&TransactionChange::Added(make_tx("seeded")));
+    assert_eq!(
+        output[0].prev_value,
+        Some(ark_ff::BigInteger::to_bytes_le(
+            &ark_ff::PrimeField::into_bigint(held)
+        ))
+    );
+    let prev_proof = output[0]
+        .prev_proof
+        .as_ref()
+        .expect("a committed key has a previous proof");
+    assert!(
+        VerkleSyncCommitment::verify(
+            &seeded_root("seeded"),
+            &id_hash("seeded"),
+            Some(&held),
+            prev_proof
+        ),
+        "prev_proof opens the previous root to the held value"
+    );
+}
+
+/// The root `seed_store(.., id)` leaves the tree at.
+fn seeded_root(id: &str) -> <VerkleSyncCommitment as SyncCommitment>::Commitment {
+    let mut tree = VerkleSyncCommitment::new();
+    tree.insert_element(&TransactionChange::Added(make_tx(id)));
+    tree.root()
+}
+
+/// A key re-reported as `Added` and then removed in one sync is removed from
+/// the tree that holds it; for a key the tree lacks, the removal is dropped.
+#[tokio::test]
+async fn test_an_added_then_removed_key_is_removed_when_committed() {
+    let store = make_store();
+    seed_store(Arc::clone(&store), "seeded").await;
+
+    let output = run_from_seed(
+        store,
+        vec![
+            TransactionChange::Added(make_tx("seeded")),
+            TransactionChange::Removed {
+                id: "seeded".into(),
+                id_hash: id_hash("seeded"),
+            },
+            TransactionChange::Added(make_tx("transient")),
+            TransactionChange::Removed {
+                id: "transient".into(),
+                id_hash: id_hash("transient"),
+            },
+        ],
+    )
+    .await;
+    assert_eq!(output.len(), 1);
+    assert!(matches!(&output[0].change, TransactionChange::Removed { id, .. } if id == "seeded"));
+}
+
+/// A key added, removed and added again in one sync is proved as an `Added`
+/// when the tree lacks it and as a `Modified` when the tree holds it.
+#[tokio::test]
+async fn test_a_key_added_again_after_a_removal_is_proved_by_what_the_tree_holds() {
+    let added_again = |id: &str| {
+        let mut again = make_tx(id);
+        again.content_hash = [0x77; 32];
+        vec![
+            TransactionChange::Added(make_tx(id)),
+            TransactionChange::Removed {
+                id: id.into(),
+                id_hash: id_hash(id),
+            },
+            TransactionChange::Added(again),
+        ]
+    };
+    let store = make_store();
+    seed_store(Arc::clone(&store), "seeded").await;
+
+    let output = run_from_seed(
+        store,
+        [added_again("seeded"), added_again("fresh")].concat(),
+    )
+    .await;
+
+    assert_eq!(output.len(), 2);
+    assert!(
+        matches!(&output[0].change, TransactionChange::Modified(t) if t.id == "seeded" && t.content_hash == [0x77; 32])
+    );
+    assert!(
+        matches!(&output[1].change, TransactionChange::Added(t) if t.id == "fresh" && t.content_hash == [0x77; 32])
+    );
+}
+
+/// A store that counts lease renewals.
+struct CountingHeads {
+    inner: Arc<TestHeads>,
+    renewals: std::sync::atomic::AtomicUsize,
+}
+
+impl SyncHeadStore for CountingHeads {
+    async fn acquire(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        holder: [u8; 16],
+        now: i64,
+        lease_secs: i64,
+    ) -> Result<HeadHandle, DomainError> {
+        self.inner
+            .acquire(consent_id, account_id, holder, now, lease_secs)
+            .await
+    }
+
+    async fn advance(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        handle: &HeadHandle,
+        head: SyncHead,
+    ) -> Result<(), DomainError> {
+        self.inner
+            .advance(consent_id, account_id, handle, head)
+            .await
+    }
+
+    async fn renew(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        handle: &mut HeadHandle,
+        now: i64,
+        lease_secs: i64,
+    ) -> Result<(), DomainError> {
+        self.renewals
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .renew(consent_id, account_id, handle, now, lease_secs)
+            .await
+    }
+
+    async fn release(
+        &self,
+        consent_id: &str,
+        account_id: &str,
+        handle: &HeadHandle,
+    ) -> Result<(), DomainError> {
+        self.inner.release(consent_id, account_id, handle).await
+    }
+}
+
+/// The lease is renewed after every page's fetch, the last one included, so
+/// proving a whole sync starts on a full lease.
+#[tokio::test]
+async fn test_the_lease_is_renewed_before_proving_a_single_page_sync() {
+    let heads = Arc::new(CountingHeads {
+        inner: make_heads(),
+        renewals: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let stage = TransactionSyncCommitment::<_, _, VerkleSyncCommitment, _>::new(
+        Arc::new(MockIntegration::new(vec![TransactionChange::Added(
+            make_tx("only"),
+        )])),
+        make_store(),
+        Arc::clone(&heads),
+        LEASE,
+        Arc::new(Metrics::new()),
+    );
+    let out = stage.load_changes("c", "a", "t", options()).await.unwrap();
+    assert!(matches!(out.state, BatchLoadingState::Finished(ref s) if s.sequence == 1));
+    // Once before proving, once right before the state is stored.
+    assert_eq!(heads.renewals.load(std::sync::atomic::Ordering::SeqCst), 2);
 }

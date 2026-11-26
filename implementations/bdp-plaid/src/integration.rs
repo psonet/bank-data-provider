@@ -348,8 +348,13 @@ impl ConsentIntegration for PlaidIntegration {
                 .map_err(plaid_to_domain)?;
 
             match response.item.error {
+                // An Item can still read clean past the expiry Plaid announced;
+                // the consent ends at that time all the same.
                 None => Ok(ConsentRefreshResult {
-                    status: ConsentRecordStatus::Authorized,
+                    status: match response.item.consent_expiration_time {
+                        Some(expiry) if expiry <= Utc::now() => ConsentRecordStatus::Expired,
+                        _ => ConsentRecordStatus::Authorized,
+                    },
                     provider_data,
                     error_detail: None,
                     error_code: None,
@@ -394,6 +399,8 @@ impl ConsentIntegration for PlaidIntegration {
         }
     }
 
+    /// A revoke retried after its consent write lost finds the Item already
+    /// removed by the first attempt, so "already gone" counts as revoked.
     fn revoke(
         &self,
         provider_data: &PlaidProviderData,
@@ -408,21 +415,30 @@ impl ConsentIntegration for PlaidIntegration {
                 }
             })?;
 
-            client
-                .item_remove(access_token)
-                .await
-                .map_err(plaid_to_domain)?;
-
-            info!(item_id = ?provider_data.item_id, "Plaid Item removed");
-            Ok(())
+            match client.item_remove(access_token).await {
+                Ok(()) => {
+                    info!(item_id = ?provider_data.item_id, "Plaid Item removed");
+                    Ok(())
+                }
+                Err(PlaidError::Api { ref error_code, .. })
+                    if error_code == "INVALID_ACCESS_TOKEN" || error_code == "ITEM_NOT_FOUND" =>
+                {
+                    info!(
+                        item_id = ?provider_data.item_id,
+                        %error_code,
+                        "Plaid Item already gone; treating revoke as success",
+                    );
+                    Ok(())
+                }
+                Err(e) => Err(plaid_to_domain(e)),
+            }
         }
     }
 
     /// Plaid uses `/item/remove` for both revoke and delete. By the time the
     /// deletion-cleanup workflow runs, the item has already been removed at
     /// revocation, so `/item/remove` returns `INVALID_ACCESS_TOKEN` (or
-    /// `ITEM_NOT_FOUND`) — which the default `delete = revoke` impl would
-    /// surface as a `ProviderError`, failing the workflow.
+    /// `ITEM_NOT_FOUND`).
     ///
     /// Override `delete` to be idempotent: still attempt `/item/remove` for
     /// non-revoked terminal states (Expired/Error, where the Item may still
@@ -729,15 +745,11 @@ impl ConsentIntegration for PlaidIntegration {
             });
         };
 
-        // Logging the derived `{country}:{bank_id}` pair (or routing
-        // value) is DH-1-safe: this is the public output that ships
-        // on the wire in Transaction. The raw IBAN / full account
-        // number is NEVER logged. See `pick_account_bank_identifier`
-        // doc comment for the trust-boundary rationale.
+        // Only the scheme: the identifier names the user's bank account and
+        // stays out of logs like the raw IBAN / account number it comes from.
         info!(
             account_id,
             scheme = %scheme,
-            bank_identifier = %bank_identifier,
             "Resolved per-account bank identifier from Plaid /auth/get",
         );
         Ok(Some(bank_identifier))
@@ -2631,6 +2643,71 @@ mod tests {
             .expect("delete must be a no-op when access_token is absent");
     }
 
+    // ── revoke() idempotency ────────────────────────────────────────────────
+
+    /// Revoke an authorized Item against a Plaid whose `/item/remove` answers
+    /// `status` with `body`.
+    async fn revoke_against(status: u16, body: serde_json::Value) -> Result<(), DomainError> {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/item/remove"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(PlaidClient::new_without_auth(&server.uri()));
+        let integration =
+            PlaidIntegration::new(client, delete_test_config(), Arc::new(Metrics::default()));
+        integration.revoke(&authorized_provider_data()).await
+    }
+
+    /// A revoke retried after its `/item/remove` went through finds the Item
+    /// gone: the revoke succeeded.
+    #[tokio::test]
+    async fn test_revoke_tolerates_invalid_access_token() {
+        let result = revoke_against(
+            400,
+            plaid_error_body(
+                "INVALID_INPUT",
+                "INVALID_ACCESS_TOKEN",
+                "provided access token is in an invalid format",
+            ),
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn test_revoke_tolerates_item_not_found() {
+        let result = revoke_against(
+            400,
+            plaid_error_body("ITEM_ERROR", "ITEM_NOT_FOUND", "the item does not exist"),
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn test_revoke_propagates_unexpected_api_error() {
+        let result = revoke_against(
+            400,
+            plaid_error_body(
+                "INVALID_INPUT",
+                "INVALID_API_KEYS",
+                "invalid client_id or secret provided",
+            ),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(DomainError::ProviderError { .. })),
+            "{result:?}"
+        );
+    }
+
     // ── Phase 3: bank-identifier resolution ─────────────────────────────────
     //
     // Helpers, `pick_account_bank_identifier` unit tests (P3-01..P3-06),
@@ -3464,6 +3541,35 @@ mod tests {
             .expect("RFC3339 timestamp literal is valid")
             .to_utc();
         assert_eq!(result.expires_at, Some(expected));
+    }
+
+    /// A clean item past its consent expiry → `Expired`.
+    #[tokio::test]
+    async fn test_refresh_consent_status_past_its_expiry_is_expired() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(item_get_response_body(
+                    "item-1",
+                    Some("2020-06-01T00:00:00Z"),
+                    None,
+                )),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let integration = make_integration(&server.uri(), "US");
+        let result = integration
+            .refresh_consent_status(&p3_provider_data())
+            .await
+            .expect("refresh must succeed");
+
+        assert_eq!(result.status, ConsentRecordStatus::Expired);
     }
 
     /// An item-level `ITEM_LOGIN_REQUIRED` error → `ReauthorizationRequired`.

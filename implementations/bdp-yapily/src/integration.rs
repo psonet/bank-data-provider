@@ -20,6 +20,7 @@ use bdp_metrics::{
 
 use crate::client::{self, YapilyClient};
 use crate::config::{MutabilityConfig, MutabilityStrategy};
+use crate::consent_callback_handler::DEFAULT_CONSENT_EXPIRATION_DAYS;
 use crate::{api_to_domain, api_to_raw, YapilyBatchInfo, PAGE_LIMIT};
 use bdp_core::account::Account;
 use bdp_core::consent::{
@@ -81,8 +82,6 @@ pub struct YapilyProviderData {
 ///
 /// These correspond to the query parameters on the callback URL.
 pub struct ConsentCallbackParams {
-    /// The consent access token (`consent` query param).
-    pub consent_token: String,
     /// The application user ID (`application-user-id` query param).
     pub application_user_id: String,
     /// The Yapily user UUID (`user-uuid` query param, optional).
@@ -100,8 +99,6 @@ pub struct ConsentCallbackParams {
     /// base64-encoded per Yapily docs). Captured here for
     /// `error_detail` diagnostics; not propagated to the client.
     pub error_description: Option<String>,
-    /// The Yapily consent ID (`consentId` query param, optional).
-    pub consent_id: Option<String>,
     /// The Yapily consent request ID (`consentRequestId` query param, optional).
     pub consent_request_id: Option<String>,
 }
@@ -526,6 +523,42 @@ impl ConsentIntegration for YapilyIntegration {
         }
     }
 
+    /// Only a first authorization: a reauthorization keeps its token and the first
+    /// hosted request, which still reports AUTHORIZED for the earlier grant.
+    async fn refresh_pending_authorization(
+        &self,
+        provider_data: &YapilyProviderData,
+    ) -> Result<Option<ConsentRefreshResult<YapilyProviderData>>, DomainError> {
+        let (None, None, Some(consent_request_id)) = (
+            &provider_data.consent_token,
+            &provider_data.yapily_consent_id,
+            &provider_data.yapily_consent_request_id,
+        ) else {
+            return Ok(None);
+        };
+        let mut refresh = self
+            .refresh_via_hosted_endpoint(provider_data, consent_request_id)
+            .await?;
+        if refresh.status != ConsentRecordStatus::Authorized {
+            return Ok(None);
+        }
+        if refresh.provider_data.consent_token.is_none()
+            || refresh.provider_data.yapily_consent_id.is_none()
+        {
+            warn!(
+                consent_request_id,
+                "Yapily reports the consent request authorized without credentials"
+            );
+            return Ok(None);
+        }
+        let now = Utc::now();
+        refresh.provider_data.last_confirmed_at = Some(now);
+        refresh
+            .expires_at
+            .get_or_insert_with(|| now + chrono::Duration::days(DEFAULT_CONSENT_EXPIRATION_DAYS));
+        Ok(Some(refresh))
+    }
+
     /// Revoke consent at Yapily.
     ///
     /// Calls `DELETE /consents/{consentId}` using the Yapily consent ID
@@ -765,7 +798,7 @@ impl ConsentIntegration for YapilyIntegration {
 
         info!(
             account_id,
-            bank_identifier = %bank_identifier,
+            scheme = %self.bank_identifier_scheme,
             "Resolved domestic bank code from IBAN",
         );
 
@@ -2458,6 +2491,234 @@ mod tests {
             matches!(err, DomainError::Internal { .. }),
             "Expected Internal error, got: {:?}",
             err
+        );
+    }
+
+    // ── Pending Authorization Refresh Tests ──────────────────────────────
+
+    /// Provider data of a consent awaiting its first authorization.
+    fn first_authorization_data(consent_request_id: &str) -> YapilyProviderData {
+        YapilyProviderData {
+            yapily_user_uuid: "uuid".to_string(),
+            yapily_consent_request_id: Some(consent_request_id.to_string()),
+            yapily_consent_id: None,
+            application_user_id: "installation-1".to_string(),
+            institution_id: "yapily-mock".to_string(),
+            authorization_url: None,
+            consent_token: None,
+            oauth_state: None,
+            reconfirm_by: None,
+            last_confirmed_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pending_refresh_settles_an_authorized_first_authorization() {
+        let server = MockServer::start().await;
+        let (integration, _consent_service, _store) = setup(&server).await;
+        let consent_request_id = "55555555-5555-5555-5555-555555555555";
+        let real_consent_id = "cccccccc-dddd-eeee-ffff-000000000000";
+        mock_get_hosted_consent_status(
+            &server,
+            consent_request_id,
+            "AUTHORIZED",
+            Some(real_consent_id),
+            Some("hosted-token"),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/consents/{real_consent_id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "meta": { "tracingId": "test-trace" },
+                "data": {
+                    "id": real_consent_id,
+                    "status": "AUTHORIZED",
+                    "expiresAt": "2030-01-02T03:04:05Z",
+                },
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let refresh = integration
+            .refresh_pending_authorization(&first_authorization_data(consent_request_id))
+            .await
+            .expect("lookup succeeds")
+            .expect("first authorization is settled");
+
+        assert_eq!(refresh.status, ConsentRecordStatus::Authorized);
+        assert_eq!(
+            refresh.provider_data.consent_token.as_deref(),
+            Some("hosted-token")
+        );
+        assert_eq!(
+            refresh.provider_data.yapily_consent_id.as_deref(),
+            Some(real_consent_id)
+        );
+        assert_eq!(
+            refresh.expires_at,
+            Some(
+                "2030-01-02T03:04:05Z"
+                    .parse::<DateTime<Utc>>()
+                    .expect("valid timestamp")
+            )
+        );
+        assert!(refresh.provider_data.last_confirmed_at.is_some());
+    }
+
+    /// A reauthorization keeps the token and the consent id; its first hosted
+    /// request still reports the earlier grant, so it is never read.
+    #[tokio::test]
+    async fn test_pending_refresh_does_not_settle_a_reauthorization() {
+        let server = MockServer::start().await;
+        let (integration, _consent_service, _store) = setup(&server).await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let consent_request_id = "66666666-6666-6666-6666-666666666666";
+        let with_token = YapilyProviderData {
+            consent_token: Some("old-token".to_string()),
+            ..first_authorization_data(consent_request_id)
+        };
+        let with_consent_id = YapilyProviderData {
+            yapily_consent_id: Some("dddddddd-eeee-ffff-0000-111111111111".to_string()),
+            ..first_authorization_data(consent_request_id)
+        };
+
+        for provider_data in [with_token, with_consent_id] {
+            let refresh = integration
+                .refresh_pending_authorization(&provider_data)
+                .await
+                .expect("no lookup to fail");
+            assert!(refresh.is_none(), "{provider_data:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pending_refresh_leaves_an_awaiting_consent_pending() {
+        let server = MockServer::start().await;
+        let (_integration, consent_service, store) = setup(&server).await;
+        let consent_request_id = "77777777-7777-7777-7777-777777777777";
+        mock_get_hosted_consent_status(
+            &server,
+            consent_request_id,
+            "AWAITING_AUTHORIZATION",
+            None,
+            None,
+        )
+        .await;
+        let updated_at = "2026-01-01T00:00:00Z"
+            .parse::<DateTime<Utc>>()
+            .expect("valid timestamp");
+        let record = ConsentRecord {
+            consent_id: "pending-first".to_string(),
+            institution_id: "bank-1".to_string(),
+            installation_id: "installation-1".to_string(),
+            redirect_url: "https://example.com".parse().expect("valid url"),
+            provider_data: first_authorization_data(consent_request_id),
+            processing_version: Default::default(),
+            bank_identifier_scheme: BankIdentifierScheme::Bic,
+            created_at: updated_at,
+            updated_at,
+            features: vec![],
+            state: ConsentRecordState::AwaitingAuthorization(AwaitingAuthorizationConsentState {
+                provider_ref: consent_request_id.to_string(),
+                authorization_url_expires_at: updated_at,
+            }),
+        };
+        store.save(record).await.expect("save");
+
+        let info = consent_service
+            .get_consent("pending-first", true)
+            .await
+            .expect("get_consent succeeds");
+
+        assert_eq!(info.status, bdp_core::consent::ConsentStatus::Pending);
+        let stored: ConsentRecord<YapilyProviderData> = store
+            .get_by_id("pending-first")
+            .await
+            .expect("store read")
+            .expect("consent exists");
+        assert_eq!(stored.updated_at, updated_at);
+    }
+
+    #[tokio::test]
+    async fn test_pending_refresh_does_not_settle_an_authorization_without_a_token() {
+        let server = MockServer::start().await;
+        let (integration, _consent_service, _store) = setup(&server).await;
+        let consent_request_id = "88888888-8888-8888-8888-888888888888";
+        let real_consent_id = "eeeeeeee-ffff-0000-1111-222222222222";
+        mock_get_hosted_consent_status(
+            &server,
+            consent_request_id,
+            "AUTHORIZED",
+            Some(real_consent_id),
+            None,
+        )
+        .await;
+        mock_get_consent_by_id(&server, real_consent_id, "AUTHORIZED", None).await;
+
+        let refresh = integration
+            .refresh_pending_authorization(&first_authorization_data(consent_request_id))
+            .await
+            .expect("lookup succeeds");
+
+        assert!(refresh.is_none(), "{refresh:?}");
+    }
+
+    #[tokio::test]
+    async fn test_pending_refresh_settles_nothing_but_an_authorization() {
+        for status in [
+            "AWAITING_AUTHORIZATION",
+            "REJECTED",
+            "EXPIRED",
+            "REVOKED",
+            "SOMETHING_NEW",
+        ] {
+            let server = MockServer::start().await;
+            let (integration, _consent_service, _store) = setup(&server).await;
+            let consent_request_id = "99999999-9999-9999-9999-999999999999";
+            mock_get_hosted_consent_status(&server, consent_request_id, status, None, None).await;
+
+            let refresh = integration
+                .refresh_pending_authorization(&first_authorization_data(consent_request_id))
+                .await
+                .expect("lookup succeeds");
+
+            assert!(refresh.is_none(), "{status}: {refresh:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pending_refresh_fails_when_the_authorized_consent_cannot_be_read() {
+        let server = MockServer::start().await;
+        let (integration, _consent_service, _store) = setup(&server).await;
+        let consent_request_id = "aaaaaaaa-1111-2222-3333-444444444444";
+        let real_consent_id = "ffffffff-0000-1111-2222-333333333333";
+        mock_get_hosted_consent_status(
+            &server,
+            consent_request_id,
+            "AUTHORIZED",
+            Some(real_consent_id),
+            Some("hosted-token"),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/consents/{real_consent_id}")))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = integration
+            .refresh_pending_authorization(&first_authorization_data(consent_request_id))
+            .await;
+
+        assert!(
+            matches!(result, Err(DomainError::ProviderError { .. })),
+            "{result:?}"
         );
     }
 

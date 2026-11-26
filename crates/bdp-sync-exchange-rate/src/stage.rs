@@ -103,8 +103,8 @@ pub enum NotConverted {
     /// deployment tolerates, under `refuse` mode (RFC-0018). The record
     /// still discloses the rate and its route in [`ConvertedChange::quoted`].
     RateOutOfTolerance,
-    /// The reference check could not judge the rate — no route, a bank not
-    /// fetched, an instant outside the window, the check disabled — and
+    /// The reference check could not judge the rate — no route, a bank whose
+    /// fetch failed, an instant outside the window, the check disabled — and
     /// under `refuse` mode only a checked rate settles a record
     /// (RFC-0018). The record still discloses the rate in
     /// [`ConvertedChange::quoted`], whose `reference` says why the check
@@ -414,7 +414,7 @@ fn reference_of(
             // reference rather than a wrong route.
             let Some(indices) = indices else {
                 warn!("a reference route's hop is missing from the session evidence");
-                return Err(ReferenceSkip::Unavailable);
+                return Err(ReferenceSkip::Inconsistent);
             };
             Ok(ReferenceRoute(indices))
         }
@@ -532,9 +532,9 @@ where
                     });
                 }
                 // Not retryable — a settlement currency the service does
-                // not quote into, an answer that cannot be matched to the
-                // queries — is a bug on one side or the other, which
-                // retrying only repeats. The page is served, and every
+                // not quote into, a batch it refused as too large — is a
+                // configuration or contract fault, which retrying only
+                // repeats. The page is served, and every
                 // record that needed a rate says why it has none.
                 Err(e) => {
                     warn!(
@@ -926,10 +926,8 @@ mod tests {
         )
     }
 
-    fn malformed() -> ExchangeRateError {
-        ExchangeRateError::MalformedResponse {
-            what: "batch answered ref 1 twice".into(),
-        }
+    fn batch_too_large() -> ExchangeRateError {
+        ExchangeRateError::BatchTooLarge
     }
 
     /// The page's distinct `(currency, instant)` pairs go to the source in
@@ -1022,8 +1020,8 @@ mod tests {
         assert_eq!(calls_counted(&metrics, "ok"), 1);
     }
 
-    /// A permanent failure of the call as a whole — the source cannot say
-    /// which queries an answer covers — serves the page, every record that
+    /// A permanent failure of the call as a whole — a service that breaks
+    /// the contract's batch bound — serves the page, every record that
     /// needed a rate saying the service failed; the rest are untouched.
     #[tokio::test]
     async fn a_permanent_call_failure_serves_the_page_with_service_error_on_the_looked_up_records()
@@ -1037,7 +1035,7 @@ mod tests {
                 (Currency::Euro, Currency::UsDollar),
                 Ok((1, 100_000_000_000_000_000)),
             )],
-            Some(malformed),
+            Some(batch_too_large),
         );
         let batch = stage
             .load_changes("consent", "account", "token", options(Currency::UsDollar))
@@ -1311,22 +1309,30 @@ mod tests {
 
     /// The ECB publishing EUR/USD 1.10 and EUR/GBP 0.86 every business day
     /// around the records' booking day, under a fixed certificate.
-    async fn reference(mode: ReferenceMode) -> Arc<ReferenceRates<FakeBank>> {
-        let ecb = FakeBank::new(
+    fn ecb() -> FakeBank {
+        FakeBank::new(
             "ECB",
             pso_cbr_currency("EUR"),
             &[("EUR", "USD", "1.10"), ("EUR", "GBP", "0.86")],
         )
-        .with_certificate(&[0x30, 0x01, 0xec], 1_700_000_000);
+        .with_certificate(&[0x30, 0x01, 0xec], 1_700_000_000)
+    }
+
+    /// A reference over `bank` that has not fetched anything yet.
+    fn unwarmed_reference(mode: ReferenceMode, bank: FakeBank) -> Arc<ReferenceRates<FakeBank>> {
         let clock = SteppedClock::starting(booked().date_naive());
         let config = ReferenceConfig {
             mode,
             ..ReferenceConfig::default()
         };
-        let rates = ReferenceRates::builder(&config)
-            .sources(vec![ecb])
+        ReferenceRates::builder(&config)
+            .sources(vec![bank])
             .clock(clock.reader())
-            .build();
+            .build()
+    }
+
+    async fn reference(mode: ReferenceMode) -> Arc<ReferenceRates<FakeBank>> {
+        let rates = unwarmed_reference(mode, ecb());
         rates.warm_start().await;
         rates
     }
@@ -1343,6 +1349,14 @@ mod tests {
         rates: Vec<((Currency, Currency), Quote)>,
         mode: ReferenceMode,
     ) -> (CheckedStage, Arc<Metrics>) {
+        checked_stage_over(changes, rates, reference(mode).await)
+    }
+
+    fn checked_stage_over(
+        changes: Vec<TransactionChange>,
+        rates: Vec<((Currency, Currency), Quote)>,
+        reference: Arc<ReferenceRates<FakeBank>>,
+    ) -> (CheckedStage, Arc<Metrics>) {
         let inner = Arc::new(MockInner {
             batch: Mutex::new(Some(ChangeBatch {
                 changes,
@@ -1353,7 +1367,7 @@ mod tests {
             rates: rates.into_iter().collect(),
             calls: Mutex::new(Vec::new()),
         };
-        let source = Arc::new(CheckedExchangeRateSource::new(table, reference(mode).await));
+        let source = Arc::new(CheckedExchangeRateSource::new(table, reference));
         let metrics = Arc::new(Metrics::new());
         (
             TransactionSyncExchangeRate::new(inner, source, Arc::clone(&metrics)),
@@ -1510,6 +1524,90 @@ mod tests {
             finished(batch.state).reference_evidence.is_none(),
             "nothing was checked, so there is no evidence to hand up"
         );
+    }
+
+    fn one_eur_record() -> Vec<TransactionChange> {
+        vec![TransactionChange::Added(tx(
+            "t1",
+            Currency::Euro,
+            100,
+            true,
+        ))]
+    }
+
+    fn eur_at_the_reference() -> Vec<((Currency, Currency), Quote)> {
+        vec![(
+            (Currency::Euro, Currency::UsDollar),
+            Ok((1, 100_000_000_000_000_000)),
+        )]
+    }
+
+    /// Under `refuse`, a bank still due its first answer fails the request
+    /// for a retry; once it has answered, the same page is served checked.
+    #[tokio::test]
+    async fn under_refuse_a_reference_still_due_fails_the_request_until_the_bank_answers() {
+        let reference = unwarmed_reference(ReferenceMode::Refuse, ecb());
+        let (stage, metrics) = checked_stage_over(
+            one_eur_record(),
+            eur_at_the_reference(),
+            Arc::clone(&reference),
+        );
+        let err = stage
+            .load_changes("c", "a", "tok", options(Currency::UsDollar))
+            .await
+            .expect_err("the request fails for a retry");
+        assert!(
+            matches!(err, DomainError::TemporarilyUnavailable { .. }),
+            "{err:?}"
+        );
+        assert_eq!(records_counted(&metrics, "service_error"), 0);
+        assert_eq!(records_counted(&metrics, "rate_unchecked"), 0);
+
+        reference.tick().await;
+        let (stage, _) = checked_stage_over(one_eur_record(), eur_at_the_reference(), reference);
+        let batch = stage
+            .load_changes("c", "a", "tok", options(Currency::UsDollar))
+            .await
+            .expect("the page is served");
+        assert!(batch.changes[0].settlement.is_ok());
+        assert!(
+            batch.changes[0]
+                .quoted
+                .as_ref()
+                .expect("disclosed")
+                .reference
+                .is_ok(),
+            "checked against the ECB"
+        );
+    }
+
+    /// Under `refuse`, a bank whose fetch failed is absent, not awaited: the
+    /// rate is withheld as unchecked and the page is served.
+    #[tokio::test]
+    async fn under_refuse_a_bank_whose_fetch_failed_leaves_the_rate_unchecked() {
+        let bank = ecb();
+        bank.set_failing(true);
+        let reference = unwarmed_reference(ReferenceMode::Refuse, bank);
+        reference.warm_start().await;
+        let (stage, metrics) =
+            checked_stage_over(one_eur_record(), eur_at_the_reference(), reference);
+        let batch = stage
+            .load_changes("c", "a", "tok", options(Currency::UsDollar))
+            .await
+            .expect("the page is served");
+        assert_eq!(
+            batch.changes[0].settlement,
+            Err(NotConverted::RateUnchecked)
+        );
+        assert_eq!(
+            batch.changes[0]
+                .quoted
+                .as_ref()
+                .expect("disclosed")
+                .reference,
+            Err(ReferenceSkip::Unavailable)
+        );
+        assert_eq!(records_counted(&metrics, "rate_unchecked"), 1);
     }
 
     /// The same page under `warn`: the rates are applied, and the skip is

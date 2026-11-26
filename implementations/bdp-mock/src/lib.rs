@@ -29,7 +29,7 @@ pub mod data_lifecycle;
 pub mod data_store;
 pub mod generator;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use base64::Engine;
@@ -176,6 +176,11 @@ fn parse_account_id(s: &str) -> Result<Uuid, DomainError> {
     })
 }
 
+/// `url` without its query, which carries the signature that authorizes it.
+fn without_query(url: &str) -> &str {
+    url.split_once('?').map_or(url, |(page, _)| page)
+}
+
 // ── MockIntegration ────────────────────────────────────────────────────
 
 /// Mock bank integration implementing all three provider traits.
@@ -188,10 +193,12 @@ pub struct MockIntegration {
     consent_config: ConsentConfig,
     bank_name: String,
     metrics: Arc<Metrics>,
-    url_signing_key: [u8; 32],
     /// The enclave-held key the sync cursors are tagged under (RFC-0019 B3),
     /// installed at boot.
     cursor_keys: CursorKeys,
+    /// Derived from the enclave key, which exists only once the TEE booted
+    /// over a pipeline that already holds this integration.
+    url_signing_key: OnceLock<[u8; 32]>,
 }
 
 impl MockIntegration {
@@ -203,7 +210,6 @@ impl MockIntegration {
         consent_config: ConsentConfig,
         bank_name: String,
         metrics: Arc<Metrics>,
-        url_signing_key: [u8; 32],
         cursor_keys: CursorKeys,
     ) -> Self {
         Self {
@@ -213,9 +219,49 @@ impl MockIntegration {
             consent_config,
             bank_name,
             metrics,
-            url_signing_key,
             cursor_keys,
+            url_signing_key: OnceLock::new(),
         }
+    }
+
+    /// Install the consent URL signing key, once.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a key is already installed.
+    pub fn set_url_signing_key(&self, key: [u8; 32]) {
+        // Not `expect`: its message would print the rejected key.
+        assert!(
+            self.url_signing_key.set(key).is_ok(),
+            "consent URL signing key is already installed"
+        );
+    }
+
+    /// A signed consent page URL for `consent_id`, and when it expires.
+    fn authorization_url(
+        &self,
+        consent_id: &str,
+        institution_id: &str,
+    ) -> Result<(String, DateTime<Utc>), DomainError> {
+        let key = self
+            .url_signing_key
+            .get()
+            .ok_or_else(|| DomainError::Internal {
+                message: "consent URL signing key is not installed".to_string(),
+            })?;
+        let expires_at = Utc::now()
+            + chrono::Duration::minutes(
+                self.consent_config.authorization_url_expiration_mins as i64,
+            );
+        let expires = expires_at.timestamp();
+        let sig =
+            consent_url::sign_expiring(key, "consent", &[consent_id, institution_id], expires);
+        // The query param stays `bank` — external test tooling parses it.
+        let url = format!(
+            "{}/consent?consent_id={}&bank={}&expires={}&sig={}",
+            self.consent_public_url, consent_id, institution_id, expires, sig
+        );
+        Ok((url, expires_at))
     }
 }
 
@@ -235,28 +281,15 @@ impl ConsentIntegration for MockIntegration {
         // Any caller-supplied institution id is accepted (trust model).
         let consent_id = Uuid::now_v7();
         let consent_id_str = consent_id.to_string();
-        let sig = consent_url::sign(
-            &self.url_signing_key,
-            "consent",
-            &[&consent_id_str, institution_id],
-        );
-        // The query param stays `bank` — external test tooling parses it.
-        let authorization_url = format!(
-            "{}/consent?consent_id={}&bank={}&sig={}",
-            self.consent_public_url, consent_id_str, institution_id, sig
-        );
+        let (authorization_url, authorization_url_expires_at) =
+            self.authorization_url(&consent_id_str, institution_id)?;
 
         info!(
             consent_id = %consent_id_str,
             institution_id,
-            %authorization_url,
+            authorization_url = without_query(&authorization_url),
             "Mock consent initialized",
         );
-
-        let authorization_url_expires_at = Utc::now()
-            + chrono::Duration::minutes(
-                self.consent_config.authorization_url_expiration_mins as i64,
-            );
 
         let init_result = ConsentInitResult {
             consent_id: consent_id_str.clone(),
@@ -370,26 +403,14 @@ impl ConsentIntegration for MockIntegration {
             });
         }
 
-        let sig = consent_url::sign(
-            &self.url_signing_key,
-            "consent",
-            &[consent_id_str, &provider_data.institution_id],
-        );
-        let authorization_url = format!(
-            "{}/consent?consent_id={}&bank={}&sig={}",
-            self.consent_public_url, consent_id_str, provider_data.institution_id, sig
-        );
+        let (authorization_url, authorization_url_expires_at) =
+            self.authorization_url(consent_id_str, &provider_data.institution_id)?;
 
         info!(
             consent_id = %consent_id_str,
-            %authorization_url,
+            authorization_url = without_query(&authorization_url),
             "Consent recovery: new authorization URL generated",
         );
-
-        let authorization_url_expires_at = Utc::now()
-            + chrono::Duration::minutes(
-                self.consent_config.authorization_url_expiration_mins as i64,
-            );
 
         // Mock provider has no per-reauthorization state to update.
         Ok((
@@ -682,11 +703,7 @@ impl AccountIntegration for MockIntegration {
             })
             .observe(api_start.elapsed().as_secs_f64());
 
-        info!(
-            consent_token,
-            count = accounts.len(),
-            "Mock accounts loaded"
-        );
+        info!(count = accounts.len(), "Mock accounts loaded");
 
         Ok(accounts.into_iter().map(Account::from).collect())
     }
@@ -736,6 +753,18 @@ mod tests {
 
     fn test_keys() -> CursorKeys {
         CursorKeys::installed([0x5C; 32])
+    }
+
+    #[test]
+    fn without_query_drops_the_signed_parameters() {
+        assert_eq!(
+            without_query("https://bank.example/consent?consent_id=c-1&bank=b&sig=0a1b"),
+            "https://bank.example/consent"
+        );
+        assert_eq!(
+            without_query("https://bank.example/consent"),
+            "https://bank.example/consent"
+        );
     }
 
     #[test]
@@ -855,6 +884,12 @@ mod tests {
     /// Build a `MockIntegration` around a lazy pool that never connects —
     /// `initialize` does not touch the data store.
     fn make_integration() -> MockIntegration {
+        let integration = make_integration_without_key();
+        integration.set_url_signing_key(TEST_URL_KEY);
+        integration
+    }
+
+    fn make_integration_without_key() -> MockIntegration {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgresql://unused:unused@localhost:9/unused")
             .expect("lazy pool must build without connecting");
@@ -865,7 +900,6 @@ mod tests {
             crate::config::ConsentConfig::default(),
             "Mock Bank".to_string(),
             Arc::new(Metrics::new()),
-            [0u8; 32],
             test_keys(),
         )
     }
@@ -949,6 +983,72 @@ mod tests {
             &record(Some(end + chrono::Duration::seconds(1))),
             end
         ));
+    }
+
+    const TEST_URL_KEY: [u8; 32] = [0x5A; 32];
+
+    /// The consent URL signs its institution and expiry, and expires when
+    /// the init result says it does.
+    #[tokio::test]
+    async fn test_initialize_signs_a_fresh_expiring_url() {
+        let integration = make_integration();
+        let (init_result, _) = integration
+            .initialize(
+                "mock-bank",
+                "GB",
+                "inst-1",
+                "https://app.example.com/done",
+                "en",
+            )
+            .await
+            .unwrap();
+
+        let url = &init_result.authorization_url;
+        let query = url.split_once('?').unwrap().1;
+        let param = |name: &str| {
+            query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
+                .unwrap()
+        };
+        let expires = init_result
+            .authorization_url_expires_at
+            .unwrap()
+            .timestamp();
+        assert_eq!(param("expires"), expires.to_string());
+        assert_eq!(
+            consent_url::verify_url(
+                &TEST_URL_KEY,
+                "consent",
+                &[&init_result.consent_id, "mock-bank"],
+                expires,
+                param("sig"),
+                Utc::now(),
+            ),
+            consent_url::UrlStatus::Valid
+        );
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "consent URL signing key is already installed")]
+    async fn test_url_signing_key_cannot_be_replaced() {
+        let integration = make_integration();
+        integration.set_url_signing_key([0x11; 32]);
+    }
+
+    #[tokio::test]
+    async fn test_initialize_without_url_signing_key_fails() {
+        let integration = make_integration_without_key();
+        let result = integration
+            .initialize(
+                "mock-bank",
+                "GB",
+                "inst-1",
+                "https://app.example.com/done",
+                "en",
+            )
+            .await;
+        assert!(matches!(result, Err(DomainError::Internal { .. })));
     }
 
     /// Any caller-supplied institution id is accepted (trust model) and

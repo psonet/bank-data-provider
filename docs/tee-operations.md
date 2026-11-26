@@ -23,7 +23,7 @@ that applies now.
 | Registration | Signed offline with the attester key, loaded from a file at boot, disclosed in every `SyncCommitment`; submitted to the L2 `EnclaveRegistry` by `cli attester register` (4.3) | — |
 | Verification | `bdp-sync-validator` (Rust + C FFI) and the CLI verify signatures, identity, manifest, SNP chain, registration and, under the disclosed SRS, the RFC-0003 proofs; `bdp-ra-tls` verifies peers | Verifier-side registry of trusted attesters and measurements |
 | Commitment SRS and tree | Fetched at startup from a pinned trusted source (`commitment.srs`, RFC-0010); its digest is in the runtime manifest; the production policy rejects the development SRS. Stem tree with true absence proofs (RFC-0011) | — |
-| Storage | Every store value sealed per record with XChaCha20-Poly1305 (RFC-0010, RFC-0014): consents and sync heads under the deployment key derived from the enclave secret, snapshots, tree states and held Plaid changes under a random key per UTC day kept in the store and dropped after 60 days (which erases them), heartbeats in plaintext; deleting a consent erases its snapshots, tree states, sync head and held Plaid changes, and a retention janitor deletes consents that can no longer produce data; transactions never persisted except the Plaid changes not yet delivered (RFC-0020) | Threshold (OPRF) derivation of the epoch keys, index-key blinding (design §5–6.4) |
+| Storage | Every store value sealed per record with XChaCha20-Poly1305 (RFC-0010, RFC-0014): consents and sync heads under the deployment key derived from the enclave secret, snapshots, tree states and held Plaid changes under a random key per UTC day kept in the store and dropped after 60 days (which erases them), heartbeats in plaintext; deleting a consent erases its snapshots, tree states, sync head and held Plaid changes, and a retention janitor, off by default (`consent.retention.enabled`), deletes consents that can no longer produce data; transactions never persisted except the Plaid changes not yet delivered (RFC-0020) | Threshold (OPRF) derivation of the epoch keys, index-key blinding (design §5–6.4) |
 | State continuity | One sync per account at a time across the deployment (lease with CAS), a signed per-account commitment sequence, refusal of a store that went backwards, quarantine of a cloned or restored instance (RFC-0012) | Reconciliation against an external finalized state (settlement path) |
 | What a verifier trusts | The manifest discloses the deployment's `jurisdiction` and the digests of the CA certificates the upstream client trusts exclusively (`upstream_pins`, schema 5); the production policy pairs the scheme with the jurisdiction and requires a pinned upstream the verifier lists; release fragments are signed by the release signing key and a verifier that lists it counts measurements only from signed fragments; the AMD CRL is verified and consulted (required in production), chip ids can be revoked by the verifier, and local-profile signing keys can be pinned (RFC-0016) | Fetching the CRL from the KDS inside the CLI; roots for TDX / Nitro profiles when they exist |
 | Settlement seals | One enclave signature per sync (`BatchSettlement.settle_sig`, tag 0x12) over the context, the manifest digest, the committed state, the total and the sums of the sync's pool seals, refused while any pool could still be sealed by a retry; a seal proposed per claimed pool, signed with the organisation's attester key over the batch's count and fold, and the committee's handle verified in the enclave under the key and tag the fingerprint service delivers with it, both disclosed with the seal (RFC-0015) | The L2 contract |
@@ -169,6 +169,8 @@ tee {
     peer_listen_address   = "[::]:8443"                     # serve the key to joiners
     peers                 = ["bdp-a:8443", "bdp-b:8443"]    # ask these when the cache misses
     peer_measurements     = ["8c1e…"]                       # who may join (own always allowed)
+    peer_tcb_floors       { snp = 21, microcode = 209 }     # required with peers or a listener
+    amd_crl_file          = "/etc/bdp/amd-milan.crl"        # required with peers or a listener
   }
 }
 ```
@@ -186,8 +188,10 @@ What happens at boot (RFC-0009 boot order: cache → peers → genesis):
    member in turn for the deployment's key, over `join_rounds` rounds
    with backoff (peers are often still booting during a rolling restart).
    Both sides must prove a measurement in the allow-list and the **same
-   runtime manifest**; with `peer_tcb_floors` and `amd_crl_file` set,
-   also the floors and a chain not on the revocation list. If no peer
+   runtime manifest**, the floors in `peer_tcb_floors`, a chain not on
+   the revocation list in `amd_crl_file` and a chip not in
+   `peer_revoked_chip_ids`. The first two are required whenever `peers` or
+   `peer_listen_address` is set; boot refuses the section without them. If no peer
    answers, the boot **fails**: a new identity here would fork the
    deployment and could not read a single existing consent (the store key
    derives from the seed). Set `allow_genesis = true` for the one boot
@@ -285,9 +289,13 @@ Pass `--after <sequence>:<root>` from the previous run to check
 policy flags, and `--amd-crl <file>` (section 10) for a SEV-SNP stream.
 
 The exit code is 1 whenever a signature, a proof or the commitment
-signature fails to verify, whatever the flags. Add `--require-production`
-to also gate on the policies (attestation, source, registration, an
-unattested stream); against the mock provider that gate fails by design
+signature fails to verify, or the stream's `SyncCommitment` lacks the
+enclave key, the commitment signature, the manifest or the sync time
+needed to verify them, whatever the flags. A stream that ends without a
+`SyncCommitment` verifies nothing; it fails under `--after` or
+`--require-production` and otherwise exits 0. Add
+`--require-production` to also gate on the policies (attestation, source,
+registration); against the mock provider that gate fails by design
 (`provider is mock`, `all-zero sealing key`, development SRS, no
 jurisdiction rule for `mock`, no upstream pinned). A production registry
 must carry `measurements`, `tcb_floors`, `srs_digests` and `upstream_pins`
@@ -771,7 +779,8 @@ wrong URL, key id or API key fails before any verification or signing.
 
 The CLI **verifies the document before signing**: on SEV-SNP the chain to
 AMD's roots, the report signature, the identity binding of the enclave key
-and manifest digest, debug and migration off, and the CRL when passed; the
+and manifest digest, debug and migration off, a report requested at VMPL 0,
+and the CRL when passed; the
 measurement and TCB that go into the registration are read out of the
 verified report, never typed. It also refuses a request whose
 `runtime_manifest` does not hash to its `rm_digest`. A local-profile
@@ -835,7 +844,7 @@ cli attester register \
   --registration registration.hex \
   --identity-request /var/lib/bdp/identity-request.json \
   --amd-crl milan.crl
-# SEV-SNP report verified: chain to AMD's roots, identity binding, debug and migration off, chain not revoked
+# SEV-SNP report verified: chain to AMD's roots, identity binding, debug and migration off, VMPL 0, chain not revoked
 # Product line: Milan (from the VCEK issuer)
 # Registration certifies the verified document (attester 0x5e4A…)
 # register transaction
@@ -1041,7 +1050,8 @@ Verification order, as the CLI does it and as a consumer should:
    (RFC-0016, section 10) — is checked against the verifier's
    `revoked_chip_ids`; the production policy refuses a chain it could not
    check, a stale list, an empty measurement list, empty TCB floors, a
-   masked or unbound chip id, and a VLEK-signed report. Pass `&[]` for
+   masked or unbound chip id, a VLEK-signed report, and a report requested
+   at a VMPL other than 0. Pass `&[]` for
    `crls` when the caller holds none. Both return the
    **measurement read from the verified document**; never trust a
    measurement from anywhere else. A local document's summary also names
@@ -1316,9 +1326,9 @@ scheme (§5–6: epoch KEKs derived by a threshold OPRF) is not built.
 | `consent_records` | Consent metadata and the provider tokens (`provider_data`) | **Sealed, `seed`** (6.2): the database, its backups and anyone with SQL access see ciphertext; readable for the life of the enclave identity |
 | `pending_index`, `provider_ref_index` | `installation_id:institution_id` / provider reference → consent id | Values sealed, `seed`; the lookup **keys are plaintext identifiers** (design §6.4 blinding is not built) |
 | `sync_heads` | Per-account commitment sequence, cursor, root and lease (RFC-0012) | Sealed, `seed`: losing a head breaks the account's chain, so it never expires with an epoch; erased with the consent |
-| `snapshots` | `transaction_id → SHA-256(content)` per `(consent, account, cursor)` | Sealed, `epoch` (6.4): unreadable once the day's epoch is dropped; 21-day TTL; erased with the consent on delete (RFC-0014) |
-| `sync_state` | Verkle tree state: KZG commitments and leaf hashes | Sealed, `epoch`; 21-day TTL; erased with the consent on delete (RFC-0014) |
-| `plaid_sync` | Per `(consent, account, cursor)`: the account's Plaid cursor and the transactions its stream reported that the submitter has not received yet (RFC-0020) | Sealed, `epoch` only (the configuration refuses another strategy); 21-day TTL; the next sync deletes its predecessor's state; erased with the consent on delete |
+| `snapshots` | `transaction_id → SHA-256(content)` per `(consent, account, cursor)` | Sealed, `epoch` (6.4): unreadable once the day's epoch is dropped; 60-day TTL; erased with the consent on delete (RFC-0014) |
+| `sync_state` | Verkle tree state: KZG commitments and leaf hashes | Sealed, `epoch`; 60-day TTL; erased with the consent on delete (RFC-0014) |
+| `plaid_sync` | Per `(consent, account, cursor)`: the account's Plaid cursor and the transactions its stream reported that the submitter has not received yet (RFC-0020) | Sealed, `epoch` only (the configuration refuses another strategy); 60-day TTL; the next sync deletes its predecessor's state; erased with the consent on delete |
 | `instances` | Instance heartbeats (RFC-0012) | Plaintext (`none`): 15-second liveness records |
 | `store_meta` | One row per UTC day, `epoch:<day>`: that day's epoch key (RFC-0014) | Sealed under the wrap key; inserted with compare-and-swap; dropped after `epoch_retention_days` |
 | `tee.snp.identity_cache_path` (a file, not in the KV store) | The SNP enclave seed | Ciphertext under an HKDF of `SNP_GET_DERIVED_KEY`, so only this guest on this chip (and, by default, this binary) can open it |
@@ -1554,14 +1564,15 @@ At startup the binary fetches the bytes (`file://`, a bare path or
 `http(s)://`; one attempt, no size cap — the pin is checked before
 anything is parsed), checks the pin (`SRS pin mismatch` is a startup
 failure), checks that the setup is built on the standard generators and
-that `e(τ·G₁, G₂) = e(G₁, τ·G₂)`, derives the tree's Lagrange basis and
+that `e(τᵏ⁺¹·G₁, G₂) = e(τᵏ·G₁, τ·G₂)` for every power, derives the tree's Lagrange basis and
 logs `KZG SRS installed from pinned source` with the `srs_digest`. The
 generator check matters: the RFC-0011 extension offset `H` is hashed to
 the curve independently of the setup, and its nothing-up-my-sleeve
 property assumes the basis is built on `G₁`; a setup on `s·G₁` for a
 known `s` would pass the pairing check and make `H` a known polynomial.
 Leaving the section out keeps the embedded development SRS and logs a
-warning; the mock provider runs that way.
+warning; the mock provider runs that way. Under `tee.platform = "snp"`
+the binary refuses to start without a ceremony SRS.
 
 The `srs_digest` covers the canonical bytes **including the Lagrange
 basis this release derives** from the ceremony's monomial points, so it
@@ -1578,7 +1589,9 @@ which fails if the derivation changes). This is the value to put in
 curve; it is not usable here.)
 
 The other non-development format, `bdp-srs-bin`, is those canonical bytes
-themselves (`KzgSrs::canonical_bytes`). **No shipped tool writes them**:
+themselves (`KzgSrs::canonical_bytes`); the Lagrange basis they carry is
+derived again from the monomial points on load and a mismatch is refused.
+**No shipped tool writes them**:
 `generate-srs` only regenerates the development SRS, and neither the CLI
 nor the servers can export. Producing a `bdp-srs-bin` file today means a
 Rust one-liner against `bdp-sync-commitment-verkle`:
@@ -1717,6 +1730,16 @@ the same kind of fork: the tree starts again from genesis (`Prev root`
 all-zero) while the sequence advances. That is the designed signal, not
 failover; to check that a surviving instance continued a stopped one's
 state, use `continue` with the last cursor and `--after`.
+
+A cursor the store holds no state for (expired, or never issued) is
+refused with `INVALID_ARGUMENT` and the typed `CursorStateNotHeldError`
+instead of being continued from an empty tree. A cursor whose stored
+state does not open to the root the head recorded for it is refused with
+`INVALID_ARGUMENT` too; neither emits a commitment. Tree states expire
+after `commitment.retention_days` while `sync_heads` rows do not, so an
+account left idle longer than that can only start again with a fresh
+`load`, which reads the requested day and not the days since its last
+cursor.
 
 **What a `REMOVED` change means.** On the snapshot-diff path (the mock,
 Yapily, Teller) the adapter reports a *mutable* record — one still
@@ -2499,6 +2522,12 @@ puts real digests there.
   the production policy therefore rejects it (`this verifier supports the
   VCEK only`). A cloud image that attests with a VLEK cannot be verified
   here; use a host that serves the VCEK chain.
+- **Only VMPL 0 reports are accepted under production.** A report states
+  the VMPL it was requested at; one requested from a less privileged
+  level, as a guest OS under an SVSM does, is rejected by the production
+  and peer policies
+  (`report was requested at VMPL 1, only VMPL 0 is accepted`), and
+  `cli attester sign` refuses to certify it.
 - **Trusted development roots.** A local-profile stream prints
   `Local key:`, the P-384 key that signed the document. With
   `local_attestation_keys` empty any key is accepted (the development
@@ -2601,14 +2630,20 @@ tee {
     peer_measurements     = ["8c1e…", "a04f…"]             # who may join; own measurement always allowed;
                                                            # disclosed in the runtime manifest
     join_timeout_secs     = 10                             # per peer
+    join_handshake_timeout_secs = 5                        # listener: TLS handshake deadline per joiner
+    max_joins_per_source  = 4                              # listener: connections per source address; joiners
+                                                           # behind a shared NAT or L4 proxy share it
     join_rounds           = 6                              # rounds over the peer list, with backoff
     allow_genesis         = false                          # peers configured but none answered: refuse (default)
                                                            # or start a NEW deployment identity (true, one boot)
-    peer_tcb_floors       { snp = 21, microcode = 209 }    # optional: floors a peer must report
-    amd_crl_file          = "/etc/bdp/amd-milan.crl"       # optional: revocation checked for peers' chains.
+    peer_tcb_floors       { snp = 21, microcode = 209 }    # floors a peer must report; required with
+                                                           # peers or peer_listen_address
+    peer_revoked_chip_ids = []                             # chip ids (hex, 64 bytes) no peer may run on
+    amd_crl_file          = "/etc/bdp/amd-milan.crl"       # revocation checked for peers' chains; required
+                                                           # with peers or peer_listen_address.
                                                            # The peer policy is the production one, so a list
                                                            # past its nextUpdate refuses EVERY joiner: refresh
-                                                           # it on AMD's cadence or leave it unset.
+                                                           # it on AMD's cadence.
                                                            # A file that is not a CRL fails at startup.
     kds {                                                  # RFC-0013: when the host provisions no certificate table
       enabled      = true                                  # fetch VCEK → ASK → ARK from AMD's KDS; verified to

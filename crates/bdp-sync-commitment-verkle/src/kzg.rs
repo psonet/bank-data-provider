@@ -430,14 +430,49 @@ impl<P: Pairing> KzgSrs<P> {
     }
 
     /// Parse canonical bytes (the embedded / `bdp-srs-bin` format).
+    ///
+    /// The Lagrange basis carried must be the one the monomial powers
+    /// derive: only the monomials are checked against `τ·G₂`.
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, SrsError> {
-        try_deserialize_srs(bytes)
+        let parsed = try_deserialize_srs::<P>(bytes)?;
+        if !parsed.lagrange_basis_matches_monomials() {
+            return Err(SrsError::Malformed(
+                "Lagrange basis is not the one the monomial powers derive".into(),
+            ));
+        }
+        Ok(parsed)
+    }
+
+    /// `g1_powers[i] = Σₖ cᵢ,ₖ · g1_monomial[k]` for every `i`, checked at
+    /// once over a random combination of the rows (see [`Self::halves_share_tau`]).
+    fn lagrange_basis_matches_monomials(&self) -> bool {
+        let seed = self.digest();
+        let row_weights: Vec<P::ScalarField> = (0..self.g1_powers.len())
+            .map(|i| setup_challenge(b"bdp-srs-lagrange-v1", &seed, i))
+            .collect();
+        let mut monomial_weights = vec![P::ScalarField::zero(); self.g1_monomial.len()];
+        for (weight, row) in row_weights
+            .iter()
+            .zip(lagrange_coefficients::<P::ScalarField>())
+        {
+            for (acc, c) in monomial_weights.iter_mut().zip(row) {
+                *acc += *weight * c;
+            }
+        }
+        match (
+            P::G1::msm(&self.g1_powers, &row_weights),
+            P::G1::msm(&self.g1_monomial, &monomial_weights),
+        ) {
+            (Ok(lagrange), Ok(monomial)) => lagrange == monomial,
+            _ => false,
+        }
     }
 
     /// The setup is a genuine `(G₁, τ·G₁, …, G₂, τ·G₂)` over the standard
     /// generators: `g1_monomial[0]` and `g2_gen` must be the curve's
-    /// generators, and the pairing check `e(τ·G₁, G₂) = e(G₁, τ·G₂)` must
-    /// hold so the G₁ and G₂ halves share the same `τ`.
+    /// generators, `τ` must be neither 0 nor 1, and
+    /// `e(τᵏ⁺¹·G₁, G₂) = e(τᵏ·G₁, τ·G₂)` must hold for every `k` so the G₁
+    /// powers are those of the `τ` in the G₂ half.
     ///
     /// The generator check matters for the extension offset `H` of
     /// RFC-0011: `H` is hashed to the curve independently of the setup, and
@@ -446,7 +481,13 @@ impl<P: Pairing> KzgSrs<P> {
     /// would pass the pairing check alone while making `H` the commitment
     /// to a known constant polynomial.
     pub fn is_consistent(&self) -> bool {
-        self.has_standard_generators() && self.halves_share_tau()
+        self.has_standard_generators() && self.tau_is_not_trivial() && self.halves_share_tau()
+    }
+
+    /// `τ·G₂` is neither the identity nor `G₂`: a setup over `τ = 0` or
+    /// `τ = 1` passes the pairing checks with a trapdoor anyone knows.
+    pub fn tau_is_not_trivial(&self) -> bool {
+        !self.tau_g2.is_zero() && self.tau_g2 != self.g2_gen
     }
 
     /// `g1_monomial[0] == G₁` and `g2_gen == G₂` (the standard generators).
@@ -455,13 +496,37 @@ impl<P: Pairing> KzgSrs<P> {
             && self.g2_gen == P::G2Affine::generator()
     }
 
-    /// `e(τ·G₁, G₂) = e(G₁, τ·G₂)`.
+    /// `e(τᵏ⁺¹·G₁, G₂) = e(τᵏ·G₁, τ·G₂)` for every `k`, checked at once over
+    /// a random combination whose coefficients hash the whole setup, so no
+    /// setup can be chosen to cancel a wrong power against another.
     pub fn halves_share_tau(&self) -> bool {
-        if self.g1_monomial.len() < 2 {
+        let n = self.g1_monomial.len();
+        if n < 2 {
             return false;
         }
-        P::pairing(self.g1_monomial[1], self.g2_gen) == P::pairing(self.g1_monomial[0], self.tau_g2)
+        let seed = self.digest();
+        let coefficients: Vec<P::ScalarField> = (0..n - 1)
+            .map(|k| setup_challenge(b"bdp-srs-powers-v1", &seed, k))
+            .collect();
+        let (Ok(higher), Ok(lower)) = (
+            P::G1::msm(&self.g1_monomial[1..], &coefficients),
+            P::G1::msm(&self.g1_monomial[..n - 1], &coefficients),
+        ) else {
+            return false;
+        };
+        P::pairing(higher.into_affine(), self.g2_gen)
+            == P::pairing(lower.into_affine(), self.tau_g2)
     }
+}
+
+/// The `index`-th coefficient of a check over a setup whose digest is `seed`.
+fn setup_challenge<F: PrimeField>(label: &[u8], seed: &[u8; 32], index: usize) -> F {
+    let hash = Sha256::new()
+        .chain_update(label)
+        .chain_update(seed)
+        .chain_update((index as u64).to_le_bytes())
+        .finalize();
+    F::from_le_bytes_mod_order(&hash)
 }
 
 /// Coefficient vectors of the Lagrange basis polynomials over `{0..255}`:
@@ -1817,6 +1882,58 @@ mod srs_provenance_tests {
             KzgSrs::<Bls12_381>::from_monomial(dev.g1_monomial.clone(), dev.g2_gen, dev.g2_gen)
                 .expect("builds");
         assert!(!broken.is_consistent());
+    }
+
+    /// A setup whose G₁ powers are not all powers of one `τ` is refused
+    /// even when its first two are.
+    #[test]
+    fn test_a_wrong_higher_power_is_rejected() {
+        let dev = embedded_dev_srs();
+        let mut monomial = dev.g1_monomial.clone();
+        monomial[5] = (<Bls12_381 as Pairing>::G1::from(monomial[5])
+            + <Bls12_381 as Pairing>::G1::generator())
+        .into_affine();
+        let srs =
+            KzgSrs::<Bls12_381>::from_monomial(monomial, dev.tau_g2, dev.g2_gen).expect("builds");
+        assert!(srs.has_standard_generators());
+        assert!(!srs.halves_share_tau());
+        assert!(!srs.is_consistent());
+    }
+
+    /// A setup over `τ = 1` or `τ = 0` passes the pairing checks with a
+    /// trapdoor anyone knows; it is refused.
+    #[test]
+    fn test_a_trivial_tau_is_rejected() {
+        let g1 = <Bls12_381 as Pairing>::G1Affine::generator();
+        let g2 = <Bls12_381 as Pairing>::G2Affine::generator();
+        let one = KzgSrs::<Bls12_381>::from_monomial(vec![g1; NODE_WIDTH], g2, g2).expect("builds");
+        assert!(one.has_standard_generators() && one.halves_share_tau());
+        assert!(!one.is_consistent());
+
+        let mut powers = vec![<Bls12_381 as Pairing>::G1Affine::zero(); NODE_WIDTH];
+        powers[0] = g1;
+        let zero = KzgSrs::<Bls12_381>::from_monomial(
+            powers,
+            <Bls12_381 as Pairing>::G2Affine::zero(),
+            g2,
+        )
+        .expect("builds");
+        assert!(zero.has_standard_generators() && zero.halves_share_tau());
+        assert!(!zero.is_consistent());
+    }
+
+    /// The canonical bytes carry the Lagrange basis; one that is not the
+    /// monomials' is refused on load.
+    #[test]
+    fn test_canonical_bytes_with_a_foreign_lagrange_basis_are_rejected() {
+        let mut bytes = embedded_dev_srs().canonical_bytes();
+        let point = bytes[3 * 48..4 * 48].to_vec();
+        bytes.copy_within(4 * 48..5 * 48, 3 * 48);
+        bytes[4 * 48..5 * 48].copy_from_slice(&point);
+        assert!(matches!(
+            KzgSrs::<Bls12_381>::from_canonical_bytes(&bytes),
+            Err(SrsError::Malformed(_))
+        ));
     }
 
     #[test]
