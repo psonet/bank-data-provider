@@ -247,7 +247,7 @@ jobs:
       # One comment that gets rewritten on each push rather than a new one per
       # run; `header` is what makes it sticky.
       - name: Coverage PR comment
-        uses: marocchino/sticky-pull-request-comment@773744901bac0e8cbb5a0dc842800d45e9b2b405 # v2.9.4
+        uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # v3.0.5
         with:
           header: coverage
           path: coverage/coverage.md
