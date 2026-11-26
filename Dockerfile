@@ -17,7 +17,7 @@ RUN apk add --no-cache ca-certificates
 
 # A static shell, for the entrypoint alone. `scratch` has none, and the snp
 # profile needs one command run before the server starts (see entrypoint.sh).
-FROM busybox:1.36-musl@sha256:3c6ae8008e2c2eedd141725c30b20d9c36b026eb796688f88205845ef17aa213 AS busybox
+FROM busybox:1.38-musl@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6 AS busybox
 
 FROM scratch AS runtime
 ARG BIN_NAME
