@@ -54,7 +54,7 @@ jobs:
           save-cache: "false"
 
       - name: Upload binaries
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bins
           path: dist/
@@ -212,7 +212,7 @@ jobs:
           cat "attestation-registry-${version}.json"
 
       - name: Upload the unsigned registry fragment
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: attestation-registry-unsigned
           path: attestation-registry-*.json
@@ -221,7 +221,7 @@ jobs:
       # The signing and publishing jobs run the same CLI this commit builds,
       # so neither of them needs a toolchain or the repository.
       - name: Upload the CLI
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-cli
           path: target/release/cli
@@ -287,7 +287,7 @@ jobs:
           bin/cli release verify --registry "attestation-registry-${version}.json" --signer "$RELEASE_SIGNING_PUBLIC_KEY"
 
       - name: Upload the signed registry fragment
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: attestation-registry
           path: attestation-registry-*.json
