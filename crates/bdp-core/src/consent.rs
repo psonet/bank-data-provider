@@ -660,9 +660,12 @@ where
                 return Err(changed_while(&expired_consent_id, "expired"));
             }
 
-            // Clean up the provider_ref index entry of the expired consent.
+            // Clean up the provider_ref index entry of the expired consent. A retry
+            // no longer finds it pending, so a failure is logged, not returned.
             if let Some(provider_ref) = stale_provider_ref {
-                self.store.delete_provider_ref(&provider_ref).await?;
+                if let Err(err) = self.store.delete_provider_ref(&provider_ref).await {
+                    warn!(%expired_consent_id, error = %err, "Could not drop the provider reference of an expired consent");
+                }
             }
         }
 
@@ -2128,6 +2131,7 @@ mod tests {
         saved: Mutex<Option<ConsentRecord<TestProviderData>>>,
         /// Replaces `record` right after the pending lookup answers.
         written_after_lookup: Mutex<Option<ConsentRecord<TestProviderData>>>,
+        provider_ref_unavailable: Mutex<bool>,
     }
 
     impl MockStore {
@@ -2137,6 +2141,7 @@ mod tests {
                 has_pending: Mutex::new(false),
                 saved: Mutex::new(None),
                 written_after_lookup: Mutex::new(None),
+                provider_ref_unavailable: Mutex::new(false),
             }
         }
 
@@ -2251,6 +2256,11 @@ mod tests {
         }
 
         async fn delete_provider_ref(&self, _provider_ref: &str) -> Result<(), DomainError> {
+            if *self.provider_ref_unavailable.lock().expect("lock poisoned") {
+                return Err(DomainError::Internal {
+                    message: "store unavailable".to_string(),
+                });
+            }
             Ok(())
         }
     }
@@ -3357,6 +3367,47 @@ mod tests {
             .expect("consent exists");
         assert_eq!(stored.status(), ConsentRecordStatus::Authorized);
         assert_eq!(stored.provider_data.token.as_deref(), Some("granted-token"));
+    }
+
+    /// The expired consent's provider reference cannot be dropped: a retry
+    /// would no longer find that consent, so the new one is created anyway.
+    #[tokio::test]
+    async fn test_initialize_consent_succeeds_when_the_expired_provider_ref_cannot_be_dropped() {
+        let mut pending = make_record(ConsentRecordStatus::AwaitingAuthorization);
+        pending.set_awaiting_authorization(
+            Utc::now() - Duration::seconds(600),
+            "stale-ref".to_string(),
+            Utc::now() - Duration::seconds(60),
+        );
+        let store = Arc::new(MockStore::with_record(pending).with_pending());
+        *store
+            .provider_ref_unavailable
+            .lock()
+            .expect("lock poisoned") = true;
+        let init_result = ConsentInitResult {
+            consent_id: "c-new".to_string(),
+            authorization_url: "https://bank.example.com/auth".to_string(),
+            authorization_url_expires_at: None,
+            features: vec![],
+            provider_ref: None,
+            processing_version: ProcessingVersion::current(),
+            bank_identifier_scheme: None,
+        };
+        let service = service_over(
+            mock_provider_for_init(init_result, TestProviderData { token: None }),
+            &store,
+        );
+
+        let result = service
+            .initialize_consent("TESTBANK", "US", "inst-1", "https://example.com", "en")
+            .await;
+
+        assert_eq!(
+            result.expect("initialize_consent succeeds").consent_id,
+            "c-new"
+        );
+        let saved = store.saved.lock().expect("lock poisoned").clone();
+        assert_eq!(saved.expect("the new consent is saved").consent_id, "c-new");
     }
 
     #[tokio::test]
