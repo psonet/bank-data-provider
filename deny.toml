@@ -141,8 +141,7 @@ allow-git = [
   "https://github.com/psonet/popsigner",
   # fp-client — the fingerprint service's client contract (RFC-0020): its
   # generated `fingerprint.v2` clients, canonical preimage, calendar and
-  # signed layouts, taken without its `blind` feature; pinned to a commit
-  # until its first release. A private repository, reached like
-  # pso-cbr-providers.
-  "https://github.com/psonet/fingerprint-service-next",
+  # signed layouts, taken without its `blind` feature; pinned to a
+  # release tag.
+  "https://github.com/outbe/fingerprint-service-next",
 ]
