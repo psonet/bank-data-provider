@@ -3653,8 +3653,8 @@ dependencies = [
 
 [[package]]
 name = "fp-canonical"
-version = "0.21.0"
-source = "git+https://github.com/psonet/fingerprint-service-next?rev=7c2613f7fb1ac2adf35f5794fab3fad2e835f886#7c2613f7fb1ac2adf35f5794fab3fad2e835f886"
+version = "0.22.0"
+source = "git+https://github.com/outbe/fingerprint-service-next?tag=v0.22.0#a8002c5f605f9f69fb7bfd1e640dd7e86d0acff7"
 dependencies = [
  "ed25519-dalek",
  "thiserror 2.0.18",
@@ -3662,8 +3662,8 @@ dependencies = [
 
 [[package]]
 name = "fp-client"
-version = "0.21.0"
-source = "git+https://github.com/psonet/fingerprint-service-next?rev=7c2613f7fb1ac2adf35f5794fab3fad2e835f886#7c2613f7fb1ac2adf35f5794fab3fad2e835f886"
+version = "0.22.0"
+source = "git+https://github.com/outbe/fingerprint-service-next?tag=v0.22.0#a8002c5f605f9f69fb7bfd1e640dd7e86d0acff7"
 dependencies = [
  "fp-canonical",
  "fp-proto",
@@ -3673,8 +3673,8 @@ dependencies = [
 
 [[package]]
 name = "fp-proto"
-version = "0.21.0"
-source = "git+https://github.com/psonet/fingerprint-service-next?rev=7c2613f7fb1ac2adf35f5794fab3fad2e835f886#7c2613f7fb1ac2adf35f5794fab3fad2e835f886"
+version = "0.22.0"
+source = "git+https://github.com/outbe/fingerprint-service-next?tag=v0.22.0#a8002c5f605f9f69fb7bfd1e640dd7e86d0acff7"
 dependencies = [
  "pilota",
  "volo",
