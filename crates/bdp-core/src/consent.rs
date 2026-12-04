@@ -1079,10 +1079,11 @@ where
             }
         })?;
 
-        let value = self
+        let identifier = self
             .provider
             .resolve_bank_identifier(
                 &record.provider_data,
+                record.bank_identifier_scheme,
                 consent_id,
                 &record.institution_id,
                 account_id,
@@ -1094,8 +1095,7 @@ where
                 account_id: account_id.to_string(),
                 reason: "provider resolved none".to_string(),
             })?;
-
-        Ok(BankIdentifier::new(record.bank_identifier_scheme, value))
+        Ok(identifier)
     }
 
     async fn get_processing_version(
@@ -1289,11 +1289,22 @@ mod tests {
                 + Send
                 + Sync,
         >,
+        /// What `resolve_bank_identifier` answers.
+        resolved: Option<BankIdentifier>,
     }
 
     impl ExtendMockProvider {
+        /// Resolves every account to `resolved`.
+        fn resolving(resolved: BankIdentifier) -> Self {
+            Self {
+                resolved: Some(resolved),
+                ..Self::not_supported()
+            }
+        }
+
         fn not_supported() -> Self {
             Self {
+                resolved: None,
                 extend_fn: Box::new(|_, _| {
                     Err(DomainError::NotSupported {
                         message: "Consent extension is not supported by this provider".to_string(),
@@ -1304,6 +1315,7 @@ mod tests {
 
         fn succeeds_with(reconfirm_by: Option<DateTime<Utc>>) -> Self {
             Self {
+                resolved: None,
                 extend_fn: Box::new(move |pd, _| {
                     Ok((
                         ConsentExtendResult {
@@ -1320,6 +1332,7 @@ mod tests {
 
         fn succeeds_with_authorization_url(url: String, expires_at: DateTime<Utc>) -> Self {
             Self {
+                resolved: None,
                 extend_fn: Box::new(move |pd, _| {
                     Ok((
                         ConsentExtendResult {
@@ -1384,6 +1397,18 @@ mod tests {
 
         fn consent_access_token(&self, provider_data: &Self::ProviderData) -> Option<String> {
             provider_data.token.clone()
+        }
+
+        fn resolve_bank_identifier(
+            &self,
+            _provider_data: &Self::ProviderData,
+            _scheme: BankIdentifierScheme,
+            _consent_id: &str,
+            _institution_id: &str,
+            _account_id: &str,
+        ) -> impl std::future::Future<Output = Result<Option<BankIdentifier>, DomainError>> + Send
+        {
+            std::future::ready(Ok(self.resolved.clone()))
         }
 
         fn extend_consent(
@@ -1581,6 +1606,23 @@ mod tests {
             err.to_string(),
             "No bank identifier for account acct-1 (consent c-1, institution bank-1): \
              provider resolved none"
+        );
+    }
+
+    /// The identifier a provider resolves is passed on as resolved,
+    /// whatever its scheme: an account may be identified under another
+    /// scheme than the consent's.
+    #[tokio::test]
+    async fn test_get_bank_identifier_passes_on_the_providers_scheme() {
+        let store = Arc::new(InMemoryConsentStore::new());
+        store.seed(make_authorized_record("c-1", vec![])).await;
+        let plaid = BankIdentifier::new(BankIdentifierScheme::Plaid, "ins_3".to_string());
+
+        let service = make_service(ExtendMockProvider::resolving(plaid.clone()), store).await;
+
+        assert_eq!(
+            service.get_bank_identifier("c-1", "acct-1").await.unwrap(),
+            plaid
         );
     }
 

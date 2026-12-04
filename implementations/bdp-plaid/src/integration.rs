@@ -36,8 +36,8 @@ use bdp_integration::{
 };
 
 use crate::client::{
-    AuthGetResponse, CreateLinkTokenRequest, PlaidClient, PlaidError, PlaidTransaction,
-    TransactionsUpdateStatus,
+    AuthGetResponse, CreateLinkTokenRequest, PlaidAccount, PlaidClient, PlaidError, PlaidItem,
+    PlaidTransaction, TransactionsUpdateStatus,
 };
 use crate::config::PlaidConfig;
 use crate::cursor::{compute_scope_hash, PlaidCursorState};
@@ -239,15 +239,17 @@ impl ConsentIntegration for PlaidIntegration {
             let response = client
                 .create_link_token(&CreateLinkTokenRequest {
                     client_user_id: &installation_id,
-                    // Auth is required (not required-if-supported) so every
-                    // linkable account can produce a bank identifier from its
-                    // ACH numbers: Link filters institutions and account
-                    // selection to auth-capable ones, and the bank's OAuth flow
-                    // requests account-number access (avoids ACCESS_NOT_GRANTED
-                    // on /auth/get).
-                    products: &["transactions", "auth"],
+                    // Auth wherever the institution supports it, so the bank's
+                    // OAuth flow asks for account-number access and a checking
+                    // or savings account yields its real bank identifier. Not
+                    // in `products`: that would make Link offer only accounts
+                    // Auth covers, and hide card accounts and card-only
+                    // institutions, which are identified by Plaid's own
+                    // institution id instead (`resolve_bank_identifier`).
+                    products: &["transactions"],
                     additional_consented_products: &[],
-                    required_if_supported_products: &[],
+                    required_if_supported_products: &["auth"],
+                    account_filters: LINKABLE_ACCOUNTS,
                     country_codes: codes.as_slice(),
                     language,
                     webhook_url: config.webhook_url.as_deref(),
@@ -515,17 +517,29 @@ impl ConsentIntegration for PlaidIntegration {
                 .unwrap_or_else(|| config.callback_url.clone());
 
             // Create link token in update mode (passing existing access_token).
-            // Auth is required so every linkable account can produce a bank
-            // identifier from its ACH numbers; Link filters account selection
-            // to auth-capable accounts. This is also Plaid's documented
-            // ACCESS_NOT_GRANTED remedy (Update Mode Product Validation).
+            // Where the institution supports Auth, ask for it again: Plaid's
+            // documented ACCESS_NOT_GRANTED remedy (Update Mode Product
+            // Validation), so a user who withheld account numbers can grant
+            // them. Plaid refuses the product for an Item whose institution
+            // has no Auth (a card issuer), so it is not asked for there.
+            let item = client
+                .item_get(access_token)
+                .await
+                .map_err(plaid_to_domain)?
+                .item;
+            let products: &[&str] = if item_offers_auth(&item) {
+                &["auth"]
+            } else {
+                &[]
+            };
             let codes = config.country_codes();
             let response = client
                 .create_link_token(&CreateLinkTokenRequest {
                     client_user_id: &provider_data.client_user_id,
-                    products: &["auth"],
+                    products,
                     additional_consented_products: &[],
                     required_if_supported_products: &[],
+                    account_filters: &[],
                     country_codes: codes.as_slice(),
                     language,
                     webhook_url: config.webhook_url.as_deref(),
@@ -615,6 +629,7 @@ impl ConsentIntegration for PlaidIntegration {
                     additional_consented_products: &["auth"],
                     // Forbidden in update mode.
                     required_if_supported_products: &[],
+                    account_filters: &[],
                     country_codes: codes.as_slice(),
                     language: &config.language,
                     webhook_url: config.webhook_url.as_deref(),
@@ -673,13 +688,35 @@ impl ConsentIntegration for PlaidIntegration {
         provider_data.item_id.clone()
     }
 
+    /// The account's bank identifier: the real one wherever Plaid can get
+    /// it, Plaid's own institution id where it cannot.
+    ///
+    /// - A checking, savings or cash-management account at an Item whose
+    ///   institution supports Auth must yield its routing number (or the bank
+    ///   code of its IBAN) under the deployment's scheme. A user who withheld
+    ///   the numbers (`ACCESS_NOT_GRANTED`), or an account Auth has no entry
+    ///   for, fails with [`DomainError::BankIdentifierUnavailable`]: recovering
+    ///   the consent asks for them again.
+    /// - A prepaid account yields its numbers where Auth has them.
+    /// - Any other account (a card, PayPal), a prepaid account without
+    ///   numbers, and every account at an institution without Auth is
+    ///   identified as `plaid:<institution_id>`: the bank issues no identifier
+    ///   Plaid can read for it.
+    ///
+    /// A transient failure of any call fails the resolution; it never falls
+    /// back, or one account's identifier would change with the weather.
+    ///
+    /// The scheme of a real identifier is this deployment's
+    /// ([`PlaidConfig::bank_identifier_scheme`]), the one every consent here
+    /// is created with, so `_scheme` adds nothing.
     async fn resolve_bank_identifier(
         &self,
         provider_data: &Self::ProviderData,
+        _scheme: BankIdentifierScheme,
         consent_id: &str,
         institution_id: &str,
         account_id: &str,
-    ) -> Result<Option<String>, DomainError> {
+    ) -> Result<Option<BankIdentifier>, DomainError> {
         // Defensive guard: an empty `account_id` cannot match any Plaid
         // response entry; short-circuit without making an HTTP call
         // (Security R2 — minimize requests carrying sensitive tokens).
@@ -691,10 +728,9 @@ impl ConsentIntegration for PlaidIntegration {
             return Ok(None);
         };
 
-        let scheme = self.config.bank_identifier_scheme();
-
         // Metric: provider_api_calls_total / provider_api_latency_seconds
-        // labeled (provider="plaid", operation="resolve_bank_identifier").
+        // labeled (provider="plaid", operation="resolve_bank_identifier"),
+        // over the whole resolution.
         let op_label = ProviderOpLabel {
             provider: "plaid".into(),
             operation: "resolve_bank_identifier".into(),
@@ -704,55 +740,20 @@ impl ConsentIntegration for PlaidIntegration {
             .get_or_create(&op_label)
             .inc();
         let start = Instant::now();
-
-        let auth = self
-            .client
-            .auth_get(access_token, &[account_id.to_string()])
-            .await
-            .map_err(|e| {
-                warn!(
-                    account_id,
-                    error = %e,
-                    "Plaid /auth/get failed during bank identifier resolution",
-                );
-                plaid_to_domain(e)
-            });
-
-        let elapsed = start.elapsed().as_secs_f64();
-        self.metrics
-            .provider_api_latency_seconds
-            .get_or_create(&op_label)
-            .observe(elapsed);
-
-        let auth = auth?;
-
-        // With the auth product required on every link token, each linkable
-        // account must have an /auth/get entry — a missing one means the
-        // grant or account state is broken, so fail instead of degrading.
-        let Some(bank_identifier) = pick_account_bank_identifier(scheme, &auth, account_id) else {
-            warn!(
+        let resolved = self
+            .resolve_account_bank_identifier(
+                access_token,
+                provider_data,
                 consent_id,
                 institution_id,
                 account_id,
-                scheme = %scheme,
-                "Plaid /auth/get has no bank identifier for the account",
-            );
-            return Err(DomainError::BankIdentifierUnavailable {
-                consent_id: consent_id.to_string(),
-                institution_id: institution_id.to_string(),
-                account_id: account_id.to_string(),
-                reason: "not in Plaid auth data".to_string(),
-            });
-        };
-
-        // Only the scheme: the identifier names the user's bank account and
-        // stays out of logs like the raw IBAN / account number it comes from.
-        info!(
-            account_id,
-            scheme = %scheme,
-            "Resolved per-account bank identifier from Plaid /auth/get",
-        );
-        Ok(Some(bank_identifier))
+            )
+            .await;
+        self.metrics
+            .provider_api_latency_seconds
+            .get_or_create(&op_label)
+            .observe(start.elapsed().as_secs_f64());
+        resolved.map(Some)
     }
 }
 
@@ -814,6 +815,192 @@ pub(crate) fn pick_account_bank_identifier(
 
 // ── AccountIntegration ────────────────────────────────────────────────
 
+impl PlaidIntegration {
+    /// The body of [`ConsentIntegration::resolve_bank_identifier`] for an
+    /// authorized consent (rules there).
+    async fn resolve_account_bank_identifier(
+        &self,
+        access_token: &str,
+        provider_data: &PlaidProviderData,
+        consent_id: &str,
+        institution_id: &str,
+        account_id: &str,
+    ) -> Result<BankIdentifier, DomainError> {
+        let unavailable = |reason: &str| DomainError::BankIdentifierUnavailable {
+            consent_id: consent_id.to_string(),
+            institution_id: institution_id.to_string(),
+            account_id: account_id.to_string(),
+            reason: reason.to_string(),
+        };
+        let failed = |call: &'static str| {
+            move |e: PlaidError| {
+                warn!(account_id, error = %e, "Plaid {call} failed during bank identifier resolution");
+                plaid_to_domain(e)
+            }
+        };
+
+        let item = self
+            .client
+            .item_get(access_token)
+            .await
+            .map_err(failed("/item/get"))?
+            .item;
+        let accounts = self
+            .client
+            .accounts_get(access_token)
+            .await
+            .map_err(failed("/accounts/get"))?
+            .accounts;
+        let Some(account) = accounts.iter().find(|a| a.account_id == account_id) else {
+            warn!(
+                consent_id,
+                institution_id, account_id, "Account is not on the Plaid Item"
+            );
+            return Err(unavailable("account not on the Plaid Item"));
+        };
+
+        let coverage = auth_coverage(account);
+        if coverage != AuthCoverage::None && item_offers_auth(&item) {
+            let scheme = self.config.bank_identifier_scheme();
+            let numbers = match self
+                .client
+                .auth_get(access_token, &[account_id.to_string()])
+                .await
+            {
+                Ok(auth) => pick_account_bank_identifier(scheme, &auth, account_id),
+                // The user did not share the account's numbers. They exist,
+                // so the account is not identified any other way: recovery
+                // asks for them again.
+                Err(PlaidError::Api { error_code, .. }) if error_code == "ACCESS_NOT_GRANTED" => {
+                    warn!(
+                        consent_id,
+                        institution_id, account_id, "Plaid account numbers were not shared"
+                    );
+                    return Err(unavailable(
+                        "account numbers not shared (ACCESS_NOT_GRANTED); recover the consent",
+                    ));
+                }
+                // Auth covers none of the Item's accounts after all.
+                Err(PlaidError::Api { error_code, .. })
+                    if coverage == AuthCoverage::IfNumbered && error_code == "NO_AUTH_ACCOUNTS" =>
+                {
+                    None
+                }
+                Err(e) => return Err(failed("/auth/get")(e)),
+            };
+            match (numbers, coverage) {
+                (Some(value), _) => {
+                    // Only the scheme: the identifier names the user's bank
+                    // and stays out of logs like the raw IBAN / account
+                    // number it comes from.
+                    info!(account_id, scheme = %scheme, "Resolved per-account bank identifier from Plaid /auth/get");
+                    return Ok(BankIdentifier::new(scheme, value));
+                }
+                (None, AuthCoverage::Required) => {
+                    warn!(consent_id, institution_id, account_id, scheme = %scheme, "Plaid /auth/get has no bank identifier for the account");
+                    return Err(unavailable("not in Plaid auth data"));
+                }
+                (None, _) => {}
+            }
+        }
+
+        // No bank-issued identifier Plaid can read: Plaid's own id of the
+        // institution, the freshest first.
+        let institution = item
+            .institution_id
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                provider_data
+                    .institution_id
+                    .clone()
+                    .filter(|id| !id.is_empty())
+            })
+            .or_else(|| Some(institution_id.to_string()).filter(|id| !id.is_empty()));
+        let Some(institution) = institution else {
+            warn!(
+                consent_id,
+                account_id, "No Plaid institution id to identify the account by"
+            );
+            return Err(unavailable(
+                "no Plaid institution id for an account without bank numbers",
+            ));
+        };
+        info!(
+            account_id,
+            account_type = %account.account_type,
+            subtype = account.subtype.as_deref().unwrap_or(""),
+            "Identified Plaid account by its institution id",
+        );
+        Ok(BankIdentifier::new(
+            BankIdentifierScheme::Plaid,
+            institution,
+        ))
+    }
+}
+
+/// The accounts a consent can include, as Plaid types each with its
+/// subtypes: deposit accounts and cards a user spends from. Link offers only
+/// these (`account_filters`) and `list_accounts` lists only these, since a
+/// bank's own OAuth screen can share others. Health-savings and benefit
+/// (EBT) accounts are left out on purpose: their records are health and
+/// benefit data.
+const LINKABLE_ACCOUNTS: &[(&str, &[&str])] = &[
+    (
+        "depository",
+        &[
+            "checking",
+            "savings",
+            "cash management",
+            "prepaid",
+            "paypal",
+        ],
+    ),
+    ("credit", &["credit card", "paypal"]),
+];
+
+/// Whether a consent can include the account (see [`LINKABLE_ACCOUNTS`]).
+fn is_linkable(account: &PlaidAccount) -> bool {
+    LINKABLE_ACCOUNTS.iter().any(|(account_type, subtypes)| {
+        *account_type == account.account_type
+            && account
+                .subtype
+                .as_deref()
+                .is_some_and(|subtype| subtypes.contains(&subtype))
+    })
+}
+
+/// How far Plaid's Auth product covers an account's numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthCoverage {
+    /// Checking, savings and cash management: Auth returns their numbers
+    /// wherever the institution supports it.
+    Required,
+    /// Prepaid: Auth returns numbers for some.
+    IfNumbered,
+    /// Cards, PayPal and the rest: Auth never does.
+    None,
+}
+
+fn auth_coverage(account: &PlaidAccount) -> AuthCoverage {
+    if account.account_type != "depository" {
+        return AuthCoverage::None;
+    }
+    match account.subtype.as_deref() {
+        Some("checking" | "savings" | "cash management") => AuthCoverage::Required,
+        Some("prepaid") => AuthCoverage::IfNumbered,
+        _ => AuthCoverage::None,
+    }
+}
+
+/// Whether the Item's institution supports Auth: added to the Item, or
+/// available to it.
+fn item_offers_auth(item: &PlaidItem) -> bool {
+    item.products
+        .iter()
+        .chain(&item.available_products)
+        .any(|product| product == "auth")
+}
+
 impl AccountIntegration for PlaidIntegration {
     fn list_accounts(
         &self,
@@ -822,9 +1009,6 @@ impl AccountIntegration for PlaidIntegration {
         let client = Arc::clone(&self.client);
         let metrics = Arc::clone(&self.metrics);
         let consent_token = consent_token.to_string();
-        // Capture the scheme outside the async move so the closure
-        // remains `Send + 'static`.
-        let scheme = self.config.bank_identifier_scheme();
 
         async move {
             let op_label = ProviderOpLabel {
@@ -837,8 +1021,9 @@ impl AccountIntegration for PlaidIntegration {
                 .inc();
             let start = Instant::now();
 
-            // Single /auth/get call covers all accounts on the Item.
-            let result = client.auth_get(&consent_token, &[]).await;
+            // Every account on the Item, whatever Auth covers: a card is
+            // listed although it has no numbers (`resolve_bank_identifier`).
+            let result = client.accounts_get(&consent_token).await;
             let elapsed = start.elapsed().as_secs_f64();
             metrics
                 .provider_api_latency_seconds
@@ -880,10 +1065,7 @@ impl AccountIntegration for PlaidIntegration {
                 .accounts
                 .iter()
                 .filter_map(|a| {
-                    // Include account iff `resolve_bank_identifier` would
-                    // return `Some(...)` for it. Guarantees `list_accounts`
-                    // and `resolve_bank_identifier` agree on inclusion.
-                    if pick_account_bank_identifier(scheme, &response, &a.account_id).is_some() {
+                    if is_linkable(a) {
                         Some(Account {
                             id: a.account_id.clone(),
                             name: Some(a.name.clone()),
@@ -892,10 +1074,13 @@ impl AccountIntegration for PlaidIntegration {
                             urn: None, // Plaid does not expose IBAN externally
                         })
                     } else {
+                        // A bank's own OAuth screen can share accounts Link
+                        // does not offer (loans, investments, health savings).
                         warn!(
                             account_id = %a.account_id,
-                            scheme = %scheme,
-                            "Skipping Plaid account without a usable number for the active scheme",
+                            account_type = %a.account_type,
+                            subtype = a.subtype.as_deref().unwrap_or(""),
+                            "Skipping Plaid account of a type consents do not include",
                         );
                         None
                     }
@@ -905,7 +1090,7 @@ impl AccountIntegration for PlaidIntegration {
             debug!(
                 total,
                 included = accounts.len(),
-                "Plaid accounts fetched via /auth/get",
+                "Plaid accounts fetched via /accounts/get",
             );
             Ok(accounts)
         }
@@ -2347,6 +2532,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
+        mount_item(&server, &["transactions", "auth"], &[], Some("ins_3")).await;
         Mock::given(method("POST"))
             .and(path("/link/token/create"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -2432,39 +2618,48 @@ mod tests {
         body["products"].clone()
     }
 
-    /// Every re-authorization requires `auth` so all linkable accounts can
-    /// produce a bank identifier; this doubles as Plaid's documented
-    /// ACCESS_NOT_GRANTED remediation (Update Mode Product Validation).
+    /// Re-authorization at an institution with Auth asks for it again:
+    /// Plaid's documented ACCESS_NOT_GRANTED remedy (Update Mode Product
+    /// Validation), so a user who withheld account numbers can share them.
+    /// At an institution without Auth (a card issuer) nothing is asked for,
+    /// which Plaid would refuse.
     #[tokio::test]
-    async fn test_recover_requires_auth_product() {
+    async fn test_recover_asks_for_auth_where_the_institution_has_it() {
         use serde_json::json;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/link/token/create"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "link_token": "link-sandbox-recover",
-                "expiration": "2099-12-31T23:59:59Z",
-                "hosted_link_url": "https://hosted.plaid.com/link?token=recover",
-                "request_id": "req-recover-123"
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
+        for (products, available, expected) in [
+            (&["transactions", "auth"][..], &[][..], json!(["auth"])),
+            (&["transactions"][..], &["auth"][..], json!(["auth"])),
+            (&["transactions"][..], &[][..], json!([])),
+        ] {
+            let server = MockServer::start().await;
+            mount_item(&server, products, available, Some("ins_3")).await;
+            Mock::given(method("POST"))
+                .and(path("/link/token/create"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "link_token": "link-sandbox-recover",
+                    "expiration": "2099-12-31T23:59:59Z",
+                    "hosted_link_url": "https://hosted.plaid.com/link?token=recover",
+                    "request_id": "req-recover-123"
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
 
-        let integration = make_integration(&server.uri(), "US");
-        integration
-            .recover(&p3_provider_data(), "en")
-            .await
-            .expect("recover must succeed");
+            let integration = make_integration(&server.uri(), "US");
+            integration
+                .recover(&p3_provider_data(), "en")
+                .await
+                .expect("recover must succeed");
 
-        assert_eq!(
-            recorded_link_token_products(&server).await,
-            json!(["auth"]),
-            "update-mode link tokens must require the auth product",
-        );
+            assert_eq!(
+                recorded_link_token_products(&server).await,
+                expected,
+                "products for an Item with {products:?} + available {available:?}",
+            );
+        }
     }
 
     // ── delete() idempotency ────────────────────────────────────────────────
@@ -2711,8 +2906,8 @@ mod tests {
     // ── Phase 3: bank-identifier resolution ─────────────────────────────────
     //
     // Helpers, `pick_account_bank_identifier` unit tests (P3-01..P3-06),
-    // `resolve_bank_identifier` wiremock tests (P3-07..P3-15), and
-    // `list_accounts` wiremock tests (P3-16..P3-18) live below. Tests that
+    // and the `resolve_bank_identifier` and `list_accounts` wiremock tests
+    // live below. Tests that
     // assert on tracing output use `#[tracing_test::traced_test]` plus
     // `logs_contain` (the same pattern P2-16 uses in client.rs).
 
@@ -2747,6 +2942,8 @@ mod tests {
                     name: name.to_string(),
                     official_name: None,
                     mask: Some("1234".to_string()),
+                    account_type: "depository".to_string(),
+                    subtype: Some("checking".to_string()),
                 })
                 .collect(),
             numbers: AuthNumbers {
@@ -2981,6 +3178,78 @@ mod tests {
             item["error"] = err;
         }
         json!({ "item": item, "request_id": "req-item-1" })
+    }
+
+    /// An `/item/get` body for an Item at `institution_id` with `products`
+    /// added to it and `available` not yet.
+    fn item_body(
+        products: &[&str],
+        available: &[&str],
+        institution_id: Option<&str>,
+    ) -> serde_json::Value {
+        let mut body = item_get_response_body("item-1", None, None);
+        body["item"]["products"] = serde_json::json!(products);
+        body["item"]["available_products"] = serde_json::json!(available);
+        body["item"]["institution_id"] = serde_json::json!(institution_id);
+        body
+    }
+
+    /// Mount `/item/get` answering [`item_body`].
+    async fn mount_item(
+        server: &wiremock::MockServer,
+        products: &[&str],
+        available: &[&str],
+        institution_id: Option<&str>,
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(item_body(
+                products,
+                available,
+                institution_id,
+            )))
+            .mount(server)
+            .await;
+    }
+
+    /// An `/accounts/get` body: `(account_id, type, subtype)` rows.
+    fn accounts_get_body(accounts: &[(&str, &str, &str)]) -> serde_json::Value {
+        use serde_json::json;
+        json!({
+            "accounts": accounts
+                .iter()
+                .map(|(id, account_type, subtype)| json!({
+                    "account_id": id,
+                    "name": format!("{subtype} account"),
+                    "official_name": null,
+                    "mask": "1234",
+                    "type": account_type,
+                    "subtype": subtype,
+                    "balances": {
+                        "available": 100.0,
+                        "current": 110.0,
+                        "limit": null,
+                        "iso_currency_code": "USD",
+                        "unofficial_currency_code": null
+                    }
+                }))
+                .collect::<Vec<_>>(),
+            "item": item_get_response_body("item-1", None, None)["item"],
+            "request_id": "req-accounts-1"
+        })
+    }
+
+    /// Mount `/accounts/get` answering [`accounts_get_body`].
+    async fn mount_accounts(server: &wiremock::MockServer, accounts: &[(&str, &str, &str)]) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("POST"))
+            .and(path("/accounts/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(accounts_get_body(accounts)))
+            .mount(server)
+            .await;
     }
 
     // ── load_raw (RFC-0021) ─────────────────────────────────────────────
@@ -3671,13 +3940,13 @@ mod tests {
     /// `PlaidError::Api { http_status }` match) and surfaced as a domain
     /// error rather than panicking or being silently swallowed.
     ///
-    /// Note: Plaid's OpenAPI spec documents only 200/400 for `/auth/get`,
+    /// Note: Plaid's OpenAPI spec documents only 200/400 for `/accounts/get`,
     /// so an invalid token surfaces as a documented HTTP 400 →
     /// `PlaidError::Api { http_status: 400 }` → `DomainError::ProviderError`.
     /// (A 401/403, being undocumented, would instead be classified as
     /// `UnexpectedResponse` → `Deserialization`; see the client-layer test
     /// `test_auth_get_http_401_returns_api_error`.) This test exercises the
-    /// `auth_get` error closure that carries the typed `http_status` match.
+    /// `accounts_get` error closure that carries the typed `http_status` match.
     #[tokio::test]
     async fn test_list_accounts_auth_failure_maps_to_provider_error() {
         use wiremock::matchers::{method, path};
@@ -3685,7 +3954,7 @@ mod tests {
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/auth/get"))
+            .and(path("/accounts/get"))
             .respond_with(ResponseTemplate::new(400).set_body_json(plaid_error_body(
                 "INVALID_INPUT",
                 "INVALID_ACCESS_TOKEN",
@@ -3779,408 +4048,413 @@ mod tests {
         let _ = pick_account_bank_identifier(BankIdentifierScheme::Bic, &resp, "acct-1");
     }
 
-    // ── P3-07..P3-15: resolve_bank_identifier wiremock tests ────────────────
+    // ── resolve_bank_identifier wiremock tests ──────────────────────────────
 
-    /// P3-07: happy path under the `aba` scheme.
-    #[tokio::test]
-    async fn test_resolve_bank_identifier_aba_happy_path() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/auth/get"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(auth_get_response_body(
-                    vec![("acct-1", "Checking")],
-                    vec![("acct-1", FIXTURE_ROUTING)],
-                    vec![],
-                )),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let integration = make_integration(&server.uri(), "US");
-        let result = integration
+    /// Resolve `account_id` under the default provider data.
+    async fn resolve(
+        integration: &PlaidIntegration,
+        account_id: &str,
+    ) -> Result<Option<BankIdentifier>, DomainError> {
+        integration
             .resolve_bank_identifier(
                 &p3_provider_data(),
+                BankIdentifierScheme::Aba,
                 "consent-1",
-                "ignored-bank-id",
-                "acct-1",
+                "ins_requested",
+                account_id,
             )
             .await
-            .expect("aba happy path must succeed");
-        assert_eq!(result, Some(FIXTURE_ROUTING.to_string()));
     }
 
-    /// P3-08: happy path under the `dbc` scheme.
-    #[tokio::test]
-    async fn test_resolve_bank_identifier_dbc_happy_path() {
+    /// Mount `/auth/get` answering `status` with `body`, expected `calls` times.
+    async fn mount_auth(
+        server: &wiremock::MockServer,
+        status: u16,
+        body: serde_json::Value,
+        calls: impl Into<wiremock::Times>,
+    ) {
         use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
+        use wiremock::{Mock, ResponseTemplate};
         Mock::given(method("POST"))
             .and(path("/auth/get"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(auth_get_response_body(
-                    vec![("acct-1", "Checking")],
-                    vec![],
-                    vec![("acct-1", FIXTURE_IBAN)],
-                )),
-            )
-            .expect(1)
-            .mount(&server)
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .expect(calls)
+            .mount(server)
             .await;
+    }
+
+    fn plaid_id(institution: &str) -> Option<BankIdentifier> {
+        Some(BankIdentifier::new(
+            BankIdentifierScheme::Plaid,
+            institution.to_string(),
+        ))
+    }
+
+    /// A checking account at an Item with Auth yields its routing number.
+    #[tokio::test]
+    async fn test_resolve_checking_yields_its_routing_number() {
+        let server = wiremock::MockServer::start().await;
+        mount_item(&server, &["transactions", "auth"], &[], Some("ins_3")).await;
+        mount_accounts(&server, &[("acct-1", "depository", "checking")]).await;
+        let body = auth_get_response_body(
+            vec![("acct-1", "Checking")],
+            vec![("acct-1", FIXTURE_ROUTING)],
+            vec![],
+        );
+        mount_auth(&server, 200, body, 1).await;
+
+        let integration = make_integration(&server.uri(), "US");
+        assert_eq!(
+            resolve(&integration, "acct-1").await.expect("resolves"),
+            Some(BankIdentifier::new(
+                BankIdentifierScheme::Aba,
+                FIXTURE_ROUTING.to_string()
+            )),
+        );
+    }
+
+    /// Under `dbc`, the bank code of the account's IBAN.
+    #[tokio::test]
+    async fn test_resolve_savings_yields_its_iban_bank_code() {
+        let server = wiremock::MockServer::start().await;
+        mount_item(&server, &["transactions", "auth"], &[], Some("ins_3")).await;
+        mount_accounts(&server, &[("acct-1", "depository", "savings")]).await;
+        let body = auth_get_response_body(
+            vec![("acct-1", "Savings")],
+            vec![],
+            vec![("acct-1", FIXTURE_IBAN)],
+        );
+        mount_auth(&server, 200, body, 1).await;
 
         let integration = make_integration(&server.uri(), "GB");
-        let result = integration
-            .resolve_bank_identifier(
-                &p3_provider_data(),
-                "consent-1",
-                "ignored-bank-id",
-                "acct-1",
-            )
-            .await
-            .expect("dbc happy path must succeed");
-        assert_eq!(result, Some(FIXTURE_IBAN_BANK_ID.to_string()));
-    }
-
-    /// P3-09: account not present in the `/auth/get` response → Ok(None).
-    #[tokio::test]
-    async fn test_resolve_bank_identifier_account_not_in_response() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/auth/get"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(auth_get_response_body(
-                    vec![("acct-1", "Checking")],
-                    vec![("acct-1", FIXTURE_ROUTING)],
-                    vec![],
-                )),
-            )
-            .mount(&server)
-            .await;
-
-        let integration = make_integration(&server.uri(), "US");
-        let result = integration
-            .resolve_bank_identifier(&p3_provider_data(), "consent-1", "ignored", "acct-missing")
-            .await;
-        assert!(
-            matches!(result, Err(DomainError::BankIdentifierUnavailable { .. })),
-            "a linkable account missing from auth data must error, not degrade to None",
+        assert_eq!(
+            resolve(&integration, "acct-1").await.expect("resolves"),
+            Some(BankIdentifier::new(
+                BankIdentifierScheme::Dbc,
+                FIXTURE_IBAN_BANK_ID.to_string()
+            )),
         );
     }
 
-    /// P3-10: IBAN unparseable under `dbc` → error (auth is required, so
-    /// unusable auth data means the account state is broken).
+    /// A card has no numbers Auth could return: it is identified by the
+    /// Item's institution, and Auth is not asked.
     #[tokio::test]
-    async fn test_resolve_bank_identifier_unparseable_iban() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+    async fn test_resolve_card_yields_the_institution_id() {
+        for (account_type, subtype) in [("credit", "credit card"), ("credit", "paypal")] {
+            let server = wiremock::MockServer::start().await;
+            mount_item(&server, &["transactions", "auth"], &[], Some("ins_3")).await;
+            mount_accounts(&server, &[("card-1", account_type, subtype)]).await;
+            mount_auth(&server, 200, serde_json::json!({}), 0).await;
 
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/auth/get"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(auth_get_response_body(
-                    vec![("acct-1", "Checking")],
-                    vec![],
-                    vec![("acct-1", "NOT-AN-IBAN")],
-                )),
-            )
-            .mount(&server)
-            .await;
+            let integration = make_integration(&server.uri(), "US");
+            assert_eq!(
+                resolve(&integration, "card-1").await.expect("resolves"),
+                plaid_id("ins_3"),
+                "{subtype}",
+            );
+        }
+    }
+
+    /// At an institution without Auth even a checking account has no numbers
+    /// Plaid can read.
+    #[tokio::test]
+    async fn test_resolve_checking_without_auth_at_the_institution_yields_the_institution_id() {
+        let server = wiremock::MockServer::start().await;
+        mount_item(&server, &["transactions"], &[], Some("ins_3")).await;
+        mount_accounts(&server, &[("acct-1", "depository", "checking")]).await;
+        mount_auth(&server, 200, serde_json::json!({}), 0).await;
+
+        let integration = make_integration(&server.uri(), "US");
+        assert_eq!(
+            resolve(&integration, "acct-1").await.expect("resolves"),
+            plaid_id("ins_3"),
+        );
+    }
+
+    /// A user who withheld a checking account's numbers fails the
+    /// resolution: they exist, and recovery asks for them again.
+    #[tokio::test]
+    async fn test_resolve_withheld_numbers_fail() {
+        let server = wiremock::MockServer::start().await;
+        mount_item(&server, &["transactions", "auth"], &[], Some("ins_3")).await;
+        mount_accounts(&server, &[("acct-1", "depository", "checking")]).await;
+        let refused = plaid_error_body(
+            "ITEM_ERROR",
+            "ACCESS_NOT_GRANTED",
+            "the user did not grant access to account numbers",
+        );
+        mount_auth(&server, 400, refused, 1).await;
+
+        let integration = make_integration(&server.uri(), "US");
+        let err = resolve(&integration, "acct-1").await.expect_err("refused");
+        assert!(
+            matches!(&err, DomainError::BankIdentifierUnavailable { reason, .. } if reason.contains("ACCESS_NOT_GRANTED")),
+            "{err:?}"
+        );
+    }
+
+    /// A checking account Auth has no entry for is a broken state: fail.
+    #[tokio::test]
+    async fn test_resolve_checking_missing_from_auth_fails() {
+        let server = wiremock::MockServer::start().await;
+        mount_item(&server, &["transactions", "auth"], &[], Some("ins_3")).await;
+        mount_accounts(&server, &[("acct-1", "depository", "checking")]).await;
+        let body = auth_get_response_body(vec![("acct-1", "Checking")], vec![], vec![]);
+        mount_auth(&server, 200, body, 1).await;
+
+        let integration = make_integration(&server.uri(), "US");
+        assert!(matches!(
+            resolve(&integration, "acct-1").await,
+            Err(DomainError::BankIdentifierUnavailable { .. })
+        ));
+    }
+
+    /// An IBAN that does not parse is unusable auth data: fail.
+    #[tokio::test]
+    async fn test_resolve_unparseable_iban_fails() {
+        let server = wiremock::MockServer::start().await;
+        mount_item(&server, &["transactions", "auth"], &[], Some("ins_3")).await;
+        mount_accounts(&server, &[("acct-1", "depository", "checking")]).await;
+        let body = auth_get_response_body(
+            vec![("acct-1", "Checking")],
+            vec![],
+            vec![("acct-1", "NOT-AN-IBAN")],
+        );
+        mount_auth(&server, 200, body, 1).await;
 
         let integration = make_integration(&server.uri(), "GB");
-        let result = integration
-            .resolve_bank_identifier(&p3_provider_data(), "consent-1", "ignored", "acct-1")
-            .await;
-        assert!(
-            matches!(result, Err(DomainError::BankIdentifierUnavailable { .. })),
-            "unusable auth data must error, not degrade to None",
+        assert!(matches!(
+            resolve(&integration, "acct-1").await,
+            Err(DomainError::BankIdentifierUnavailable { .. })
+        ));
+    }
+
+    /// A prepaid account yields its numbers where Auth has them, and the
+    /// institution where it does not.
+    #[tokio::test]
+    async fn test_resolve_prepaid_uses_numbers_only_where_auth_has_them() {
+        let numbered = auth_get_response_body(
+            vec![("pp-1", "Prepaid")],
+            vec![("pp-1", FIXTURE_ROUTING)],
+            vec![],
         );
-    }
-
-    /// P3-11: `access_token = None` → Ok(None) without making an HTTP
-    /// call. We point the client at an unreachable URL to prove the
-    /// short-circuit.
-    #[tokio::test]
-    async fn test_resolve_bank_identifier_no_access_token() {
-        let integration = make_integration("http://unreachable.invalid", "US");
-        let mut data = p3_provider_data();
-        data.access_token = None;
-
-        let result = integration
-            .resolve_bank_identifier(&data, "consent-1", "ignored", "acct-1")
-            .await
-            .expect("absent access_token must short-circuit to Ok(None)");
-        assert_eq!(result, None);
-    }
-
-    /// P3-12: empty `account_id` short-circuits before the HTTP call
-    /// (Security R2). The wiremock server is started but no Mock is
-    /// mounted; we assert zero requests were received.
-    #[tokio::test]
-    async fn test_resolve_bank_identifier_empty_account_id_short_circuits() {
-        use wiremock::MockServer;
-
-        let server = MockServer::start().await;
-        let integration = make_integration(&server.uri(), "US");
-
-        let result = integration
-            .resolve_bank_identifier(&p3_provider_data(), "consent-1", "ignored-bank-id", "")
-            .await
-            .expect("empty account_id must short-circuit to Ok(None)");
-        assert_eq!(result, None);
-
-        let received = server.received_requests().await.unwrap();
-        assert!(
-            received.is_empty(),
-            "Security R2: empty account_id must not produce any HTTP request, got: {received:?}",
+        let unnumbered = auth_get_response_body(vec![("pp-1", "Prepaid")], vec![], vec![]);
+        let no_auth_accounts = plaid_error_body(
+            "ITEM_ERROR",
+            "NO_AUTH_ACCOUNTS",
+            "no auth-eligible accounts",
         );
+        for (status, body, expected) in [
+            (
+                200,
+                numbered,
+                Some(BankIdentifier::new(
+                    BankIdentifierScheme::Aba,
+                    FIXTURE_ROUTING.to_string(),
+                )),
+            ),
+            (200, unnumbered, plaid_id("ins_3")),
+            (400, no_auth_accounts, plaid_id("ins_3")),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            mount_item(&server, &["transactions", "auth"], &[], Some("ins_3")).await;
+            mount_accounts(&server, &[("pp-1", "depository", "prepaid")]).await;
+            mount_auth(&server, status, body, 1).await;
+
+            let integration = make_integration(&server.uri(), "US");
+            assert_eq!(
+                resolve(&integration, "pp-1").await.expect("resolves"),
+                expected
+            );
+        }
     }
 
-    /// P3-13: HTTP 4xx → `Err(DomainError)`. An INVALID_REQUEST response
-    /// maps to `InvalidRequest` (non-retryable INVALID_ARGUMENT).
+    /// A transient Auth failure fails the resolution; it never falls back.
     #[tokio::test]
-    async fn test_resolve_bank_identifier_http_4xx_returns_invalid_request() {
-        use serde_json::json;
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/auth/get"))
-            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
-                "error_type": "INVALID_REQUEST",
-                "error_code": "INVALID_FIELD",
-                "error_message": "bad input",
-                "display_message": null,
-                "request_id": "req-4xx"
-            })))
-            .mount(&server)
-            .await;
+    async fn test_resolve_transient_auth_failure_never_falls_back() {
+        let server = wiremock::MockServer::start().await;
+        mount_item(&server, &["transactions", "auth"], &[], Some("ins_3")).await;
+        mount_accounts(&server, &[("pp-1", "depository", "prepaid")]).await;
+        let body = serde_json::json!({
+            "error_type": "API_ERROR",
+            "error_code": "INTERNAL_SERVER_ERROR",
+            "error_message": "internal Plaid error",
+            "display_message": null,
+            "request_id": "req-5xx"
+        });
+        mount_auth(&server, 500, body, 1..).await;
 
         let integration = make_integration(&server.uri(), "US");
-        let err = integration
-            .resolve_bank_identifier(&p3_provider_data(), "consent-1", "ignored", "acct-1")
-            .await
-            .expect_err("4xx must surface as a DomainError");
-        assert!(
-            matches!(err, DomainError::InvalidRequest { .. }),
-            "expected InvalidRequest, got: {err:?}",
-        );
-    }
-
-    /// P3-14: HTTP 5xx surfaces as a `DomainError`. The Plaid spec only
-    /// documents 200/400 for `/auth/get`, so the auto-generated client
-    /// classifies a 500 as `UnexpectedResponse` → `PlaidError::Deserialization`,
-    /// which `plaid_to_domain` maps to `DomainError::Internal`. A 500
-    /// payload that the client recognises as an `Api` error maps to
-    /// `DomainError::ProviderError`. Both variants satisfy the
-    /// "5xx must surface as a DomainError" contract — see the
-    /// equivalent P2 test note in `client.rs::test_auth_get_http_500_returns_api_error`.
-    #[tokio::test]
-    async fn test_resolve_bank_identifier_http_5xx_returns_provider_error() {
-        use serde_json::json;
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/auth/get"))
-            .respond_with(ResponseTemplate::new(500).set_body_json(json!({
-                "error_type": "API_ERROR",
-                "error_code": "INTERNAL_SERVER_ERROR",
-                "error_message": "internal Plaid error",
-                "display_message": null,
-                "request_id": "req-5xx"
-            })))
-            .mount(&server)
-            .await;
-
-        let integration = make_integration(&server.uri(), "US");
-        let err = integration
-            .resolve_bank_identifier(&p3_provider_data(), "consent-1", "ignored", "acct-1")
-            .await
-            .expect_err("5xx must surface as a DomainError");
+        let err = resolve(&integration, "pp-1").await.expect_err("transient");
         assert!(
             matches!(
                 err,
                 DomainError::ProviderError { .. } | DomainError::Internal { .. }
             ),
-            "expected ProviderError or Internal for HTTP 500, got: {err:?}",
+            "{err:?}"
         );
     }
 
-    /// P3-15: rate-limit (429) followed by 200 succeeds via the
-    /// retry layer in `call_with_retry`.
+    /// The fallback takes the Item's institution first, then the consent's.
     #[tokio::test]
-    async fn test_resolve_bank_identifier_rate_limit_retry_then_success() {
-        use serde_json::json;
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+    async fn test_resolve_fallback_institution_sources() {
+        let server = wiremock::MockServer::start().await;
+        mount_item(&server, &["transactions"], &[], None).await;
+        mount_accounts(&server, &[("card-1", "credit", "credit card")]).await;
+        let integration = make_integration(&server.uri(), "US");
 
-        let server = MockServer::start().await;
-        // First response: 429 (consumes one attempt).
-        Mock::given(method("POST"))
-            .and(path("/auth/get"))
-            .respond_with(ResponseTemplate::new(429).set_body_json(json!({
-                "error_type": "RATE_LIMIT_EXCEEDED",
-                "error_code": "RATE_LIMIT",
-                "error_message": "throttled",
-                "display_message": null,
-                "request_id": "req-429"
-            })))
-            .up_to_n_times(1)
-            .mount(&server)
-            .await;
-
-        // Subsequent response: 200 success.
-        Mock::given(method("POST"))
-            .and(path("/auth/get"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(auth_get_response_body(
-                    vec![("acct-1", "Checking")],
-                    vec![("acct-1", FIXTURE_ROUTING)],
-                    vec![],
-                )),
+        let mut data = p3_provider_data();
+        data.institution_id = Some("ins_from_callback".into());
+        let resolved = integration
+            .resolve_bank_identifier(
+                &data,
+                BankIdentifierScheme::Aba,
+                "consent-1",
+                "ins_requested",
+                "card-1",
             )
+            .await
+            .expect("resolves");
+        assert_eq!(resolved, plaid_id("ins_from_callback"));
+
+        assert_eq!(
+            resolve(&integration, "card-1").await.expect("resolves"),
+            plaid_id("ins_requested"),
+            "the consent's institution when the Item and callback name none",
+        );
+
+        let none = integration
+            .resolve_bank_identifier(
+                &p3_provider_data(),
+                BankIdentifierScheme::Aba,
+                "c",
+                "",
+                "card-1",
+            )
+            .await;
+        assert!(matches!(
+            none,
+            Err(DomainError::BankIdentifierUnavailable { .. })
+        ));
+    }
+
+    /// An account that is not on the Item cannot be resolved.
+    #[tokio::test]
+    async fn test_resolve_account_not_on_the_item_fails() {
+        let server = wiremock::MockServer::start().await;
+        mount_item(&server, &["transactions", "auth"], &[], Some("ins_3")).await;
+        mount_accounts(&server, &[("acct-1", "depository", "checking")]).await;
+
+        let integration = make_integration(&server.uri(), "US");
+        assert!(matches!(
+            resolve(&integration, "acct-missing").await,
+            Err(DomainError::BankIdentifierUnavailable { .. })
+        ));
+    }
+
+    /// No access token, or an empty account id: `Ok(None)`, and no request
+    /// carrying the token is made (Security R2).
+    #[tokio::test]
+    async fn test_resolve_short_circuits_without_a_call() {
+        let server = wiremock::MockServer::start().await;
+        let integration = make_integration(&server.uri(), "US");
+
+        let mut no_token = p3_provider_data();
+        no_token.access_token = None;
+        let resolved = integration
+            .resolve_bank_identifier(&no_token, BankIdentifierScheme::Aba, "c", "i", "acct-1")
+            .await
+            .expect("no token");
+        assert_eq!(resolved, None);
+        assert_eq!(resolve(&integration, "").await.expect("empty id"), None);
+
+        let received = server.received_requests().await.unwrap();
+        assert!(received.is_empty(), "{received:?}");
+    }
+
+    /// A rejected token on the first call surfaces as a domain error.
+    #[tokio::test]
+    async fn test_resolve_item_get_failure_surfaces() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(plaid_error_body(
+                "INVALID_INPUT",
+                "INVALID_ACCESS_TOKEN",
+                "the provided access token is invalid",
+            )))
             .mount(&server)
             .await;
 
         let integration = make_integration(&server.uri(), "US");
-        let result = integration
-            .resolve_bank_identifier(&p3_provider_data(), "consent-1", "ignored", "acct-1")
-            .await
-            .expect("retry-then-success path must succeed");
-        assert_eq!(result, Some(FIXTURE_ROUTING.to_string()));
+        assert!(resolve(&integration, "acct-1").await.is_err());
     }
 
-    // ── P3-16..P3-18: list_accounts wiremock tests ──────────────────────────
+    // ── list_accounts wiremock tests ────────────────────────────────────────
 
-    /// P3-16: with three accounts, two ACH entries, one missing → the
-    /// dropped account triggers a `warn!` and is excluded from the
-    /// returned `Vec`.
+    /// Deposit accounts and cards are listed whether or not Auth covers them;
+    /// loans, investments, health-savings and benefit accounts a bank's OAuth
+    /// screen may share are not.
+    #[tokio::test]
     #[tracing_test::traced_test]
-    #[tokio::test]
-    async fn test_list_accounts_partial_drop_aba_warns_per_dropped() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/auth/get"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(auth_get_response_body(
-                    vec![
-                        ("acct-1", "Checking"),
-                        ("acct-2", "Savings"),
-                        ("acct-3", "MoneyMarket"),
-                    ],
-                    vec![("acct-1", FIXTURE_ROUTING), ("acct-2", FIXTURE_ROUTING)],
-                    vec![],
-                )),
-            )
-            .mount(&server)
-            .await;
+    async fn test_list_accounts_lists_deposit_accounts_and_cards() {
+        let server = wiremock::MockServer::start().await;
+        mount_accounts(
+            &server,
+            &[
+                ("chk", "depository", "checking"),
+                ("sv", "depository", "savings"),
+                ("cm", "depository", "cash management"),
+                ("pp", "depository", "prepaid"),
+                ("ppd", "depository", "paypal"),
+                ("cc", "credit", "credit card"),
+                ("ppc", "credit", "paypal"),
+                ("hsa", "depository", "hsa"),
+                ("ebt", "depository", "ebt"),
+                ("cd", "depository", "cd"),
+                ("loan", "loan", "student"),
+                ("loc", "loan", "line of credit"),
+                ("inv", "investment", "brokerage"),
+            ],
+        )
+        .await;
 
         let integration = make_integration(&server.uri(), "US");
-        let accounts = integration
+        let listed: Vec<String> = integration
             .list_accounts("access-sandbox-p3-token")
             .await
-            .expect("list_accounts must succeed");
-        assert_eq!(accounts.len(), 2);
-        let ids: Vec<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
-        assert!(ids.contains(&"acct-1"));
-        assert!(ids.contains(&"acct-2"));
-        assert!(!ids.contains(&"acct-3"));
-
-        // The dropped account_id must appear in a warn log line.
+            .expect("lists")
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(listed, ["chk", "sv", "cm", "pp", "ppd", "cc", "ppc"]);
+        assert!(logs_contain(
+            "Skipping Plaid account of a type consents do not include"
+        ));
+        let received = server.received_requests().await.unwrap();
         assert!(
-            logs_contain("acct-3"),
-            "dropped account_id must appear in the warn output",
-        );
-        assert!(
-            logs_contain("Skipping Plaid account"),
-            "drop must emit the explanatory warn message",
+            received.iter().all(|r| r.url.path() == "/accounts/get"),
+            "listing does not ask Auth"
         );
     }
 
-    /// P3-17: when no account has a usable number under the active
-    /// scheme, `list_accounts` returns an empty Vec (not an error).
+    /// An empty Item lists nothing.
     #[tokio::test]
-    async fn test_list_accounts_all_dropped_returns_empty_vec() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/auth/get"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(auth_get_response_body(
-                    vec![("acct-1", "Checking"), ("acct-2", "Savings")],
-                    vec![],
-                    vec![],
-                )),
-            )
-            .mount(&server)
-            .await;
-
+    async fn test_list_accounts_empty_item() {
+        let server = wiremock::MockServer::start().await;
+        mount_accounts(&server, &[]).await;
         let integration = make_integration(&server.uri(), "US");
-        let accounts = integration
+        assert!(integration
             .list_accounts("access-sandbox-p3-token")
             .await
-            .expect("list_accounts must succeed even when all accounts drop");
-        assert!(
-            accounts.is_empty(),
-            "expected empty Vec when no accounts have usable numbers, got: {accounts:?}",
-        );
+            .expect("lists")
+            .is_empty());
     }
 
-    /// P3-18: every account has a usable number → none dropped, no
-    /// warn lines emitted.
-    #[tracing_test::traced_test]
-    #[tokio::test]
-    async fn test_list_accounts_all_included_no_warnings() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/auth/get"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(auth_get_response_body(
-                    vec![("acct-1", "Checking"), ("acct-2", "Savings")],
-                    vec![("acct-1", FIXTURE_ROUTING), ("acct-2", FIXTURE_ROUTING)],
-                    vec![],
-                )),
-            )
-            .mount(&server)
-            .await;
-
-        let integration = make_integration(&server.uri(), "US");
-        let accounts = integration
-            .list_accounts("access-sandbox-p3-token")
-            .await
-            .expect("list_accounts must succeed");
-        assert_eq!(accounts.len(), 2);
-        assert!(
-            !logs_contain("Skipping Plaid account"),
-            "no accounts should be dropped, but a skip warning was emitted",
-        );
-    }
-
-    /// `list_accounts` 5xx surfaces the underlying provider error.
-    /// As with `test_resolve_bank_identifier_http_5xx_returns_provider_error`,
-    /// the Plaid auto-generated client maps an undocumented 500 to
-    /// `PlaidError::Deserialization` → `DomainError::Internal`; both
-    /// variants satisfy the "5xx surfaces as a DomainError" contract.
+    /// HTTP 5xx from `/accounts/get` → `Err(DomainError)`.
     #[tokio::test]
     async fn test_list_accounts_http_5xx_returns_error() {
         use serde_json::json;
@@ -4189,7 +4463,7 @@ mod tests {
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/auth/get"))
+            .and(path("/accounts/get"))
             .respond_with(ResponseTemplate::new(500).set_body_json(json!({
                 "error_type": "API_ERROR",
                 "error_code": "INTERNAL_SERVER_ERROR",
@@ -4211,6 +4485,56 @@ mod tests {
                 DomainError::ProviderError { .. } | DomainError::Internal { .. }
             ),
             "expected ProviderError or Internal for HTTP 500, got: {err:?}",
+        );
+    }
+
+    /// Link asks for Auth only where supported and offers deposit accounts
+    /// and cards: `transactions` is the one product every institution must
+    /// support, `auth` is required where the institution supports it, and
+    /// the account filters list exactly the linkable subtypes.
+    #[tokio::test]
+    async fn test_initialize_link_token_offers_cards() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/link/token/create"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "link_token": "link-sandbox-cards",
+                "expiration": "2099-12-31T23:59:59Z",
+                "hosted_link_url": "https://hosted.plaid.com/link?token=cards",
+                "request_id": "req-cards"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let integration = make_integration(&server.uri(), "US");
+        integration
+            .initialize(
+                "ins_3",
+                "US",
+                "install-1",
+                "http://redirect.example.com",
+                "en",
+            )
+            .await
+            .expect("initialize");
+
+        let received = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(body["products"], json!(["transactions"]));
+        assert_eq!(body["required_if_supported_products"], json!(["auth"]));
+        assert_eq!(
+            body["account_filters"],
+            json!({
+                "depository": {
+                    "account_subtypes": ["checking", "savings", "cash management", "prepaid", "paypal"]
+                },
+                "credit": { "account_subtypes": ["credit card", "paypal"] }
+            })
         );
     }
 
