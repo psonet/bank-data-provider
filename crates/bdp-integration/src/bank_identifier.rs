@@ -11,9 +11,12 @@ use std::str::FromStr;
 
 /// Bank identifier scheme.
 ///
-/// Each variant corresponds to a nationally or internationally recognized
-/// bank code system. The SRA operator configures which scheme applies to
-/// their deployment; the scheme is stored on each consent at initialization.
+/// Each variant but [`Plaid`](Self::Plaid) corresponds to a nationally or
+/// internationally recognized bank code system. The SRA operator configures
+/// which of those applies to their deployment; the scheme is stored on each
+/// consent at initialization. An account whose bank issues it no identifier
+/// under that scheme (a card account has no routing number or IBAN) is
+/// identified by its provider's own institution id instead.
 ///
 /// See ISO 20022 Clearing System Member Identification for reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -54,6 +57,11 @@ pub enum BankIdentifierScheme {
     /// Value format: `"{country_code}:{bank_identifier}"`.
     #[cfg_attr(feature = "serde", serde(rename = "dbc"))]
     Dbc,
+    /// Plaid's own institution id (`ins_…`), for an account Plaid has no
+    /// bank-issued identifier for. Value format: the `institution_id`.
+    /// Not a bank code: another provider names the same bank differently,
+    /// so it deduplicates only against other Plaid deployments.
+    Plaid,
 }
 
 impl fmt::Display for BankIdentifierScheme {
@@ -75,6 +83,7 @@ impl fmt::Display for BankIdentifierScheme {
             Self::Clabe => "clabe",
             Self::Cbu => "cbu",
             Self::Dbc => "dbc",
+            Self::Plaid => "plaid",
         };
         f.write_str(s)
     }
@@ -113,6 +122,7 @@ impl FromStr for BankIdentifierScheme {
             "clabe" => Ok(Self::Clabe),
             "cbu" => Ok(Self::Cbu),
             "dbc" => Ok(Self::Dbc),
+            "plaid" => Ok(Self::Plaid),
             other => Err(UnknownScheme(other.to_string())),
         }
     }
@@ -186,6 +196,7 @@ mod tests {
             BankIdentifierScheme::Clabe,
             BankIdentifierScheme::Cbu,
             BankIdentifierScheme::Dbc,
+            BankIdentifierScheme::Plaid,
         ];
         for scheme in schemes {
             let s = scheme.to_string();

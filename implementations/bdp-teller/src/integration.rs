@@ -15,7 +15,7 @@ use bdp_core::consent::{
     ConsentInitResult, ConsentRecordStatus, ConsentRecoverResult, ConsentRefreshResult,
 };
 use bdp_core::integration::account::Account;
-use bdp_core::integration::bank_identifier::BankIdentifierScheme;
+use bdp_core::integration::bank_identifier::{BankIdentifier, BankIdentifierScheme};
 use bdp_core::integration::error::DomainError;
 use bdp_core::integration::processing_version::ProcessingVersion;
 use bdp_core::integration::transaction::{After, Cursor};
@@ -287,10 +287,11 @@ impl ConsentIntegration for TellerIntegration {
     async fn resolve_bank_identifier(
         &self,
         provider_data: &TellerProviderData,
+        scheme: BankIdentifierScheme,
         consent_id: &str,
         institution_id: &str,
         account_id: &str,
-    ) -> Result<Option<String>, DomainError> {
+    ) -> Result<Option<BankIdentifier>, DomainError> {
         let Some(access_token) = provider_data.access_token.as_deref() else {
             // Unreachable during sync (the orchestrator resolves the token
             // first), but Ok(None) here would surface as a confusing
@@ -311,13 +312,13 @@ impl ConsentIntegration for TellerIntegration {
                 teller_to_domain(e)
             })?;
 
-        // US accounts: the ABA routing number is the bank identifier value. The
-        // scheme (aba) is applied by the orchestrator from the consent.
-        // Identifiers feed downstream dedup, so a depository account without
-        // one is a broken state — error rather than degrade to None.
+        // US accounts: the ABA routing number is the bank identifier value,
+        // under the consent's scheme (aba). Identifiers feed downstream dedup,
+        // so a depository account without one is a broken state — error
+        // rather than degrade to None.
         if let Some(routing) = details.routing_numbers.ach {
             info!(account_id, "Resolved ABA routing number for Teller account");
-            Ok(Some(routing))
+            Ok(Some(BankIdentifier::new(scheme, routing)))
         } else {
             warn!(
                 consent_id,
@@ -1015,10 +1016,22 @@ mod tests {
             .await;
         let integ = make_integration(&server.uri());
         let bid = integ
-            .resolve_bank_identifier(&token_data("tok"), "consent-1", "my-bank", "acc_1")
+            .resolve_bank_identifier(
+                &token_data("tok"),
+                BankIdentifierScheme::Aba,
+                "consent-1",
+                "my-bank",
+                "acc_1",
+            )
             .await
             .unwrap();
-        assert_eq!(bid, Some("021000021".to_string()));
+        assert_eq!(
+            bid,
+            Some(BankIdentifier::new(
+                BankIdentifierScheme::Aba,
+                "021000021".to_string()
+            ))
+        );
     }
 
     /// A depository account without a routing number is a broken state
@@ -1038,7 +1051,13 @@ mod tests {
         let integ = make_integration(&server.uri());
         assert!(matches!(
             integ
-                .resolve_bank_identifier(&token_data("tok"), "consent-1", "my-bank", "acc_1")
+                .resolve_bank_identifier(
+                    &token_data("tok"),
+                    BankIdentifierScheme::Aba,
+                    "consent-1",
+                    "my-bank",
+                    "acc_1"
+                )
                 .await,
             Err(DomainError::BankIdentifierUnavailable { .. }),
         ));
@@ -1049,7 +1068,13 @@ mod tests {
         let integ = make_integration("https://api.example.com");
         assert!(matches!(
             integ
-                .resolve_bank_identifier(&no_token_data(), "consent-1", "my-bank", "acc_1")
+                .resolve_bank_identifier(
+                    &no_token_data(),
+                    BankIdentifierScheme::Aba,
+                    "consent-1",
+                    "my-bank",
+                    "acc_1"
+                )
                 .await,
             Err(DomainError::ProviderError { .. }),
         ));

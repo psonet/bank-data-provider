@@ -9,6 +9,7 @@ use std::future::Future;
 
 use chrono::{DateTime, Utc};
 
+use crate::bank_identifier::{BankIdentifier, BankIdentifierScheme};
 use crate::consent::{
     ConsentExtendResult, ConsentInitResult, ConsentRecoverResult, ConsentRefreshResult,
 };
@@ -131,25 +132,35 @@ pub trait ConsentIntegration: Send + Sync {
         self.revoke(provider_data)
     }
 
-    /// Resolve the bank identifier value for a given consent and account.
+    /// Resolve the bank identifier for a given consent and account: its
+    /// scheme and value.
     ///
     /// `institution_id` is the institution the consent was initialized with.
-    /// Providers use this plus provider data to determine the value.
+    /// Providers use this plus provider data to determine the identifier.
     /// This may involve calling the provider API (e.g. loading account
     /// details to extract IBAN and derive BIC). `consent_id` only identifies
     /// the consent in errors.
+    ///
+    /// The scheme is normally the deployment's (`scheme`, the one stored on
+    /// the consent). A provider returns another only where the bank issues
+    /// the account no identifier under it and the provider has an identity
+    /// of its own for the bank — Plaid's [`BankIdentifierScheme::Plaid`] for
+    /// a card account.
     ///
     /// # Default Implementation
     ///
     /// Returns `Ok(None)`. Providers that support bank identifier resolution
     /// override this.
+    ///
+    /// [`BankIdentifierScheme::Plaid`]: crate::bank_identifier::BankIdentifierScheme::Plaid
     fn resolve_bank_identifier(
         &self,
         _provider_data: &Self::ProviderData,
+        _scheme: BankIdentifierScheme,
         _consent_id: &str,
         _institution_id: &str,
         _account_id: &str,
-    ) -> impl Future<Output = Result<Option<String>, DomainError>> + Send {
+    ) -> impl Future<Output = Result<Option<BankIdentifier>, DomainError>> + Send {
         std::future::ready(Ok(None))
     }
 }

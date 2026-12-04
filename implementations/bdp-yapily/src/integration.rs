@@ -27,7 +27,7 @@ use bdp_core::consent::{
     ConsentErrorCode, ConsentInitResult, ConsentRecordStatus, ConsentRecoverResult,
     ConsentRefreshResult,
 };
-use bdp_core::integration::bank_identifier::BankIdentifierScheme;
+use bdp_core::integration::bank_identifier::{BankIdentifier, BankIdentifierScheme};
 use bdp_core::integration::processing_version::ProcessingVersion;
 use bdp_core::integration::{
     error::DomainError, transaction::After, AccountIntegration, BatchLoadingState,
@@ -747,10 +747,11 @@ impl ConsentIntegration for YapilyIntegration {
     async fn resolve_bank_identifier(
         &self,
         provider_data: &Self::ProviderData,
+        scheme: BankIdentifierScheme,
         consent_id: &str,
         institution_id: &str,
         account_id: &str,
-    ) -> Result<Option<String>, DomainError> {
+    ) -> Result<Option<BankIdentifier>, DomainError> {
         // Unreachable during sync (the orchestrator resolves the token first),
         // but Ok(None) here would surface as a confusing missing-identifier
         // error downstream.
@@ -798,11 +799,11 @@ impl ConsentIntegration for YapilyIntegration {
 
         info!(
             account_id,
-            scheme = %self.bank_identifier_scheme,
+            scheme = %scheme,
             "Resolved domestic bank code from IBAN",
         );
 
-        Ok(Some(bank_identifier))
+        Ok(Some(BankIdentifier::new(scheme, bank_identifier)))
     }
 }
 
