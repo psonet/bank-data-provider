@@ -374,6 +374,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             processing_version: Default::default(),
+            bank_identifiers: Default::default(),
             bank_identifier_scheme: BankIdentifierScheme::Bic,
             redirect_url: "https://example.com/callback".parse().unwrap(),
             features: vec![],

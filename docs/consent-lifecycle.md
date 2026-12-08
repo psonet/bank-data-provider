@@ -135,8 +135,10 @@ at init, but the Plaid callback updates it when the user selects a different
 institution inside Hosted Link.
 
 **Top-level fields mutated across the lifecycle:** `provider_data` (replaced by
-the provider on most transitions) and `updated_at` (restamped on every
-transition).
+the provider on most transitions), `updated_at` (restamped on every
+transition) and `bank_identifiers` (each account's bank identifier, added the
+first time an authorized consent resolves it and never changed after; the
+write restamps `updated_at`).
 
 **State-scoped fields** live inside the `ConsentRecordState` variant and exist
 only while the consent is in that state (see the table at the top):

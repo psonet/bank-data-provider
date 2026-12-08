@@ -147,6 +147,10 @@ pub trait ConsentIntegration: Send + Sync {
     /// of its own for the bank — Plaid's [`BankIdentifierScheme::Plaid`] for
     /// a card account.
     ///
+    /// The consent service keeps the first identifier an authorized consent
+    /// resolves for an account and answers every later request with it, so
+    /// this is asked again only until it answers once.
+    ///
     /// # Default Implementation
     ///
     /// Returns `Ok(None)`. Providers that support bank identifier resolution

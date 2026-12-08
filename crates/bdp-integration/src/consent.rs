@@ -3,6 +3,7 @@
 //! Contains domain types for consent lifecycle management.
 //! The orchestration service (`ConsentService`) lives in `bdp-core`.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 
 use crate::bank_identifier::{BankIdentifier, BankIdentifierScheme};
@@ -267,6 +268,13 @@ pub struct ConsentRecord<D: Clone> {
     /// empty means no features supported.
     #[cfg_attr(feature = "serde", serde(default))]
     pub features: Vec<ConsentFeature>,
+    /// Each account's bank identifier, keyed by provider account id, as it
+    /// was first resolved. It enters every fingerprint of the account's
+    /// records, so it is kept for good: an account whose provider later
+    /// reports another one (Plaid's Auth appearing or disappearing for it)
+    /// still fingerprints its records as before.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub bank_identifiers: BTreeMap<String, BankIdentifier>,
 
     pub provider_data: D,
     pub state: ConsentRecordState,
