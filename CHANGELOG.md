@@ -2,6 +2,23 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v9.0.0 - 2026-12-08
+#### Features
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**fingerprint**) the enclave computes the fingerprint; the service evaluates blinded points - (052bc89) - Anton Velichko
+- <span style="background-color: #d73a49; color: white; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.85em;">BREAKING</span>(**manifest**) disclose the fingerprint epoch calendar; runtime manifest schema 8 - (53bdf9a) - Anton Velichko
+- (**prover**) the client half of the fingerprint OPRF on arkworks - (5ccaf7b) - Anton Velichko
+- (**validator**) a registry key for the expected fingerprint calendar - (76ed0db) - Anton Velichko
+#### Bug Fixes
+- (**fingerprint**) retry a service that does not serve the blinded path - (a100d3c) - Anton Velichko
+#### Documentation
+- (**rfc**) list RFC-0020 - (a98ebb3) - Anton Velichko
+- (**rfc**) RFC-0020, the enclave computes the fingerprint - (866d968) - Anton Velichko
+- the enclave-side fingerprint claim path - (e96635c) - Anton Velichko
+#### Build system
+- (**fingerprint**) take fp-client from outbe/fingerprint-service-next v0.22.0 - (3a7168b) - Anton Velichko
+
+- - -
+
 ## v8.1.2 - 2026-11-26
 #### Bug Fixes
 - (**commitment**) refuse a tree state write from a sync that lost its lease - (592fd85) - Eduard Ruzsa
