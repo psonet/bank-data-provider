@@ -464,6 +464,7 @@ mod tests {
             settlement_currency: bdp_integration::types::Currency::UsDollar,
             processing_version: bdp_integration::processing_version::ProcessingVersion::current(),
             bank_identifier: BankIdentifier::parse(request.bank),
+            referrer: None,
         }
     }
 

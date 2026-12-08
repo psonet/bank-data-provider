@@ -200,6 +200,7 @@ where
         // gRPC layer checked the request's window against it and the
         // adapter checked the cursor, so it is the day the sync read.
         let worldwide_day = options.worldwide_day;
+        let referrer = options.referrer;
         // Delegate to inner pipeline for proved changes.
         let batch = self
             .inner
@@ -333,6 +334,7 @@ where
                         summary.commitment_root.as_ref(),
                         summary.sequence,
                         worldwide_day,
+                        referrer,
                     )
                     .map_err(|e| match e {
                         e if e.is_retryable() => DomainError::TemporarilyUnavailable {
@@ -586,6 +588,7 @@ mod tests {
             settlement_currency: bdp_integration::types::Currency::Euro,
             processing_version: ProcessingVersion::default(),
             bank_identifier: None,
+            referrer: None,
         }
     }
 

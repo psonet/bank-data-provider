@@ -275,6 +275,21 @@ fn settlement_currency_of(code: i32) -> Result<DomainCurrency, Status> {
         .ok_or_else(|| error::invalid_request("settlement_currency is not an ISO 4217 currency"))
 }
 
+/// The request's referrer (RFC-0023): 20 bytes, or empty for none.
+#[expect(
+    clippy::result_large_err,
+    reason = "volo_grpc::Status is the transport's own error type; \
+              boxing it here would only unbox at the `?`"
+)]
+fn referrer_of(bytes: &[u8]) -> Result<Option<[u8; 20]>, Status> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    <[u8; 20]>::try_from(bytes)
+        .map(Some)
+        .map_err(|_| error::invalid_request("referrer must be 20 bytes or empty"))
+}
+
 /// Convert the reason a record carries no settlement amount onto the wire.
 ///
 /// `None` means the record has one, which is what UNSPECIFIED says here.
@@ -476,6 +491,7 @@ where
         };
 
         let settlement_currency = settlement_currency_of(req.settlement_currency.inner())?;
+        let referrer = referrer_of(&req.referrer)?;
 
         // RFC-0019: the request names the day it settles under, and its
         // window must be that day; the adapter checks the cursor's day.
@@ -496,6 +512,7 @@ where
                 end_timestamp,
                 req.worldwide_day,
                 settlement_currency,
+                referrer,
             )
             .await
             .map_err(|e| {
@@ -679,6 +696,11 @@ where
                                 count: settlement.count,
                                 f_fold: settlement.f_fold.to_vec().into(),
                                 settle_sig: settlement.settle_sig.clone().into(),
+                                referrer: settlement
+                                    .referrer
+                                    .map_or_else(Vec::new, Vec::from)
+                                    .into(),
+                                claim_sig: settlement.claim_sig.clone().into(),
                                 _unknown_fields: Default::default(),
                             }
                         }),
@@ -1147,6 +1169,22 @@ mod tests {
                 "{code}: {}",
                 status.message()
             );
+        }
+    }
+
+    #[test]
+    fn a_referrer_is_twenty_bytes_or_none() {
+        assert_eq!(referrer_of(&[]).expect("none"), None);
+        assert_eq!(
+            referrer_of(&[0xAB; 20]).expect("an address"),
+            Some([0xAB; 20])
+        );
+        for len in [1, 19, 21, 32] {
+            let status = referrer_of(&vec![0xAB; len]).expect_err("rejected");
+            assert_eq!(status.code(), volo_grpc::Code::InvalidArgument, "{len}");
+            assert!(status
+                .message()
+                .contains("referrer must be 20 bytes or empty"));
         }
     }
 }

@@ -131,6 +131,7 @@ where
         let settlement_currency = options.settlement_currency;
         let processing_version = options.processing_version;
         let bank_identifier = options.bank_identifier;
+        let referrer = options.referrer;
         let mut tracked_info = options.batch_info;
 
         // Load previous snapshot on first page (when seen_ids is empty); only
@@ -168,6 +169,7 @@ where
                     settlement_currency,
                     processing_version,
                     bank_identifier,
+                    referrer,
                 },
             )
             .await?;
@@ -455,6 +457,7 @@ mod tests {
             settlement_currency: bdp_core::integration::types::Currency::UsDollar,
             processing_version: ProcessingVersion::default(),
             bank_identifier: None,
+            referrer: None,
         }
     }
 
@@ -736,6 +739,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -783,6 +787,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -854,6 +859,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await

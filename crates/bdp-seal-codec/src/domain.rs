@@ -12,6 +12,7 @@
 //! SEAL_REQUEST    0x17   sig = Ed25519(DST ‖ 0x17 ‖ seal_request_payload)
 //! EVALUATE_PAGE   0x18   sig = Ed25519(DST ‖ 0x18 ‖ evaluate_page_payload)
 //! FINGERPRINT_CLAIM 0x19 sig = Ed25519(DST ‖ 0x19 ‖ fingerprint_claim_payload)
+//! SETTLEMENT_CLAIM 0x1A  sig = Ed25519(DST ‖ 0x1A ‖ settlement_claim_payload)
 //! REGISTRATION    0x21   sig = secp256k1_recoverable_attester(
 //!                              keccak256(DST ‖ 0x21 ‖ registration_payload))
 //! ```
@@ -53,6 +54,9 @@ pub const TAG_EVALUATE_PAGE: u8 = 0x18;
 /// computed (`ClaimBatch`, RFC-0020). The body is the service's own layout,
 /// `fp-canonical`'s `enclave::fingerprint_claim_message`.
 pub const TAG_FINGERPRINT_CLAIM: u8 = 0x19;
+/// Tag of the statement a consumer claims a settled sync with (RFC-0023):
+/// [`crate::claim::SettlementClaimFields`].
+pub const TAG_SETTLEMENT_CLAIM: u8 = 0x1A;
 /// Tag of the deployment registration: signed by the SRA's **attester**
 /// secp256k1 key over `keccak256` of the tagged message, not by the enclave
 /// key. It shares the tag space so no artefact of one key can be mistaken
@@ -84,6 +88,7 @@ mod tests {
         assert_eq!(TAG_SEAL_REQUEST, 0x17);
         assert_eq!(TAG_EVALUATE_PAGE, 0x18);
         assert_eq!(TAG_FINGERPRINT_CLAIM, 0x19);
+        assert_eq!(TAG_SETTLEMENT_CLAIM, 0x1A);
         assert_eq!(TAG_DEPLOYMENT_REGISTRATION, 0x21);
     }
 

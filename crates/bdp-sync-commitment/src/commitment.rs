@@ -554,6 +554,7 @@ where
         let settlement_currency = options.settlement_currency;
         let processing_version = options.processing_version;
         let bank_identifier = options.bank_identifier;
+        let referrer = options.referrer;
         let mut commitment_info = options.batch_info;
 
         // Lazy-initialise tree on first call, loading from cursor-keyed store.
@@ -645,6 +646,7 @@ where
                     settlement_currency,
                     processing_version,
                     bank_identifier,
+                    referrer,
                 },
             )
             .await?;

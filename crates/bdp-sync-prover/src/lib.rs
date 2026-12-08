@@ -71,8 +71,9 @@ pub use bdp_seal_codec::epoch_entry::{EpochEntry, SignedEpochEntry};
 pub use bdp_seal_codec::reference::{ReferenceEvidence, ReferenceRow, ReferenceSource};
 pub use enclave::{EnclaveError, EnclaveOperations};
 pub use identity::{
-    identity_report_data, settlement_signing_message, CommitmentPayload, SessionContext,
-    SettlementPayload, SigningTag, DOMAIN_SEPARATOR, NO_REFERENCE_EVIDENCE, NO_RUNTIME_MANIFEST,
+    identity_report_data, settlement_claim_signing_message, settlement_signing_message,
+    CommitmentPayload, SessionContext, SettlementClaimPayload, SettlementPayload, SigningTag,
+    DOMAIN_SEPARATOR, NO_REFERENCE_EVIDENCE, NO_RUNTIME_MANIFEST,
 };
 pub use manifest::{BuildProfile, ReferenceMode, RuntimeManifest, MANIFEST_SCHEMA_VERSION};
 pub use prover::{SealInput, TransactionSyncProver};

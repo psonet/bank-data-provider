@@ -934,6 +934,7 @@ mod tests {
                         settlement_currency: Currency::UsDollar,
                         processing_version: ProcessingVersion::current(),
                         bank_identifier: None,
+                        referrer: None,
                     },
                 )
                 .await

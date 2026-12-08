@@ -98,6 +98,9 @@ pub enum SigningTag {
     /// The enclave's authorisation of one claim of the fingerprints it
     /// computed (RFC-0020): `Ed25519(DST ‖ 0x19 ‖ fingerprint_claim_payload)`.
     FingerprintClaim = codec_domain::TAG_FINGERPRINT_CLAIM,
+    /// The statement a consumer claims a settled sync's total with
+    /// (RFC-0023): `Ed25519(DST ‖ 0x1A ‖ settlement_claim_payload)`.
+    SettlementClaim = codec_domain::TAG_SETTLEMENT_CLAIM,
     /// The attester key's certification of an enclave key (design §2.2).
     /// Signed by the SRA's **attester** (secp256k1 wallet) key, not the
     /// enclave key, and over `keccak256` of the tagged message rather than
@@ -233,6 +236,16 @@ pub fn settlement_signing_message(payload: &SettlementPayload<'_>) -> Vec<u8> {
     payload.signing_message()
 }
 
+/// The claim facts of one settled sync (RFC-0023): the layout lives in
+/// `bdp-seal-codec`, where every verifier rebuilds it from.
+pub use bdp_seal_codec::claim::SettlementClaimFields as SettlementClaimPayload;
+
+/// Message signed under [`SigningTag::SettlementClaim`]: `DST ‖ 0x1A ‖
+/// settlement_claim_payload`. No session context, like the settlement's.
+pub fn settlement_claim_signing_message(payload: &SettlementClaimPayload<'_>) -> Vec<u8> {
+    payload.signing_message()
+}
+
 /// Message signed under [`SigningTag::AttesterBinding`]:
 /// `DST ‖ 0x15 ‖ attester_address` (20 bytes).
 ///
@@ -284,6 +297,7 @@ mod tests {
         assert_eq!(SigningTag::SealRequest.as_byte(), 0x17);
         assert_eq!(SigningTag::EvaluatePage.as_byte(), 0x18);
         assert_eq!(SigningTag::FingerprintClaim.as_byte(), 0x19);
+        assert_eq!(SigningTag::SettlementClaim.as_byte(), 0x1A);
         assert_eq!(SigningTag::DeploymentRegistration.as_byte(), 0x21);
         assert_eq!(DOMAIN_SEPARATOR, b"bdp-enclave-v1");
     }

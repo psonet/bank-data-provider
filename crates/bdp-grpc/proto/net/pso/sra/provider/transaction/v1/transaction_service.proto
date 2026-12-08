@@ -194,6 +194,10 @@ message ListTransactionsRequest {
   // `end_timestamp` is claimed: such a record is FUTURE_DATED and comes again
   // with the next day's sync.
   uint64 worldwide_day = 7;
+
+  // OPTIONAL. The referrer the claim names: 20 bytes, or empty for none, else
+  // INVALID_ARGUMENT. Signed as is into `BatchSettlement.claim_sig` (RFC-0023).
+  bytes referrer = 8;
 }
 
 // Final commitment message sent after all changes in a sync session.
@@ -530,6 +534,14 @@ message BatchSettlement {
   // handle, checks the seals' sums against these totals and settles
   // `context` once.
   bytes settle_sig = 7;
+
+  // The referrer the request named, echoed. A consumer treats a settlement whose
+  // referrer differs from the one it requested as a provider defect.
+  bytes referrer = 8;
+
+  // Ed25519 under `enclave_public_key` over the claim made with this settlement:
+  // `certified_total`, `worldwide_day` and `referrer` (RFC-0023 gives the bytes).
+  bytes claim_sig = 9;
 }
 
 message ListTransactionsResponseItem {

@@ -461,6 +461,7 @@ where
             settlement_currency,
             processing_version,
             bank_identifier,
+            referrer,
         } = options;
         let FingerprintBatchInfo {
             after,
@@ -484,6 +485,7 @@ where
                     settlement_currency,
                     processing_version,
                     bank_identifier,
+                    referrer,
                 },
             )
             .await?;
@@ -1021,6 +1023,7 @@ mod tests {
             settlement_currency: bdp_integration::types::Currency::UsDollar,
             processing_version: Default::default(),
             bank_identifier: None,
+            referrer: None,
         }
     }
 

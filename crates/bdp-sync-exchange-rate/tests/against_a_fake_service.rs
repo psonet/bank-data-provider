@@ -140,6 +140,7 @@ fn first_page(quote: Currency) -> LoadingOptions<ConversionBatchInfo<TestBatchIn
         settlement_currency: quote,
         processing_version: Default::default(),
         bank_identifier: None,
+        referrer: None,
     }
 }
 
@@ -157,6 +158,7 @@ fn next_page(
         settlement_currency: quote,
         processing_version: Default::default(),
         bank_identifier: None,
+        referrer: None,
     }
 }
 

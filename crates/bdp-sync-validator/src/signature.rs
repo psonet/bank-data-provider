@@ -176,6 +176,16 @@ pub fn build_settlement_signing_message(fields: &SettlementFields<'_>) -> Vec<u8
     fields.signing_message()
 }
 
+/// The facts of a settled sync's claim (RFC-0023), in `bdp-seal-codec`'s layout,
+/// the one the enclave signs; the registration supplies `rm_digest`.
+pub use bdp_seal_codec::claim::{SettlementClaimFields, NO_REFERRER, REFERRER_LEN};
+
+/// Build the exact bytes the enclave signed for a settled sync's claim
+/// (RFC-0023).
+pub fn build_settlement_claim_signing_message(fields: &SettlementClaimFields<'_>) -> Vec<u8> {
+    fields.signing_message()
+}
+
 /// The bytes the deduplication committee signed for the handle behind a
 /// seal (RFC-0019, handle message v4):
 ///
@@ -239,6 +249,19 @@ pub fn verify_settlement_signature(
 ) -> Result<(), SignatureVerificationError> {
     verify_ed25519(
         &build_settlement_signing_message(fields),
+        signature,
+        public_key,
+    )
+}
+
+/// Verify a `BatchSettlement.claim_sig` under the stream's enclave key.
+pub fn verify_settlement_claim_signature(
+    fields: &SettlementClaimFields<'_>,
+    signature: &[u8; 64],
+    public_key: &[u8; 32],
+) -> Result<(), SignatureVerificationError> {
+    verify_ed25519(
+        &build_settlement_claim_signing_message(fields),
         signature,
         public_key,
     )
@@ -785,6 +808,62 @@ mod tests {
     }
 
     #[test]
+    fn test_verify_settlement_claim_signature_roundtrip_and_tamper() {
+        let (signing_key, public_key) = keypair();
+        let fields = SettlementClaimFields {
+            context: &[0xC7; 32],
+            settlement_id: &[0x5E; 32],
+            rm_digest: &[0x5A; 32],
+            currency: 826,
+            units: 1_234,
+            atto: 5,
+            worldwide_day: 20_260_910,
+            referrer: &[0xAB; REFERRER_LEN],
+        };
+        let signature = signing_key
+            .sign(&build_settlement_claim_signing_message(&fields))
+            .to_bytes();
+        assert!(verify_settlement_claim_signature(&fields, &signature, &public_key).is_ok());
+        for variant in [
+            SettlementClaimFields {
+                context: &[0xC8; 32],
+                ..fields
+            },
+            SettlementClaimFields {
+                settlement_id: &[0x5F; 32],
+                ..fields
+            },
+            SettlementClaimFields {
+                rm_digest: &[0x00; 32],
+                ..fields
+            },
+            SettlementClaimFields {
+                currency: 978,
+                ..fields
+            },
+            SettlementClaimFields {
+                units: 1_235,
+                ..fields
+            },
+            SettlementClaimFields { atto: 6, ..fields },
+            SettlementClaimFields {
+                worldwide_day: 20_260_911,
+                ..fields
+            },
+            SettlementClaimFields {
+                referrer: &NO_REFERRER,
+                ..fields
+            },
+        ] {
+            assert!(verify_settlement_claim_signature(&variant, &signature, &public_key).is_err());
+        }
+        assert_eq!(
+            build_settlement_claim_signing_message(&fields),
+            bdp_sync_prover::settlement_claim_signing_message(&fields)
+        );
+    }
+
+    #[test]
     fn test_a_committee_key_that_is_not_a_g2_point_is_refused() {
         use ark_bls12_381::G2Affine;
         use ark_ec::{AffineRepr, CurveGroup};
@@ -893,9 +972,11 @@ mod tests {
         let enclave = LocalEnclave::new(SealingKey::new([0x42; 32]), manifest).unwrap();
         let rm = *enclave.rm_digest();
         let root = [0x11u8; 48];
-        let Settled { seals, settlement } = settle(&enclave, attempts, &root, 2, 20_260_910)
-            .expect("settled")
-            .expect("one pool sealed");
+        let referrer = [0xAB; REFERRER_LEN];
+        let Settled { seals, settlement } =
+            settle(&enclave, attempts, &root, 2, 20_260_910, Some(referrer))
+                .expect("settled")
+                .expect("one pool sealed");
         let seal = &seals[0];
         let settle_sig: [u8; 64] = settlement.settle_sig.as_slice().try_into().unwrap();
 
@@ -934,6 +1015,31 @@ mod tests {
                 verify_settlement_signature(&variant, &settle_sig, &enclave.public_key()).is_err()
             );
         }
+
+        // The claim states the same total and day for the referrer the
+        // request named, under the same key and manifest.
+        let claim_sig: [u8; 64] = settlement.claim_sig.as_slice().try_into().unwrap();
+        let claim = SettlementClaimFields {
+            context: &settlement.context,
+            settlement_id: &settlement.settlement_id,
+            rm_digest: &rm,
+            currency: 826,
+            units: 50,
+            atto: 12,
+            worldwide_day: settlement.worldwide_day,
+            referrer: &referrer,
+        };
+        assert!(
+            verify_settlement_claim_signature(&claim, &claim_sig, &enclave.public_key()).is_ok()
+        );
+        let unreferred = SettlementClaimFields {
+            referrer: &NO_REFERRER,
+            ..claim
+        };
+        assert!(
+            verify_settlement_claim_signature(&unreferred, &claim_sig, &enclave.public_key())
+                .is_err()
+        );
 
         // And the handle the committee signed is rebuildable from the seal's
         // own fields, the settlement's context and the attester the

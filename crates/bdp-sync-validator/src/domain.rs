@@ -12,6 +12,7 @@
 //! SYNC_CHANGE     0x11   sig = Ed25519(DST ‖ 0x11 ‖ ctx ‖ change_payload)
 //! SETTLEMENT      0x12   sig = Ed25519(DST ‖ 0x12 ‖ settlement_payload)
 //! SYNC_COMMITMENT 0x13   sig = Ed25519(DST ‖ 0x13 ‖ ctx ‖ commitment_payload)
+//! SETTLEMENT_CLAIM 0x1A  sig = Ed25519(DST ‖ 0x1A ‖ settlement_claim_payload)
 //! REGISTRATION    0x21   sig = secp256k1_recoverable_attester(
 //!                              keccak256(DST ‖ 0x21 ‖ registration_payload))
 //!
@@ -22,7 +23,8 @@ use sha2::{Digest, Sha256};
 
 pub use bdp_seal_codec::domain::{
     tagged_message, DOMAIN_SEPARATOR, TAG_ATTESTER_BINDING, TAG_DEPLOYMENT_REGISTRATION,
-    TAG_IDENTITY, TAG_RA_TLS, TAG_SETTLEMENT, TAG_SYNC_CHANGE, TAG_SYNC_COMMITMENT,
+    TAG_IDENTITY, TAG_RA_TLS, TAG_SETTLEMENT, TAG_SETTLEMENT_CLAIM, TAG_SYNC_CHANGE,
+    TAG_SYNC_COMMITMENT,
 };
 pub(crate) use bdp_seal_codec::wire::push_len_prefixed;
 
@@ -53,6 +55,7 @@ mod tests {
         assert_eq!(TAG_SETTLEMENT, SigningTag::Settlement.as_byte());
         assert_eq!(TAG_SYNC_COMMITMENT, SigningTag::SyncCommitment.as_byte());
         assert_eq!(TAG_RA_TLS, SigningTag::RaTls.as_byte());
+        assert_eq!(TAG_SETTLEMENT_CLAIM, SigningTag::SettlementClaim.as_byte());
         assert_eq!(
             TAG_DEPLOYMENT_REGISTRATION,
             SigningTag::DeploymentRegistration.as_byte()
