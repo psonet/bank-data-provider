@@ -531,7 +531,6 @@ fn record_to_consent_info<D: Clone>(record: &ConsentRecord<D>) -> ConsentInfo {
         redirect_url: record.redirect_url.to_string(),
         features: record.features.clone(),
         expires_at,
-        bank_identifier_scheme: Some(record.bank_identifier_scheme),
     }
 }
 
