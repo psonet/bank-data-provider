@@ -159,8 +159,6 @@ pub struct ConsentInfo {
     pub features: Vec<ConsentFeature>,
     /// Consent expiration timestamp, if known.
     pub expires_at: Option<DateTime<Utc>>,
-    /// Bank identifier scheme configured for this consent.
-    pub bank_identifier_scheme: Option<BankIdentifierScheme>,
 }
 
 /// Result of a successful consent recovery (reauthorization).

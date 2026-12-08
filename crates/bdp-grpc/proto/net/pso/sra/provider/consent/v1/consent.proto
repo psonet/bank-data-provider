@@ -74,9 +74,12 @@ message Consent {
   // Consent expiration timestamp, if known.
   optional google.protobuf.Timestamp expires_at = 10;
 
-  // Bank identifier scheme configured for this consent's deployment.
-  // E.g. "bic", "aba", "infsc". Empty for legacy consents.
-  optional string bank_identifier_scheme = 11;
+  // Was `bank_identifier_scheme`, the scheme of the consent's bank
+  // identifiers. Each account resolves its own identifier, which may fall
+  // back to the provider's own institution id (`plaid:` for a card account),
+  // so no single scheme describes a consent's accounts.
+  reserved 11;
+  reserved "bank_identifier_scheme";
 
   // Provider-native institution identifier the consent was initialized with.
   // Records created before this field's introduction may carry a legacy
