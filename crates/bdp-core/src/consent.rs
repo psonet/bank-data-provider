@@ -325,6 +325,55 @@ where
     P::ProviderData: Debug,
     S: ConsentStore<P::ProviderData>,
 {
+    /// Keep `identifier` as `account_id`'s bank identifier for good, and
+    /// return the one the account is kept under: another sync of the same
+    /// account may have kept its own first.
+    ///
+    /// Only an authorized consent keeps one; any other is answered unkept,
+    /// so a write never restamps a record its retention is timed from. A
+    /// write that loses to another (a sync of another account of the
+    /// consent, a state transition) reads the record again and retries.
+    async fn pin_bank_identifier(
+        &self,
+        mut record: ConsentRecord<P::ProviderData>,
+        account_id: &str,
+        identifier: BankIdentifier,
+    ) -> Result<BankIdentifier, DomainError> {
+        const ATTEMPTS: usize = 3;
+        let consent_id = record.consent_id.clone();
+        for _ in 0..ATTEMPTS {
+            if let Some(pinned) = record.bank_identifiers.get(account_id) {
+                return Ok(pinned.clone());
+            }
+            if record.status() != ConsentRecordStatus::Authorized {
+                return Ok(identifier);
+            }
+            let read_at = record.updated_at;
+            record
+                .bank_identifiers
+                .insert(account_id.to_string(), identifier.clone());
+            record.updated_at = Utc::now();
+            if self.store.update_if_unchanged(record, read_at).await? {
+                info!(
+                    consent_id,
+                    account_id,
+                    scheme = %identifier.scheme,
+                    "Kept the account's bank identifier"
+                );
+                return Ok(identifier);
+            }
+            record = self.store.get_by_id(&consent_id).await?.ok_or_else(|| {
+                DomainError::ConsentNotFound {
+                    consent_id: consent_id.clone(),
+                }
+            })?;
+        }
+        Err(changed_while(
+            &consent_id,
+            "given an account's bank identifier",
+        ))
+    }
+
     /// The pending `record` as the provider settles it, else as stored now. An
     /// authorization that loses its write and that no consent holds is revoked.
     async fn settle_pending(
@@ -697,6 +746,7 @@ where
             updated_at: now,
             processing_version: init_result.processing_version,
             // New consents always carry a scheme; default defensively if absent.
+            bank_identifiers: Default::default(),
             bank_identifier_scheme: init_result
                 .bank_identifier_scheme
                 .unwrap_or(BankIdentifierScheme::Bic),
@@ -1078,6 +1128,9 @@ where
                 consent_id: consent_id.to_string(),
             }
         })?;
+        if let Some(pinned) = record.bank_identifiers.get(account_id) {
+            return Ok(pinned.clone());
+        }
 
         let identifier = self
             .provider
@@ -1095,7 +1148,8 @@ where
                 account_id: account_id.to_string(),
                 reason: "provider resolved none".to_string(),
             })?;
-        Ok(identifier)
+        self.pin_bank_identifier(record, account_id, identifier)
+            .await
     }
 
     async fn get_processing_version(
@@ -1571,6 +1625,7 @@ mod tests {
             },
             features,
             processing_version: Default::default(),
+            bank_identifiers: Default::default(),
             bank_identifier_scheme: BankIdentifierScheme::Bic,
             redirect_url: "https://example.com/callback".parse().unwrap(),
             created_at: Utc::now(),
@@ -1624,6 +1679,110 @@ mod tests {
             service.get_bank_identifier("c-1", "acct-1").await.unwrap(),
             plaid
         );
+    }
+
+    fn dbc() -> BankIdentifier {
+        BankIdentifier::new(BankIdentifierScheme::Dbc, "GB:NWBK".to_string())
+    }
+
+    fn plaid() -> BankIdentifier {
+        BankIdentifier::new(BankIdentifierScheme::Plaid, "ins_3".to_string())
+    }
+
+    /// An account keeps the identifier it was first resolved to: a provider
+    /// that later resolves another (Plaid's Auth gone for the Item) is not
+    /// asked again, so the account's fingerprints do not change.
+    #[tokio::test]
+    async fn test_get_bank_identifier_keeps_the_first_resolution() {
+        let store = Arc::new(InMemoryConsentStore::new());
+        store.seed(make_authorized_record("c-1", vec![])).await;
+
+        let first = make_service(ExtendMockProvider::resolving(dbc()), Arc::clone(&store)).await;
+        assert_eq!(
+            first.get_bank_identifier("c-1", "acct-1").await.unwrap(),
+            dbc()
+        );
+
+        let later = make_service(ExtendMockProvider::resolving(plaid()), Arc::clone(&store)).await;
+        assert_eq!(
+            later.get_bank_identifier("c-1", "acct-1").await.unwrap(),
+            dbc()
+        );
+        // Another account of the consent resolves on its own.
+        assert_eq!(
+            later.get_bank_identifier("c-1", "acct-2").await.unwrap(),
+            plaid()
+        );
+
+        let kept = store
+            .get_by_id("c-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .bank_identifiers;
+        assert_eq!(kept.get("acct-1"), Some(&dbc()));
+        assert_eq!(kept.get("acct-2"), Some(&plaid()));
+    }
+
+    /// A consent that is not authorized is answered, but keeps nothing: its
+    /// record, and the retention timed from it, stay as they are.
+    #[tokio::test]
+    async fn test_get_bank_identifier_keeps_nothing_on_an_unauthorized_consent() {
+        let store = Arc::new(InMemoryConsentStore::new());
+        let mut record = make_authorized_record("c-1", vec![]);
+        record.state = ConsentRecordState::Expired(ExpiredConsentState {
+            expired_at: Utc::now(),
+            was_active_for: Duration::days(1),
+        });
+        let updated_at = record.updated_at;
+        store.seed(record).await;
+
+        let service = make_service(ExtendMockProvider::resolving(dbc()), Arc::clone(&store)).await;
+        assert_eq!(
+            service.get_bank_identifier("c-1", "acct-1").await.unwrap(),
+            dbc()
+        );
+
+        let stored = store.get_by_id("c-1").await.unwrap().unwrap();
+        assert!(stored.bank_identifiers.is_empty());
+        assert_eq!(stored.updated_at, updated_at);
+    }
+
+    /// A write that loses to another reads the record again: it keeps what
+    /// the winner wrote, and the account's identifier if the winner kept one.
+    #[tokio::test]
+    async fn test_pin_bank_identifier_retries_a_lost_write() {
+        let store = Arc::new(InMemoryConsentStore::new());
+        let stale = make_authorized_record("c-1", vec![]);
+        let mut current = stale.clone();
+        current.updated_at = stale.updated_at + Duration::seconds(1);
+        current
+            .bank_identifiers
+            .insert("acct-2".to_string(), plaid());
+        store.seed(current.clone()).await;
+        let service = make_service(ExtendMockProvider::not_supported(), Arc::clone(&store)).await;
+
+        // Another account won: this one is kept beside it.
+        let kept = service
+            .pin_bank_identifier(stale.clone(), "acct-1", dbc())
+            .await
+            .unwrap();
+        assert_eq!(kept, dbc());
+        let stored = store
+            .get_by_id("c-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .bank_identifiers;
+        assert_eq!(stored.get("acct-1"), Some(&dbc()));
+        assert_eq!(stored.get("acct-2"), Some(&plaid()));
+
+        // The same account won: its identifier is the one answered.
+        let kept = service
+            .pin_bank_identifier(stale, "acct-2", dbc())
+            .await
+            .unwrap();
+        assert_eq!(kept, plaid());
     }
 
     // ── extend_consent tests ────────────────────────────────────────────
@@ -1960,6 +2119,7 @@ mod tests {
             provider_data: (),
             features: vec![],
             processing_version: Default::default(),
+            bank_identifiers: Default::default(),
             bank_identifier_scheme: BankIdentifierScheme::Bic,
             redirect_url: "https://example.com/callback".parse().unwrap(),
             created_at: Utc::now(),
@@ -1989,6 +2149,7 @@ mod tests {
             provider_data: (),
             features: vec![],
             processing_version: Default::default(),
+            bank_identifiers: Default::default(),
             bank_identifier_scheme: BankIdentifierScheme::Bic,
             redirect_url: "https://example.com/callback".parse().unwrap(),
             created_at: Utc::now(),
@@ -2351,6 +2512,7 @@ mod tests {
             provider_data: TestProviderData { token: None },
             features: vec![],
             processing_version: Default::default(),
+            bank_identifiers: Default::default(),
             bank_identifier_scheme: BankIdentifierScheme::Bic,
             redirect_url: "https://example.com/callback".parse().unwrap(),
             created_at: now,
@@ -3839,6 +4001,7 @@ mod tests {
                 created_at: then,
                 updated_at: then,
                 processing_version: Default::default(),
+                bank_identifiers: Default::default(),
                 bank_identifier_scheme: BankIdentifierScheme::Bic,
                 redirect_url: "https://example.com/cb".parse().unwrap(),
                 features: vec![],

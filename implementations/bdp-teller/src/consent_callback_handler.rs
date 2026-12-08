@@ -711,6 +711,7 @@ mod tests {
             },
             features: vec![],
             processing_version: Default::default(),
+            bank_identifiers: Default::default(),
             bank_identifier_scheme: BankIdentifierScheme::Aba,
             created_at: Utc::now(),
             updated_at: Utc::now(),

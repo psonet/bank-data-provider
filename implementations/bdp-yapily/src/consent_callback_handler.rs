@@ -709,6 +709,7 @@ mod tests {
             },
             features: vec![],
             processing_version: Default::default(),
+            bank_identifiers: Default::default(),
             bank_identifier_scheme: BankIdentifierScheme::Bic,
             redirect_url: "https://app.example.com/done".parse().unwrap(),
             created_at: Utc::now(),

@@ -83,7 +83,10 @@ wherever Plaid can read it, and Plaid's own institution id where it cannot:
 | credit card, PayPal | — | `plaid:<institution_id>` |
 
 A transient failure of any Plaid call fails the sync rather than fall back,
-so an account's identifier does not change with an outage. `plaid:` is not a
+so an account's identifier does not change with an outage. An account keeps
+the identifier it first resolved to: a prepaid account whose numbers appear
+later, or a deposit account whose institution later loses Auth, keeps
+fingerprinting its records as before. `plaid:` is not a
 bank code: another provider names the same bank differently, so a fingerprint
 built on it deduplicates only against other Plaid deployments, and Plaid can
 give one bank several institution ids (an OAuth migration, separate login

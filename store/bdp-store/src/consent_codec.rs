@@ -46,7 +46,7 @@ mod tests {
         ConsentFeature, ConsentRecordState, ErrorConsentState, ExpiredConsentState,
         ReauthorizationRequiredConsentState, RevokedConsentState,
     };
-    use bdp_integration::bank_identifier::BankIdentifierScheme;
+    use bdp_integration::bank_identifier::{BankIdentifier, BankIdentifierScheme};
     use bdp_integration::processing_version::ProcessingVersion;
     use chrono::{DateTime, Duration, TimeZone, Utc};
 
@@ -90,6 +90,11 @@ mod tests {
             created_at: ts(1_700_000_000_000),
             updated_at: ts(1_700_000_500_000),
             processing_version: ProcessingVersion::WithBankIdentifierScheme,
+            bank_identifiers: [(
+                "acc-1".to_string(),
+                BankIdentifier::new(BankIdentifierScheme::Plaid, "ins_3".to_string()),
+            )]
+            .into(),
             bank_identifier_scheme: BankIdentifierScheme::Clabe,
             redirect_url: "https://app.example.com/cb".parse().unwrap(),
             features: vec![ConsentFeature::Extension],
@@ -110,6 +115,7 @@ mod tests {
         assert_eq!(record.bank_identifier_scheme, back.bank_identifier_scheme);
         assert_eq!(record.redirect_url, back.redirect_url);
         assert_eq!(record.features, back.features);
+        assert_eq!(record.bank_identifiers, back.bank_identifiers);
         assert_eq!(record.provider_data, back.provider_data);
         assert_eq!(record.status(), back.status());
     }
@@ -222,6 +228,26 @@ mod tests {
     }
 
     /// An `Option` the writer left out decodes as `None`.
+    /// A record written before accounts kept their bank identifiers decodes
+    /// with none kept.
+    #[test]
+    fn a_record_with_no_kept_identifiers_decodes() {
+        let record = base(ConsentRecordState::Authorized(AuthorizedConsentState {
+            authorized_at: ts(0),
+            expires_at: ts(1000),
+        }));
+        let bytes = encode(&record).unwrap();
+        let mut value: ciborium::Value = ciborium::de::from_reader(&bytes[5..]).unwrap();
+        value
+            .as_map_mut()
+            .unwrap()
+            .retain(|(k, _)| k.as_text() != Some("bank_identifiers"));
+        let mut edited = bytes[..5].to_vec();
+        ciborium::ser::into_writer(&value, &mut edited).unwrap();
+        let back: ConsentRecord<Pd> = decode(&edited).expect("an older record decodes");
+        assert!(back.bank_identifiers.is_empty());
+    }
+
     #[test]
     fn missing_option_decodes() {
         #[derive(serde::Serialize)]
