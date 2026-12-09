@@ -263,6 +263,12 @@ pub struct PlaidAccount {
     pub official_name: Option<String>,
     /// Account mask (last 4 digits).
     pub mask: Option<String>,
+    /// Plaid account type: `depository`, `credit`, `loan`, `investment`
+    /// or `other`.
+    pub account_type: String,
+    /// Plaid account subtype within the type, e.g. `checking` or
+    /// `credit card`. Absent when Plaid does not know it.
+    pub subtype: Option<String>,
 }
 
 /// Response from POST /auth/get.
@@ -358,6 +364,11 @@ pub struct PlaidItem {
     /// `None` when the institution does not provide consent expiration.
     /// Currently only some European and a few US institutions return this.
     pub consent_expiration_time: Option<DateTime<Utc>>,
+    /// Products added to the Item (`products`), e.g. `transactions`, `auth`.
+    pub products: Vec<String>,
+    /// Products the institution supports for the Item that have not been
+    /// added to it yet (`available_products`).
+    pub available_products: Vec<String>,
 }
 
 /// Error state of a Plaid Item.
@@ -471,6 +482,10 @@ pub struct CreateLinkTokenRequest<'a> {
     pub completion_redirect_uri: Option<&'a str>,
     /// Existing access_token for update/re-authentication mode.
     pub access_token: Option<&'a str>,
+    /// The account types Link offers, each with its subtypes
+    /// (`account_filters`), e.g. `("credit", &["credit card"])`. A type not
+    /// listed is not offered at all. Empty: Plaid's default filtering.
+    pub account_filters: &'a [(&'a str, &'a [&'a str])],
 }
 
 // ── PlaidClient ───────────────────────────────────────────────────────
@@ -648,6 +663,27 @@ impl PlaidClient {
             .collect::<Result<_, _>>()
             .map_err(|e| PlaidError::Deserialization(format!("invalid country code: {e}")))?;
 
+        let account_filters = if request.account_filters.is_empty() {
+            None
+        } else {
+            let filters: serde_json::Map<String, serde_json::Value> = request
+                .account_filters
+                .iter()
+                .map(|(account_type, subtypes)| {
+                    (
+                        (*account_type).to_string(),
+                        serde_json::json!({ "account_subtypes": subtypes }),
+                    )
+                })
+                .collect();
+            Some(
+                serde_json::from_value::<api_client::types::LinkTokenAccountFilters>(
+                    serde_json::Value::Object(filters),
+                )
+                .map_err(|e| PlaidError::Deserialization(format!("invalid account filter: {e}")))?,
+            )
+        };
+
         let hosted_link = request.completion_redirect_uri.map(|uri| {
             api_client::types::LinkTokenCreateHostedLink {
                 completion_redirect_uri: Some(uri.to_string().into()),
@@ -700,7 +736,7 @@ impl PlaidClient {
             },
             // All remaining fields are optional; set to None/empty.
             access_tokens: Vec::new(),
-            account_filters: None,
+            account_filters,
             android_package_name: None,
             appearance_mode: None,
             auth: None,
@@ -1029,6 +1065,8 @@ impl PlaidClient {
                     name: a.name,
                     official_name: a.official_name,
                     mask: a.mask,
+                    account_type: a.type_.to_string(),
+                    subtype: a.subtype.map(|s| s.to_string()),
                 })
                 .collect(),
         })
@@ -1090,6 +1128,8 @@ impl PlaidClient {
                 name: a.name,
                 official_name: a.official_name,
                 mask: a.mask,
+                account_type: a.type_.to_string(),
+                subtype: a.subtype.map(|s| s.to_string()),
             })
             .collect();
 
@@ -1146,6 +1186,18 @@ impl PlaidClient {
                 institution_id: response.item.institution_id,
                 error: item_error,
                 consent_expiration_time: response.item.consent_expiration_time,
+                products: response
+                    .item
+                    .products
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                available_products: response
+                    .item
+                    .available_products
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
             },
         })
     }
@@ -1323,6 +1375,7 @@ mod tests {
             webhook_url: None,
             completion_redirect_uri: Some("https://example.com/callback"),
             access_token: None,
+            account_filters: &[],
         }
     }
 
@@ -1458,6 +1511,7 @@ mod tests {
             webhook_url: None,
             completion_redirect_uri: None,
             access_token: Some("access-sandbox-old-token"),
+            account_filters: &[],
         };
         let result = client.create_link_token(&req).await.unwrap();
 
@@ -1493,6 +1547,7 @@ mod tests {
             webhook_url: None,
             completion_redirect_uri: None,
             access_token: Some("access-sandbox-old-token"),
+            account_filters: &[],
         };
         client.create_link_token(&req).await.unwrap();
 
@@ -2119,6 +2174,87 @@ mod tests {
             result.item.consent_expiration_time.is_none(),
             "consent_expiration_time should be None when null"
         );
+    }
+
+    /// The Item's products and the institution's not-yet-added ones are
+    /// surfaced: they say whether the institution supports Auth.
+    #[tokio::test]
+    async fn test_item_get_surfaces_products() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/item/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "item": {
+                    "item_id": "item-1",
+                    "institution_id": "ins_3",
+                    "error": null,
+                    "products": ["transactions"],
+                    "available_products": ["auth", "balance"],
+                    "billed_products": ["transactions"],
+                    "update_type": "background",
+                    "consent_expiration_time": null,
+                    "webhook": null
+                },
+                "request_id": "req-123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let item = client.item_get("access-token").await.unwrap().item;
+        assert_eq!(item.products, ["transactions"]);
+        assert_eq!(item.available_products, ["auth", "balance"]);
+    }
+
+    /// An account's type and subtype are surfaced, subtypes with spaces
+    /// verbatim.
+    #[tokio::test]
+    async fn test_accounts_get_surfaces_type_and_subtype() {
+        let (server, client) = make_client().await;
+
+        Mock::given(method("POST"))
+            .and(path("/accounts/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accounts": [{
+                    "account_id": "card-1",
+                    "name": "Card",
+                    "official_name": null,
+                    "mask": "0005",
+                    "type": "credit",
+                    "subtype": "credit card",
+                    "balances": {
+                        "available": null,
+                        "current": 410.0,
+                        "limit": 2000.0,
+                        "iso_currency_code": "USD",
+                        "unofficial_currency_code": null
+                    }
+                }],
+                "item": {
+                    "item_id": "item-1",
+                    "institution_id": "ins_3",
+                    "error": null,
+                    "available_products": [],
+                    "billed_products": ["transactions"],
+                    "update_type": "background",
+                    "consent_expiration_time": null,
+                    "webhook": null
+                },
+                "request_id": "req-accounts"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let account = client
+            .accounts_get("access-token")
+            .await
+            .unwrap()
+            .accounts
+            .remove(0);
+        assert_eq!(account.account_type, "credit");
+        assert_eq!(account.subtype.as_deref(), Some("credit card"));
     }
 
     #[tokio::test]

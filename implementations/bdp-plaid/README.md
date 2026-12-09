@@ -57,6 +57,44 @@ PlaidIntegration (TransactionSyncIntegration)
   stays in the account's sealed `plaid_sync` state (RFC-0020)
 - **Server binary** with HOCON configuration and CLI flags
 
+## Accounts and bank identifiers
+
+Link offers, and `list_accounts` lists, deposit accounts and cards: Plaid
+`depository` accounts of subtype `checking`, `savings`, `cash management`,
+`prepaid` or `paypal`, and `credit` accounts of subtype `credit card` or
+`paypal`. Health-savings (`hsa`) and benefit (`ebt`) accounts are left out on
+purpose, as are loans and investments; one a bank's OAuth screen shares anyway
+is skipped with a warning.
+
+Link is created with `products = ["transactions"]` and
+`required_if_supported_products = ["auth"]`: an institution with Auth is asked
+for account numbers in its OAuth flow, and one without (a card issuer) can
+still be linked. `auth` is not in `products`, because that would make Link
+offer only the accounts Auth covers.
+
+Each account's bank identifier (`resolve_bank_identifier`) is the real one
+wherever Plaid can read it, and Plaid's own institution id where it cannot:
+
+| Account | Institution supports Auth | Identifier |
+|---|---|---|
+| checking, savings, cash management | yes | routing number (`aba`) or IBAN bank code (`dbc`); the sync **fails** if the user withheld the numbers (`ACCESS_NOT_GRANTED`) or Auth has none — recovering the consent asks for them again |
+| prepaid | yes | the numbers where Auth has them, else `plaid:<institution_id>` |
+| any of the above | no | `plaid:<institution_id>` |
+| credit card, PayPal | — | `plaid:<institution_id>` |
+
+A transient failure of any Plaid call fails the sync rather than fall back,
+so an account's identifier does not change with an outage. An account keeps
+the identifier it first resolved to: a prepaid account whose numbers appear
+later, or a deposit account whose institution later loses Auth, keeps
+fingerprinting its records as before. `plaid:` is not a
+bank code: another provider names the same bank differently, so a fingerprint
+built on it deduplicates only against other Plaid deployments, and Plaid can
+give one bank several institution ids (an OAuth migration, separate login
+portals).
+
+Re-authorization (`recover`) asks for `auth` again only where the Item's
+institution supports it (`/item/get` `products` or `available_products`).
+
 ## Build
 
 The build script (`build.rs`) reads the Plaid OpenAPI specification and

@@ -1085,6 +1085,7 @@ mod tests {
             },
             features: vec![],
             processing_version: Default::default(),
+            bank_identifiers: Default::default(),
             bank_identifier_scheme: BankIdentifierScheme::Bic,
             redirect_url: "https://example.com/callback".parse().unwrap(),
             created_at: Utc::now(),

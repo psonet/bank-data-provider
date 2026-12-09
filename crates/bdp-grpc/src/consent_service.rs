@@ -326,7 +326,6 @@ fn domain_consent_to_proto(info: &ConsentInfo) -> Consent {
             .collect(),
         redirect_url: info.redirect_url.clone().into(),
         expires_at: info.expires_at.map(datetime_to_timestamp),
-        bank_identifier_scheme: info.bank_identifier_scheme.map(|s| s.to_string().into()),
         _unknown_fields: Default::default(),
     }
 }
@@ -527,7 +526,6 @@ mod tests {
                     redirect_url: "https://app.example.com/callback".to_string(),
                     features: vec![],
                     expires_at: None,
-                    bank_identifier_scheme: None,
                 })
             })
         });

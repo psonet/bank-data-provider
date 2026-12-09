@@ -44,7 +44,7 @@ use bdp_core::account::Account;
 use bdp_core::consent::{
     ConsentInitResult, ConsentRecordStatus, ConsentRecoverResult, ConsentRefreshResult,
 };
-use bdp_core::integration::bank_identifier::BankIdentifierScheme;
+use bdp_core::integration::bank_identifier::{BankIdentifier, BankIdentifierScheme};
 use bdp_core::integration::error::DomainError;
 use bdp_core::integration::processing_version::ProcessingVersion;
 use bdp_core::integration::transaction::{Transaction, TransactionStatus};
@@ -434,17 +434,18 @@ impl ConsentIntegration for MockIntegration {
     async fn resolve_bank_identifier(
         &self,
         provider_data: &MockProviderData,
+        scheme: BankIdentifierScheme,
         _consent_id: &str,
         _institution_id: &str,
         _account_id: &str,
-    ) -> Result<Option<String>, DomainError> {
+    ) -> Result<Option<BankIdentifier>, DomainError> {
         let value = provider_data
             .consent_id
             .as_deref()
             .and_then(|s| Uuid::parse_str(s).ok())
             .map(generator::mock_dbc_value)
             .unwrap_or_else(|| MOCK_BANK_IDENTIFIER.to_string());
-        Ok(Some(value))
+        Ok(Some(BankIdentifier::new(scheme, value)))
     }
 }
 
@@ -1103,14 +1104,20 @@ mod tests {
 
         let consent_id = Uuid::parse_str(&init_result.consent_id).unwrap();
         let resolved = integration
-            .resolve_bank_identifier(&provider_data, "consent-1", "mock-bank", "any-account")
+            .resolve_bank_identifier(
+                &provider_data,
+                BankIdentifierScheme::Dbc,
+                "consent-1",
+                "mock-bank",
+                "any-account",
+            )
             .await
             .unwrap()
             .unwrap();
 
-        assert_eq!(resolved, generator::mock_dbc_value(consent_id));
+        assert_eq!(resolved.value, generator::mock_dbc_value(consent_id));
         assert_eq!(
-            format!("dbc:{resolved}"),
+            resolved.to_wire_string(),
             generator::mock_bank_identifier(consent_id)
         );
     }
@@ -1126,10 +1133,19 @@ mod tests {
         };
 
         let resolved = integration
-            .resolve_bank_identifier(&provider_data, "consent-1", "mock-bank", "any-account")
+            .resolve_bank_identifier(
+                &provider_data,
+                BankIdentifierScheme::Dbc,
+                "consent-1",
+                "mock-bank",
+                "any-account",
+            )
             .await
             .unwrap();
 
-        assert_eq!(resolved.as_deref(), Some(MOCK_BANK_IDENTIFIER));
+        assert_eq!(
+            resolved.map(|identifier| identifier.value).as_deref(),
+            Some(MOCK_BANK_IDENTIFIER)
+        );
     }
 }
