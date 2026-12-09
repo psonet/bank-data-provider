@@ -456,6 +456,7 @@ where
             settlement_currency,
             processing_version,
             bank_identifier,
+            referrer,
         } = options;
         let ConversionBatchInfo {
             session,
@@ -475,6 +476,7 @@ where
                     settlement_currency,
                     processing_version,
                     bank_identifier,
+                    referrer,
                 },
             )
             .await?;
@@ -832,6 +834,7 @@ mod tests {
             settlement_currency: settlement,
             processing_version: Default::default(),
             bank_identifier: None,
+            referrer: None,
         }
     }
 

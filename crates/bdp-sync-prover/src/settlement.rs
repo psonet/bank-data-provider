@@ -17,16 +17,23 @@
 //! settlement missing a pool that could still be sealed would lose that
 //! pool for good; refusing here, in the function that signs, rather than in
 //! the orchestration around it, is what makes that impossible.
+//!
+//! With the settlement the enclave signs the sync's claim (RFC-0023): the same
+//! total and day, bound to the settlement and to the referrer the request named.
 
 use std::fmt;
 
+use bdp_seal_codec::claim::{NO_REFERRER, REFERRER_LEN};
 use bdp_seal_codec::settlement::{settlement_id, MAX_SEALS};
 use tracing::info;
 
 use crate::attestation::{BatchSeal, BatchSettlement};
 use crate::enclave::EnclaveOperations;
 use crate::fold::sum_folds;
-use crate::identity::{settlement_signing_message, SettlementPayload};
+use crate::identity::{
+    settlement_claim_signing_message, settlement_signing_message, SettlementClaimPayload,
+    SettlementPayload,
+};
 use crate::prover::SealInput;
 use crate::seal::{SealAttempt, SealError};
 
@@ -90,6 +97,8 @@ impl std::error::Error for SettleError {}
 /// the enclosing commitment's; `worldwide_day` is the day the request named,
 /// which the gRPC layer checked the request's window against and the
 /// adapter the cursor (RFC-0019), and which the settlement signs as is.
+/// `referrer` is the address the request named, which the claim signs as
+/// is (RFC-0023).
 ///
 /// `Ok(None)` when no pool was sealed: there is nothing to settle, and the
 /// sync is delivered without a settlement.
@@ -106,6 +115,7 @@ pub fn settle<E: EnclaveOperations + ?Sized>(
     commitment_root: &[u8],
     sequence: u64,
     worldwide_day: u64,
+    referrer: Option<[u8; REFERRER_LEN]>,
 ) -> Result<Option<Settled>, SettleError> {
     if attempts.len() > MAX_SEALS {
         return Err(SettleError::TooManyPools(attempts.len()));
@@ -146,9 +156,23 @@ pub fn settle<E: EnclaveOperations + ?Sized>(
     let settle_sig = enclave
         .sign(&settlement_signing_message(&payload))
         .map_err(|e| SettleError::Signing(e.to_string()))?;
+    let id = settlement_id(&context, sequence);
+    let claim = SettlementClaimPayload {
+        context: &context,
+        settlement_id: &id,
+        rm_digest: &rm_digest,
+        currency,
+        units: totals.units,
+        atto: totals.atto,
+        worldwide_day,
+        referrer: referrer.as_ref().unwrap_or(&NO_REFERRER),
+    };
+    let claim_sig = enclave
+        .sign(&settlement_claim_signing_message(&claim))
+        .map_err(|e| SettleError::Signing(e.to_string()))?;
     let settlement = BatchSettlement {
         context,
-        settlement_id: settlement_id(&context, sequence),
+        settlement_id: id,
         currency,
         units: totals.units,
         atto: totals.atto,
@@ -156,6 +180,8 @@ pub fn settle<E: EnclaveOperations + ?Sized>(
         count: totals.count,
         f_fold: totals.f_fold,
         settle_sig,
+        referrer,
+        claim_sig,
     };
     info!(
         context = hex::encode(context),
@@ -246,6 +272,8 @@ mod tests {
     /// The day every test settlement is requested for.
     const DAY: u64 = 20_260_924;
 
+    const REFERRER: [u8; REFERRER_LEN] = [0xAB; REFERRER_LEN];
+
     /// A pool sealed with `count` records worth `units`.
     fn sealed(pool_epoch: u32, count: u64, units: u64) -> SealAttempt {
         let f_fold = [pool_epoch as u8; 32];
@@ -285,9 +313,10 @@ mod tests {
             sealed(5, 2, 10),
             failed(7, SealError::Committee("seal conflict".into())),
         ];
-        let Settled { seals, settlement } = settle(&enclave, attempts, &ROOT, SEQUENCE, DAY)
-            .unwrap()
-            .unwrap();
+        let Settled { seals, settlement } =
+            settle(&enclave, attempts, &ROOT, SEQUENCE, DAY, Some(REFERRER))
+                .unwrap()
+                .unwrap();
         assert_eq!(
             seals.iter().map(|s| s.pool_epoch).collect::<Vec<_>>(),
             [5, 6],
@@ -316,6 +345,40 @@ mod tests {
             f_fold: &settlement.f_fold,
         });
         assert_eq!(settlement.settle_sig, enclave.sign(&expected).unwrap());
+        assert_eq!(settlement.referrer, Some(REFERRER));
+        let claim = settlement_claim_signing_message(&SettlementClaimPayload {
+            context: &CTX,
+            settlement_id: &settlement_id(&CTX, SEQUENCE),
+            rm_digest: enclave.rm_digest(),
+            currency: 826,
+            units: 16,
+            atto: 200_000_000_000_000_000,
+            worldwide_day: DAY,
+            referrer: &REFERRER,
+        });
+        assert_eq!(settlement.claim_sig, enclave.sign(&claim).unwrap());
+    }
+
+    /// A request that named no referrer is claimed for the all-zero one.
+    #[test]
+    fn test_a_claim_without_a_referrer_states_none() {
+        let enclave = StandInEnclave::new([0x42; 32]);
+        let Settled { settlement, .. } =
+            settle(&enclave, vec![sealed(5, 1, 1)], &ROOT, SEQUENCE, DAY, None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(settlement.referrer, None);
+        let claim = settlement_claim_signing_message(&SettlementClaimPayload {
+            context: &CTX,
+            settlement_id: &settlement_id(&CTX, SEQUENCE),
+            rm_digest: enclave.rm_digest(),
+            currency: 826,
+            units: 1,
+            atto: 600_000_000_000_000_000,
+            worldwide_day: DAY,
+            referrer: &NO_REFERRER,
+        });
+        assert_eq!(settlement.claim_sig, enclave.sign(&claim).unwrap());
     }
 
     /// The enclave never signs a batch a re-run could complete: one
@@ -327,7 +390,7 @@ mod tests {
             sealed(5, 2, 10),
             failed(6, SealError::Unavailable("timed out".into())),
         ];
-        let err = settle(&enclave, attempts, &ROOT, SEQUENCE, DAY).unwrap_err();
+        let err = settle(&enclave, attempts, &ROOT, SEQUENCE, DAY, None).unwrap_err();
         assert!(err.is_retryable());
         assert!(
             matches!(err, SettleError::Unsealed { pool_epoch: 6, .. }),
@@ -338,9 +401,15 @@ mod tests {
     #[test]
     fn test_nothing_sealed_is_nothing_to_settle() {
         let enclave = StandInEnclave::new([0x42; 32]);
-        assert_eq!(settle(&enclave, Vec::new(), &ROOT, SEQUENCE, DAY), Ok(None));
+        assert_eq!(
+            settle(&enclave, Vec::new(), &ROOT, SEQUENCE, DAY, None),
+            Ok(None)
+        );
         let refused = vec![failed(5, SealError::Committee("refused".into()))];
-        assert_eq!(settle(&enclave, refused, &ROOT, SEQUENCE, DAY), Ok(None));
+        assert_eq!(
+            settle(&enclave, refused, &ROOT, SEQUENCE, DAY, None),
+            Ok(None)
+        );
     }
 
     /// More pools than L2 accepts fail the sync rather than settle some of
@@ -350,10 +419,10 @@ mod tests {
         let enclave = StandInEnclave::new([0x42; 32]);
         let pools = |n: u32| (0..n).map(|p| sealed(p, 1, 1)).collect();
         let max = u32::try_from(MAX_SEALS).unwrap();
-        assert!(settle(&enclave, pools(max), &ROOT, SEQUENCE, DAY)
+        assert!(settle(&enclave, pools(max), &ROOT, SEQUENCE, DAY, None)
             .unwrap()
             .is_some());
-        let err = settle(&enclave, pools(max + 1), &ROOT, SEQUENCE, DAY).unwrap_err();
+        let err = settle(&enclave, pools(max + 1), &ROOT, SEQUENCE, DAY, None).unwrap_err();
         assert_eq!(err, SettleError::TooManyPools(MAX_SEALS + 1));
         assert!(!err.is_retryable());
     }
@@ -365,7 +434,15 @@ mod tests {
         if let Ok(input) = &mut other.result {
             input.context = [0xC8; 32];
         }
-        let err = settle(&enclave, vec![sealed(5, 1, 1), other], &ROOT, SEQUENCE, DAY).unwrap_err();
+        let err = settle(
+            &enclave,
+            vec![sealed(5, 1, 1), other],
+            &ROOT,
+            SEQUENCE,
+            DAY,
+            None,
+        )
+        .unwrap_err();
         assert!(matches!(err, SettleError::Inconsistent(_)), "{err}");
         let mut overflow = sealed(6, u64::MAX, 1);
         if let Ok(input) = &mut overflow.result {
@@ -377,6 +454,7 @@ mod tests {
             &ROOT,
             SEQUENCE,
             DAY,
+            None,
         )
         .unwrap_err();
         assert!(matches!(err, SettleError::Inconsistent(_)), "{err}");

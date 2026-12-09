@@ -101,6 +101,7 @@ where
         end_timestamp: DateTime<Utc>,
         worldwide_day: u64,
         settlement_currency: Currency,
+        referrer: Option<[u8; 20]>,
     ) -> Result<SyncHandle<P::Change, P::Summary>, DomainError> {
         info!(
             consent_id,
@@ -202,6 +203,7 @@ where
                             settlement_currency,
                             processing_version,
                             bank_identifier: Some(bank_identifier.clone()),
+                            referrer,
                         },
                     )
                     .await?;
@@ -449,6 +451,7 @@ mod tests {
                 Utc::now(),
                 20_260_910,
                 bdp_integration::types::Currency::UsDollar,
+                None,
             )
             .await
             .expect("load_transactions must succeed");
@@ -489,6 +492,7 @@ mod tests {
                 Utc::now(),
                 20_260_910,
                 bdp_integration::types::Currency::UsDollar,
+                None,
             )
             .await
             .expect("load_transactions must succeed");
@@ -530,6 +534,7 @@ mod tests {
                 Utc::now(),
                 20_260_910,
                 bdp_integration::types::Currency::UsDollar,
+                None,
             )
             .await;
 
@@ -571,6 +576,7 @@ mod tests {
                 Utc::now(),
                 20_260_910,
                 bdp_integration::types::Currency::UsDollar,
+                None,
             )
             .await
             .expect("load_transactions must succeed");
@@ -616,6 +622,7 @@ mod tests {
                 Utc::now(),
                 20_260_910,
                 bdp_integration::types::Currency::UsDollar,
+                None,
             )
             .await;
 

@@ -11,6 +11,8 @@
 //!   encoding is written and read with;
 //! - [`settlement`]: the seal and settlement ids and the settlement
 //!   statement the enclave signs once per sync (RFC-0015);
+//! - [`claim`]: the statement a consumer claims a settled sync's total with
+//!   (RFC-0023);
 //! - [`request`]: what the enclave signs to authorise a seal proposal it
 //!   sends the deduplication service;
 //! - [`handle`]: the message the deduplication committee signs for a seal;
@@ -27,6 +29,7 @@
 //! built from `bdp-sync-validator` still does not link the enclave code.
 
 pub mod address;
+pub mod claim;
 pub mod domain;
 pub mod epoch_entry;
 pub mod group_key;

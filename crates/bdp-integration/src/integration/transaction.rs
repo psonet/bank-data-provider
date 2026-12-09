@@ -81,6 +81,9 @@ pub struct LoadingOptions<BI: BatchInfo> {
     /// Resolved bank identifier for this account. `None` for V0 consents
     /// or when the provider doesn't support bank identifier resolution.
     pub bank_identifier: Option<BankIdentifier>,
+    /// The referrer the request named, signed as is into the sync's claim
+    /// (RFC-0023). A request constant like `end_timestamp`.
+    pub referrer: Option<[u8; 20]>,
 }
 
 /// Trait for loading transaction data from financial integrations.

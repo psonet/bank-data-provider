@@ -3495,6 +3495,7 @@ mod tests {
             settlement_currency: bdp_integration::types::Currency::UsDollar,
             processing_version: ProcessingVersion::current(),
             bank_identifier: None,
+            referrer: None,
         }
     }
 
@@ -3672,6 +3673,7 @@ mod tests {
             settlement_currency: bdp_integration::types::Currency::UsDollar,
             processing_version: ProcessingVersion::current(),
             bank_identifier: None,
+            referrer: None,
         };
 
         let err = integration
@@ -3706,6 +3708,7 @@ mod tests {
             settlement_currency: bdp_integration::types::Currency::UsDollar,
             processing_version: ProcessingVersion::current(),
             bank_identifier: None,
+            referrer: None,
         };
 
         let err = integration

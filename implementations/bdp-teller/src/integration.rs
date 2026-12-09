@@ -855,6 +855,7 @@ mod tests {
             settlement_currency: bdp_core::integration::types::Currency::UsDollar,
             processing_version: ProcessingVersion::current(),
             bank_identifier: None,
+            referrer: None,
         }
     }
 
@@ -1412,6 +1413,7 @@ mod tests {
             settlement_currency: bdp_core::integration::types::Currency::UsDollar,
             processing_version: ProcessingVersion::current(),
             bank_identifier: None,
+            referrer: None,
         };
         let err = integ
             .load_batch("c-1", "acc_1", "tok", opts)
@@ -1438,6 +1440,7 @@ mod tests {
                 settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                 processing_version: ProcessingVersion::current(),
                 bank_identifier: None,
+                referrer: None,
             };
             let err = integ
                 .load_batch("c-1", "acc_1", "tok", opts)
@@ -1466,6 +1469,7 @@ mod tests {
             settlement_currency: bdp_core::integration::types::Currency::UsDollar,
             processing_version: ProcessingVersion::current(),
             bank_identifier: None,
+            referrer: None,
         };
         let err = integ
             .load_batch("c-1", "acc_1", "tok", opts)

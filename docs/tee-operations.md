@@ -1865,6 +1865,8 @@ seal_id       = SHA-256("bdp-seal-id-v3" ‖ ctx ‖ sequence ‖ pool_epoch ‖
 settlement_id = SHA-256("bdp-settlement-id-v1" ‖ ctx ‖ sequence)
 settle_sig    = Ed25519( DST ‖ 0x12 ‖ ctx ‖ rm_digest ‖ commitment_root ‖ sequence
                          ‖ currency ‖ units ‖ atto ‖ worldwide_day ‖ count ‖ f_fold )
+claim_sig     = Ed25519( DST ‖ 0x1A ‖ ctx ‖ settlement_id ‖ rm_digest
+                         ‖ currency ‖ units ‖ atto ‖ worldwide_day ‖ referrer )
 ```
 
 The settlement's `count` is the sum of the seals' counts and `f_fold` the
@@ -1877,6 +1879,12 @@ enclave booted with) is not on the wire: every verifier supplies its own,
 so a settlement by the same enclave key booted under another manifest
 fails. `commitment_root` and `sequence` name the committed state the total
 came from.
+
+`claim_sig` (RFC-0023) states the same total and day for the claim a
+consumer makes with the settlement, bound to it by `ctx` and
+`settlement_id`, and to the referrer the request named
+(`ListTransactionsRequest.referrer`, 20 bytes; all zero for none), which
+`BatchSettlement.referrer` echoes.
 
 Each seal discloses the committee key the enclave verified the
 committee's handle under, as the fingerprint service delivered it

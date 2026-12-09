@@ -174,6 +174,7 @@ async fn run_fresh(
                 settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                 processing_version: ProcessingVersion::default(),
                 bank_identifier: None,
+                referrer: None,
             },
         )
         .await
@@ -215,6 +216,7 @@ async fn seed_store(store: Arc<TestStore>, seed_id: &str) {
                 settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                 processing_version: ProcessingVersion::default(),
                 bank_identifier: None,
+                referrer: None,
             },
         )
         .await
@@ -254,6 +256,7 @@ async fn run_from_seed(
                 settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                 processing_version: ProcessingVersion::default(),
                 bank_identifier: None,
+                referrer: None,
             },
         )
         .await
@@ -543,6 +546,7 @@ async fn test_commitment_metrics_batches_total_incremented() {
                 settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                 processing_version: ProcessingVersion::default(),
                 bank_identifier: None,
+                referrer: None,
             },
         )
         .await
@@ -604,6 +608,7 @@ async fn test_commitment_metrics_tree_size_updated_after_added() {
                 settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                 processing_version: ProcessingVersion::default(),
                 bank_identifier: None,
+                referrer: None,
             },
         )
         .await
@@ -710,6 +715,7 @@ async fn test_proofs_open_the_batch_roots_across_pages() {
         settlement_currency: bdp_core::integration::types::Currency::UsDollar,
         processing_version: ProcessingVersion::default(),
         bank_identifier: None,
+        referrer: None,
     };
 
     let page1 = stage
@@ -823,6 +829,7 @@ fn options_after(
         settlement_currency: bdp_core::integration::types::Currency::UsDollar,
         processing_version: ProcessingVersion::default(),
         bank_identifier: None,
+        referrer: None,
     }
 }
 
@@ -1044,6 +1051,7 @@ async fn test_lease_is_renewed_between_pages_and_the_second_page_still_advances(
         settlement_currency: bdp_core::integration::types::Currency::UsDollar,
         processing_version: ProcessingVersion::default(),
         bank_identifier: None,
+        referrer: None,
     };
     let page2 = stage
         .load_changes("c", "a", "t", options_for_page2)
@@ -1190,6 +1198,7 @@ async fn test_a_key_reported_on_two_pages_is_proved_once_with_the_last_content()
         settlement_currency: bdp_core::integration::types::Currency::UsDollar,
         processing_version: ProcessingVersion::default(),
         bank_identifier: None,
+        referrer: None,
     };
     let batch_info = CommitmentBatchInfo::<MockBatchInfo, VerkleSyncCommitment>::try_from_after(
         After::StartDate(Utc::now()),

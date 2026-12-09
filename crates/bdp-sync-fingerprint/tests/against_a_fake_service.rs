@@ -1035,6 +1035,7 @@ fn options() -> LoadingOptions<FingerprintBatchInfo<TestBatchInfo>> {
         settlement_currency: Currency::Euro,
         processing_version: Default::default(),
         bank_identifier: None,
+        referrer: None,
     }
 }
 
@@ -1657,6 +1658,7 @@ async fn drive(stage: &TransactionSyncFingerprinter<MockInner>) -> usize {
                     settlement_currency: bdp_integration::types::Currency::UsDollar,
                     processing_version: Default::default(),
                     bank_identifier: None,
+                    referrer: None,
                 }
             }
             BatchLoadingState::Finished(()) => return delivered,
@@ -1963,6 +1965,7 @@ async fn try_sealed_sync_of(
                 settlement_currency,
                 processing_version: Default::default(),
                 bank_identifier: None,
+                referrer: None,
             },
         )
         .await;

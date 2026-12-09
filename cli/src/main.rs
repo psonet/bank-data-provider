@@ -57,11 +57,12 @@ use bdp_sync_validator::{
     is_dev_srs, manifest_digest, money_to_decimal, pem_certificates, verify_change_proof,
     verify_change_signature, verify_commitment_signature, verify_local_attestation,
     verify_reference_evidence_digest, verify_reference_route, verify_reference_sources,
-    verify_registration, verify_settlement_signature, verify_snp_attestation_with_crls,
-    AttestationPolicy, ChainError, ChangeFields, CommitmentFields, Deviation, ManifestFields,
-    PreviousProof, ProofFields, ProofVerificationError, ReferenceEvidence, ReferenceRow,
-    ReferenceSource, RegistrationFields, RevocationFacts, RouteFields, SettlementFields,
-    SnpProduct, SnpRoots, SourcePolicy, SourceReport, SrsFormat, SrsSpec, VerifierRegistry,
+    verify_registration, verify_settlement_claim_signature, verify_settlement_signature,
+    verify_snp_attestation_with_crls, AttestationPolicy, ChainError, ChangeFields,
+    CommitmentFields, Deviation, ManifestFields, PreviousProof, ProofFields,
+    ProofVerificationError, ReferenceEvidence, ReferenceRow, ReferenceSource, RegistrationFields,
+    RevocationFacts, RouteFields, SettlementClaimFields, SettlementFields, SnpProduct, SnpRoots,
+    SourcePolicy, SourceReport, SrsFormat, SrsSpec, VerifierRegistry, NO_REFERRER,
     REFERENCE_MODE_REFUSE, REFERENCE_MODE_WARN,
 };
 use sha2::{Digest, Sha256};
@@ -2668,6 +2669,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
         count: u64,
         f_fold: Vec<u8>,
         settle_sig: Vec<u8>,
+        referrer: Vec<u8>,
+        claim_sig: Vec<u8>,
     }
     let mut disclosed_seals: Vec<DisclosedSeal> = Vec::new();
     let mut disclosed_settlement: Option<DisclosedSettlement> = None;
@@ -3011,6 +3014,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                                 count: settlement.count,
                                 f_fold: settlement.f_fold.to_vec(),
                                 settle_sig: settlement.settle_sig.to_vec(),
+                                referrer: settlement.referrer.to_vec(),
+                                claim_sig: settlement.claim_sig.to_vec(),
                             });
 
                     // Extract enclave public key.
@@ -3997,7 +4002,8 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                     return Err("absent: nothing settles these seals".into());
                 };
                 let f_fold = decode_seal_fold(&s.f_fold)?;
-                if s.settlement_id != settlement_id(&s.context, commitment_sequence) {
+                let expected_settlement_id = settlement_id(&s.context, commitment_sequence);
+                if s.settlement_id != expected_settlement_id {
                     return Err("settlement_id is not this sync's".into());
                 }
                 if !disclosed_seals
@@ -4053,8 +4059,27 @@ async fn handle_transaction(addr: SocketAddr, action: TransactionAction) {
                 <&[u8; 64]>::try_from(s.settle_sig.as_slice())
                     .ok()
                     .filter(|sig| verify_settlement_signature(&fields, sig, &pk).is_ok())
+                    .ok_or_else(|| "settle_sig FAILED".to_string())?;
+                // RFC-0023: this request named no referrer, so the claim
+                // states none.
+                if !s.referrer.is_empty() {
+                    return Err("the settlement names a referrer the request did not".into());
+                }
+                let claim = SettlementClaimFields {
+                    context: &s.context,
+                    settlement_id: &expected_settlement_id,
+                    rm_digest: rm,
+                    currency: s.currency,
+                    units: s.units,
+                    atto: s.atto,
+                    worldwide_day: s.worldwide_day,
+                    referrer: &NO_REFERRER,
+                };
+                <&[u8; 64]>::try_from(s.claim_sig.as_slice())
+                    .ok()
+                    .filter(|sig| verify_settlement_claim_signature(&claim, sig, &pk).is_ok())
                     .map(|_| ())
-                    .ok_or_else(|| "settle_sig FAILED".to_string())
+                    .ok_or_else(|| "claim_sig FAILED".to_string())
             };
             let settled = rm_digest.as_ref().map(check_settlement);
             let mut verified = 0usize;

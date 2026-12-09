@@ -445,6 +445,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -549,6 +550,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -578,6 +580,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -657,6 +660,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -686,6 +690,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -727,6 +732,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -831,6 +837,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -881,6 +888,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -958,6 +966,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -1008,6 +1017,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await;
@@ -1065,6 +1075,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await;
@@ -1136,6 +1147,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await;
@@ -1196,6 +1208,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await;
@@ -1513,6 +1526,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -1590,6 +1604,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -1656,6 +1671,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -1714,6 +1730,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -1849,6 +1866,7 @@ mod tests {
                         settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                         processing_version: ProcessingVersion::default(),
                         bank_identifier: None,
+                        referrer: None,
                     },
                 )
                 .await
@@ -1945,6 +1963,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -1974,6 +1993,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -2002,6 +2022,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -2102,6 +2123,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -2131,6 +2153,7 @@ mod tests {
                     settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                     processing_version: ProcessingVersion::default(),
                     bank_identifier: None,
+                    referrer: None,
                 },
             )
             .await
@@ -2181,6 +2204,7 @@ mod tests {
                         settlement_currency: bdp_core::integration::types::Currency::UsDollar,
                         processing_version: ProcessingVersion::default(),
                         bank_identifier: None,
+                        referrer: None,
                     },
                 )
                 .await

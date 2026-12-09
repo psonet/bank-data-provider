@@ -8,6 +8,7 @@
 
 use std::fmt::Debug;
 
+use bdp_seal_codec::claim::REFERRER_LEN;
 use bdp_seal_codec::epoch_entry::SignedEpochEntry;
 use bdp_seal_codec::reference::ReferenceEvidence;
 use bdp_sync_commitment::BatchCommitment;
@@ -208,6 +209,11 @@ pub struct BatchSettlement {
     /// Ed25519 under the enclave key, tag 0x12, over
     /// [`crate::identity::SettlementPayload`].
     pub settle_sig: Vec<u8>,
+    /// The referrer the request named (RFC-0023), `None` when it named none.
+    pub referrer: Option<[u8; REFERRER_LEN]>,
+    /// Ed25519 under the enclave key, tag 0x1A, over
+    /// [`crate::identity::SettlementClaimPayload`] (RFC-0023).
+    pub claim_sig: Vec<u8>,
 }
 
 /// Batch commitment enriched with the enclave's identity and signature.
